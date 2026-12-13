@@ -1,0 +1,15 @@
+[package]
+name = "ds2-mod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ds2-core.workspace = true
+ds2-vfs.workspace = true
+mlua.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wasmi.workspace = true
