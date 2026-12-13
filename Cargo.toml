@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ds2-vfs",
+    "crates/ds2-formats",
+    "crates/ds2-core",
+    "crates/ds2-render",
+    "crates/ds2-mod",
+    "crates/ds2-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/FeralBite/ds2-rs"
+
+[workspace.dependencies]
+anyhow = "1"
+bitflags = { version = "2", features = ["serde"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.34", features = ["serde"] }
+mlua = { version = "0.12", features = ["lua54", "vendored", "send"] }
+pollster = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wasmi = { version = "2", features = ["wat"] }
+wgpu = { version = "31", features = ["noop"] }
+
+ds2-vfs = { path = "crates/ds2-vfs" }
+ds2-formats = { path = "crates/ds2-formats" }
+ds2-core = { path = "crates/ds2-core" }
+ds2-render = { path = "crates/ds2-render" }
+ds2-mod = { path = "crates/ds2-mod" }
