@@ -1,20 +1,19 @@
 //! Entry point for `ds2-rs` — reads `DS2_GAME_DIR` and bootstraps engine subsystems.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use ds2_core::DerivedStats;
 use ds2_formats::bhd_bdt::Bhd5Header;
 use ds2_mod::ModEngine;
 use ds2_render::Renderer;
-use ds2_vfs::{DirectorySource, VirtualFileSystem};
+use ds2_vfs::{VirtualFileSystem, resolve_game_dir_from_os};
 use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
 
 /// Environment variable pointing to the user's retail Dark Souls II: SotFS installation.
-pub const DS2_GAME_DIR_ENV: &str = "DS2_GAME_DIR";
+pub const DS2_GAME_DIR_ENV: &str = ds2_vfs::DS2_GAME_DIR_ENV;
 
 /// Summary of initialized engine subsystems returned by [`bootstrap_engine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,54 +29,22 @@ pub struct EngineSummary {
 /// Accepts either the Steam root (`.../Dark Souls II Scholar of the First Sin`) containing a
 /// `Game/` subdirectory, or the `Game/` directory directly.
 pub fn resolve_game_dir(env_val: Option<OsString>) -> anyhow::Result<PathBuf> {
-    let raw = env_val.filter(|v| !v.is_empty()).with_context(|| {
-        format!(
-            "{DS2_GAME_DIR_ENV} is not set; set {DS2_GAME_DIR_ENV} to your Dark Souls II: Scholar of the First Sin installation directory"
-        )
-    })?;
-
-    let candidate = PathBuf::from(&raw);
-    if !candidate.exists() {
-        bail!(
-            "{DS2_GAME_DIR_ENV} points to '{}' which does not exist",
-            candidate.display()
-        );
-    }
-    if !candidate.is_dir() {
-        bail!(
-            "{DS2_GAME_DIR_ENV} points to '{}' which is not a directory",
-            candidate.display()
-        );
-    }
-
-    let steam_game_subdir = candidate.join("Game");
-    if steam_game_subdir.is_dir() {
-        Ok(steam_game_subdir)
-    } else {
-        Ok(candidate)
-    }
+    Ok(resolve_game_dir_from_os(env_val)?)
 }
 
 /// Mounts base/mod VFS layers, probes archive markers, and initializes mod/render/core subsystems.
 pub fn bootstrap_engine(game_root: &Path) -> anyhow::Result<EngineSummary> {
     let mut vfs = VirtualFileSystem::new();
-    vfs.mount(0, DirectorySource::new("retail-game", game_root));
+    vfs.mount_game_dir(game_root)
+        .with_context(|| format!("failed to mount {DS2_GAME_DIR_ENV} at '{}'", game_root.display()))?;
 
     let mods_dir = game_root.join("mods");
-    if mods_dir.is_dir() {
-        let mut mod_entries: Vec<PathBuf> = fs::read_dir(&mods_dir)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        mod_entries.sort();
-        for (idx, mod_path) in mod_entries.into_iter().enumerate() {
-            let name = mod_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("mod-{idx}"));
-            vfs.mount(100 + idx as i32, DirectorySource::new(name, mod_path));
-        }
+    let loaded_mods = vfs
+        .mount_mods_dir(&mods_dir)
+        .with_context(|| format!("failed to mount mods directory '{}'", mods_dir.display()))?;
+    if !loaded_mods.is_empty() {
+        vfs.validate_mod_dependencies()
+            .context("invalid mod dependency load order")?;
     }
 
     let known_archives = [
@@ -99,13 +66,20 @@ pub fn bootstrap_engine(game_root: &Path) -> anyhow::Result<EngineSummary> {
         }
     }
 
-    let _mods = ModEngine::new().context("failed to initialize Lua/WASM mod engine")?;
+    let mods = ModEngine::new().context("failed to initialize Lua/WASM mod engine")?;
+    for loaded in &loaded_mods {
+        if let Some(manifest) = &loaded.manifest {
+            mods.run_manifest_entry_point(&vfs, manifest)
+                .with_context(|| format!("failed to run entry point for mod '{}'", manifest.name))?;
+        }
+    }
     let default_stats = DerivedStats::from_attributes(&ds2_core::Attributes::default());
     let renderer = Renderer::new_headless(true).context("failed to initialize wgpu renderer")?;
 
     info!(
         game_root = %game_root.display(),
         vfs_layers = vfs.layer_count(),
+        loaded_mods = loaded_mods.len(),
         agility = default_stats.agility,
         render_backend = %renderer.backend_info().backend,
         "ds2-rs bootstrap complete"
@@ -139,6 +113,8 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn unique_temp_dir(label: &str) -> PathBuf {
