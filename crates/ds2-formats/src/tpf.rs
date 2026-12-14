@@ -55,7 +55,7 @@ mod tests {
         assert_eq!(hdr.encoding, 0x01);
 
         assert!(matches!(
-            TpfHeader::parse(b"BAD\0123456789012"),
+            TpfHeader::parse(b"BAD\x00123456789012"),
             Err(FormatError::InvalidMagic { format: "TPF", .. })
         ));
     }

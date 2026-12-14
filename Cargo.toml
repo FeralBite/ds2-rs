@@ -16,12 +16,16 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/FeralBite/ds2-rs"
 
 [workspace.dependencies]
+aes = "0.9"
 anyhow = "1"
 bitflags = { version = "2", features = ["serde"] }
 bytemuck = { version = "1", features = ["derive"] }
+flate2 = "1.1"
 glam = { version = "0.34", features = ["serde"] }
 mlua = { version = "0.12", features = ["lua54", "vendored", "send"] }
+num-bigint = "0.5"
 pollster = "1"
+ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
