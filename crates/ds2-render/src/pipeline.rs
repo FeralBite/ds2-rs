@@ -1,0 +1,847 @@
+//! `wgpu` scene pipeline, GPU mesh/texture uploaders, and instanced draw submission.
+
+use std::collections::HashMap;
+
+use bytemuck::{Pod, Zeroable};
+use ds2_formats::{DdsImage, DdsPixelFormat, Flver2};
+use glam::{Mat3, Mat4};
+use wgpu::util::DeviceExt;
+
+use crate::{CameraUniform, DEPTH_FORMAT, RenderError, Renderer};
+
+/// Default alpha-cutout threshold for `_alp` / `_edge` materials.
+pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
+
+/// Packed GPU vertex matching `VertexInput` in `shader.wgsl` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GpuVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv0: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl GpuVertex {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32x4,
+    ];
+
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRIBUTES,
+        }
+    }
+}
+
+/// Per-instance world and normal matrices matching `InstanceInput` in `shader.wgsl` (112 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct InstanceTransform {
+    pub model_cols: [[f32; 4]; 4],
+    pub normal_cols: [[f32; 4]; 3],
+}
+
+impl InstanceTransform {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+        4 => Float32x4,
+        5 => Float32x4,
+        6 => Float32x4,
+        7 => Float32x4,
+        8 => Float32x4,
+        9 => Float32x4,
+        10 => Float32x4,
+    ];
+
+    pub fn from_mat4(model: Mat4) -> Self {
+        let upper = Mat3::from_mat4(model);
+        let normal_mat = if upper.determinant().abs() > 1e-6 {
+            upper.inverse().transpose()
+        } else {
+            upper
+        };
+        Self {
+            model_cols: model.to_cols_array_2d(),
+            normal_cols: [
+                normal_mat.x_axis.extend(0.0).to_array(),
+                normal_mat.y_axis.extend(0.0).to_array(),
+                normal_mat.z_axis.extend(0.0).to_array(),
+            ],
+        }
+    }
+
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &Self::ATTRIBUTES,
+        }
+    }
+}
+
+/// Directional + hemisphere ambient lighting uniform (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LightingUniform {
+    pub sun_direction: [f32; 4],
+    pub sun_color: [f32; 4],
+    pub sky_ambient: [f32; 4],
+    pub ground_ambient: [f32; 4],
+}
+
+impl Default for LightingUniform {
+    fn default() -> Self {
+        Self {
+            // Warm Majula sunset key light
+            sun_direction: [0.55, 0.45, -0.70, 0.0],
+            sun_color: [1.0, 0.88, 0.72, 1.35],
+            sky_ambient: [0.42, 0.46, 0.54, 1.0],
+            ground_ambient: [0.22, 0.20, 0.18, 1.0],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct MaterialUniform {
+    alpha_cutoff: f32,
+    _pad: [f32; 3],
+}
+
+/// GPU-resident texture + view.
+pub struct GpuTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub format: wgpu::TextureFormat,
+}
+
+/// Uploads a decoded [`DdsImage`] to the GPU, using native BCn when supported or software `RGBA8`
+/// fallback otherwise.
+pub fn upload_dds_texture(
+    renderer: &Renderer,
+    label: &str,
+    dds: &DdsImage,
+    srgb_diffuse: bool,
+) -> Result<GpuTexture, RenderError> {
+    let can_native_bc = dds.format.is_compressed()
+        && renderer.supports_bc_compression()
+        && dds.width >= 4
+        && dds.height >= 4
+        && dds.width.is_multiple_of(4)
+        && dds.height.is_multiple_of(4);
+
+    let base_extent = wgpu::Extent3d {
+        width: dds.width.max(1),
+        height: dds.height.max(1),
+        depth_or_array_layers: 1,
+    };
+
+    if can_native_bc {
+        let wgpu_format = native_bc_format(dds.format, srgb_diffuse);
+        let max_mips = base_extent.max_mips(wgpu::TextureDimension::D2) as usize;
+        let mip_count = dds.mips.len().clamp(1, max_mips) as u32;
+
+        let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: base_extent,
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+
+        let block_bytes = dds.format.block_bytes() as u32;
+        for mip in dds.mips.iter().take(mip_count as usize) {
+            let physical = base_extent
+                .mip_level_size(mip.level, wgpu::TextureDimension::D2)
+                .physical_size(wgpu_format);
+            let blocks_x = (physical.width / 4).max(1);
+            let blocks_y = (physical.height / 4).max(1);
+            renderer.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip.level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &mip.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(blocks_x * block_bytes),
+                    rows_per_image: Some(blocks_y),
+                },
+                physical,
+            );
+        }
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        return Ok(GpuTexture {
+            texture,
+            view,
+            format: wgpu_format,
+        });
+    }
+
+    // Software RGBA8 fallback (for Backends::NOOP, non-4px-aligned BC textures, or uncompressed RGBA/BGRA)
+    let wgpu_format = if srgb_diffuse {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let max_mips = base_extent.max_mips(wgpu::TextureDimension::D2) as usize;
+    let mip_count = dds.mips.len().clamp(1, max_mips) as u32;
+
+    let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: base_extent,
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+
+    for level in 0..mip_count as usize {
+        let mip = &dds.mips[level];
+        let rgba8 = dds.decode_mip_to_rgba8(level)?;
+        let mip_extent = base_extent.mip_level_size(mip.level, wgpu::TextureDimension::D2);
+        renderer.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: mip.level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mip.width * 4),
+                rows_per_image: Some(mip.height),
+            },
+            mip_extent,
+        );
+    }
+
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(GpuTexture {
+        texture,
+        view,
+        format: wgpu_format,
+    })
+}
+
+fn native_bc_format(format: DdsPixelFormat, srgb_diffuse: bool) -> wgpu::TextureFormat {
+    match format {
+        DdsPixelFormat::Bc1RgbaUnorm { srgb } => {
+            if srgb || srgb_diffuse {
+                wgpu::TextureFormat::Bc1RgbaUnormSrgb
+            } else {
+                wgpu::TextureFormat::Bc1RgbaUnorm
+            }
+        }
+        DdsPixelFormat::Bc2RgbaUnorm { srgb } => {
+            if srgb || srgb_diffuse {
+                wgpu::TextureFormat::Bc2RgbaUnormSrgb
+            } else {
+                wgpu::TextureFormat::Bc2RgbaUnorm
+            }
+        }
+        DdsPixelFormat::Bc3RgbaUnorm { srgb } => {
+            if srgb || srgb_diffuse {
+                wgpu::TextureFormat::Bc3RgbaUnormSrgb
+            } else {
+                wgpu::TextureFormat::Bc3RgbaUnorm
+            }
+        }
+        DdsPixelFormat::Bc5RgUnorm => wgpu::TextureFormat::Bc5RgUnorm,
+        DdsPixelFormat::Bc5RgSnorm => wgpu::TextureFormat::Bc5RgSnorm,
+        DdsPixelFormat::Bc7RgbaUnorm { srgb } => {
+            if srgb || srgb_diffuse {
+                wgpu::TextureFormat::Bc7RgbaUnormSrgb
+            } else {
+                wgpu::TextureFormat::Bc7RgbaUnorm
+            }
+        }
+        DdsPixelFormat::Rgba8Unorm { srgb } | DdsPixelFormat::Bgra8Unorm { srgb, .. } => {
+            if srgb || srgb_diffuse {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            }
+        }
+    }
+}
+
+fn create_fallback_white_texture(renderer: &Renderer) -> GpuTexture {
+    let extent = wgpu::Extent3d {
+        width: 4,
+        height: 4,
+        depth_or_array_layers: 1,
+    };
+    let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("ds2-fallback-white-tex"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    let white = [255u8; 4 * 4 * 4];
+    renderer.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &white,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        extent,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    GpuTexture {
+        texture,
+        view,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    }
+}
+
+/// Shared `wgpu` render pipelines and bind group layouts for `FLVER2` scenes.
+pub struct ScenePipeline {
+    pub pipeline_culled: wgpu::RenderPipeline,
+    pub pipeline_double_sided: wgpu::RenderPipeline,
+    pub camera_buffer: wgpu::Buffer,
+    pub lighting_buffer: wgpu::Buffer,
+    pub global_bind_group: wgpu::BindGroup,
+    pub material_bind_group_layout: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+}
+
+impl ScenePipeline {
+    /// Creates the WGSL shader module and culled / double-sided pipelines for `color_format`.
+    pub fn new(renderer: &Renderer, color_format: wgpu::TextureFormat) -> Self {
+        let device = renderer.device();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ds2-scene-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let global_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ds2-global-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let material_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ds2-material-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ds2-scene-pipeline-layout"),
+            bind_group_layouts: &[Some(&global_layout), Some(&material_bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let make_pipeline = |label: &str, cull_mode: Option<wgpu::Face>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(GpuVertex::layout()), Some(InstanceTransform::layout())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let pipeline_culled = make_pipeline("ds2-scene-pipeline-culled", Some(wgpu::Face::Back));
+        let pipeline_double_sided = make_pipeline("ds2-scene-pipeline-double-sided", None);
+
+        let camera_init = CameraUniform::from_matrix(Mat4::IDENTITY, glam::Vec3::ZERO);
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ds2-camera-uniform"),
+            contents: bytemuck::bytes_of(&camera_init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let lighting_init = LightingUniform::default();
+        let lighting_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ds2-lighting-uniform"),
+            contents: bytemuck::bytes_of(&lighting_init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let global_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ds2-global-bg"),
+            layout: &global_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lighting_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ds2-diffuse-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        Self {
+            pipeline_culled,
+            pipeline_double_sided,
+            camera_buffer,
+            lighting_buffer,
+            global_bind_group,
+            material_bind_group_layout,
+            sampler,
+        }
+    }
+}
+
+struct GpuSubmesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    material_bg_idx: usize,
+    cull_backfaces: bool,
+}
+
+struct GpuModel {
+    submeshes: Vec<GpuSubmesh>,
+    instance_buffer: wgpu::Buffer,
+    instance_count: u32,
+}
+
+/// CPU-side model + instances descriptor passed into [`GpuScene::upload`].
+pub struct SceneModelInput<'a> {
+    pub name: &'a str,
+    pub flver: &'a Flver2,
+    pub instances: &'a [Mat4],
+}
+
+/// GPU-resident scene containing uploaded textures, materials, meshes, and instanced transforms.
+pub struct GpuScene {
+    pipeline: ScenePipeline,
+    _textures: Vec<GpuTexture>,
+    material_bind_groups: Vec<wgpu::BindGroup>,
+    models: Vec<GpuModel>,
+}
+
+impl GpuScene {
+    /// Uploads decoded `FLVER2` models, `DdsImage` textures, and instance transforms to the GPU.
+    pub fn upload<'a>(
+        renderer: &Renderer,
+        color_format: wgpu::TextureFormat,
+        textures_by_stem: &HashMap<String, DdsImage>,
+        models_input: &[SceneModelInput<'a>],
+    ) -> Result<Self, RenderError> {
+        let pipeline = ScenePipeline::new(renderer, color_format);
+        let device = renderer.device();
+
+        let fallback = create_fallback_white_texture(renderer);
+        let mut gpu_textures = vec![fallback];
+        let mut tex_idx_by_stem: HashMap<String, usize> = HashMap::new();
+
+        let mut material_bind_groups = Vec::new();
+        let mut mat_bg_cache: HashMap<(usize, bool), usize> = HashMap::new();
+
+        let mut models = Vec::new();
+        for input in models_input {
+            if input.instances.is_empty() {
+                continue;
+            }
+
+            let mut submeshes = Vec::new();
+            for mesh in &input.flver.meshes {
+                if mesh.vertices.is_empty() {
+                    continue;
+                }
+
+                let mat = input.flver.materials.get(mesh.material_index);
+                let alpha_cutout = mat.is_some_and(|m| m.uses_alpha_cutout());
+                let tex_idx = if let Some(stem) = mat.and_then(|m| m.diffuse_texture_stem()) {
+                    if let Some(&cached) = mat_bg_cache
+                        .keys()
+                        .find(|_| false)
+                        .and(tex_idx_by_stem.get(&stem))
+                        .or_else(|| tex_idx_by_stem.get(&stem))
+                    {
+                        cached
+                    } else if let Some(dds) = textures_by_stem.get(&stem) {
+                        let uploaded = upload_dds_texture(renderer, &stem, dds, true)?;
+                        let idx = gpu_textures.len();
+                        gpu_textures.push(uploaded);
+                        tex_idx_by_stem.insert(stem, idx);
+                        idx
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let material_bg_idx = get_or_create_material_bg(
+                    device,
+                    &pipeline.material_bind_group_layout,
+                    &pipeline.sampler,
+                    &gpu_textures[tex_idx].view,
+                    tex_idx,
+                    alpha_cutout,
+                    &mut material_bind_groups,
+                    &mut mat_bg_cache,
+                );
+
+                let has_base_lod = mesh.face_sets.iter().any(|fs| fs.is_base_lod());
+                let mut culled_indices = Vec::new();
+                let mut double_sided_indices = Vec::new();
+                for fs in &mesh.face_sets {
+                    if has_base_lod && !fs.is_base_lod() {
+                        continue;
+                    }
+                    if fs.cull_backfaces {
+                        culled_indices.extend_from_slice(&fs.indices);
+                    } else {
+                        double_sided_indices.extend_from_slice(&fs.indices);
+                    }
+                }
+
+                if culled_indices.is_empty() && double_sided_indices.is_empty() {
+                    continue;
+                }
+
+                let gpu_verts: Vec<GpuVertex> = mesh
+                    .vertices
+                    .iter()
+                    .map(|v| GpuVertex {
+                        position: v.position.to_array(),
+                        normal: v.normal.to_array(),
+                        uv0: v.uv0.to_array(),
+                        color: v.color.to_array(),
+                    })
+                    .collect();
+
+                let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(input.name),
+                    contents: bytemuck::cast_slice(&gpu_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+
+                for (cull_backfaces, indices) in
+                    [(true, culled_indices), (false, double_sided_indices)]
+                {
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    let index_buffer =
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some(input.name),
+                            contents: bytemuck::cast_slice(&indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                    submeshes.push(GpuSubmesh {
+                        vertex_buffer: vertex_buffer.clone(),
+                        index_buffer,
+                        index_count: indices.len() as u32,
+                        material_bg_idx,
+                        cull_backfaces,
+                    });
+                }
+            }
+
+            if submeshes.is_empty() {
+                continue;
+            }
+
+            let inst_data: Vec<InstanceTransform> = input
+                .instances
+                .iter()
+                .copied()
+                .map(InstanceTransform::from_mat4)
+                .collect();
+            let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(input.name),
+                contents: bytemuck::cast_slice(&inst_data),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
+            models.push(GpuModel {
+                submeshes,
+                instance_buffer,
+                instance_count: inst_data.len() as u32,
+            });
+        }
+
+        Ok(Self {
+            pipeline,
+            _textures: gpu_textures,
+            material_bind_groups,
+            models,
+        })
+    }
+
+    /// Returns the number of uploaded GPU models.
+    pub fn model_count(&self) -> usize {
+        self.models.len()
+    }
+
+    /// Renders the scene into arbitrary color and depth views (used for both windowed & headless).
+    pub fn render_to_views(
+        &self,
+        renderer: &Renderer,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &CameraUniform,
+    ) {
+        renderer
+            .queue()
+            .write_buffer(&self.pipeline.camera_buffer, 0, bytemuck::bytes_of(camera));
+
+        let mut encoder =
+            renderer
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ds2-scene-encoder"),
+                });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ds2-scene-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.16,
+                            g: 0.18,
+                            b: 0.24,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
+            for model in &self.models {
+                pass.set_vertex_buffer(1, model.instance_buffer.slice(..));
+                for sub in &model.submeshes {
+                    let pipe = if sub.cull_backfaces {
+                        &self.pipeline.pipeline_culled
+                    } else {
+                        &self.pipeline.pipeline_double_sided
+                    };
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(1, &self.material_bind_groups[sub.material_bg_idx], &[]);
+                    pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                    pass.set_index_buffer(sub.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..sub.index_count, 0, 0..model.instance_count);
+                }
+            }
+        }
+
+        renderer.queue().submit(Some(encoder.finish()));
+    }
+
+    /// Acquires the next swapchain frame from `renderer`, draws the scene, and presents it.
+    pub fn render_surface_frame(
+        &self,
+        renderer: &mut Renderer,
+        camera: &CameraUniform,
+    ) -> Result<bool, RenderError> {
+        let Some((surface, depth_view)) = renderer.surface_and_depth_view() else {
+            return Err(RenderError::UnsupportedSurface);
+        };
+
+        let frame = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if let Some((w, h)) = renderer.surface_size() {
+                    renderer.resize(w, h);
+                }
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                return Ok(false);
+            }
+        };
+
+        let color_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_to_views(renderer, &color_view, depth_view, camera);
+        renderer.queue().present(frame);
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_create_material_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    tex_view: &wgpu::TextureView,
+    tex_idx: usize,
+    alpha_cutout: bool,
+    material_bind_groups: &mut Vec<wgpu::BindGroup>,
+    mat_bg_cache: &mut HashMap<(usize, bool), usize>,
+) -> usize {
+    if let Some(&existing) = mat_bg_cache.get(&(tex_idx, alpha_cutout)) {
+        return existing;
+    }
+    let mat_uniform = MaterialUniform {
+        alpha_cutoff: if alpha_cutout {
+            DEFAULT_ALPHA_CUTOFF
+        } else {
+            0.0
+        },
+        _pad: [0.0; 3],
+    };
+    let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("ds2-material-uniform"),
+        contents: bytemuck::bytes_of(&mat_uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ds2-material-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(tex_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: mat_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let idx = material_bind_groups.len();
+    material_bind_groups.push(bg);
+    mat_bg_cache.insert((tex_idx, alpha_cutout), idx);
+    idx
+}
