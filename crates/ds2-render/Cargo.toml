@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 bytemuck.workspace = true
+ds2-formats.workspace = true
 glam.workspace = true
 pollster.workspace = true
 thiserror.workspace = true

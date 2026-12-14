@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! cargo metadata --format-version 1 --locked >/dev/null 2>&1; then
+  echo "[pre-commit] Cargo.lock is out of sync with Cargo.toml. Regenerating..."
+  cargo generate-lockfile
+  git add Cargo.lock
+fi
