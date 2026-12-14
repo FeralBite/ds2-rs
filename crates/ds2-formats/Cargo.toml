@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aes.workspace = true
 bitflags.workspace = true
 flate2.workspace = true
 glam.workspace = true
