@@ -132,7 +132,11 @@ impl ParamFieldDef {
 
         let (name_and_arr, bit_width) =
             match rest.rsplit_once(':') {
-                Some((lhs, bits_str)) => {
+                Some((lhs, bits_str))
+                    if !bits_str.is_empty()
+                        && !bits_str.starts_with(char::is_whitespace)
+                        && bits_str.trim().bytes().all(|b| b.is_ascii_digit()) =>
+                {
                     let bits = bits_str.trim().parse::<u8>().map_err(|_| {
                         FormatError::MalformedRecord {
                             format: "PARAMDEF",
@@ -141,7 +145,7 @@ impl ParamFieldDef {
                     })?;
                     (lhs.trim(), Some(bits))
                 }
-                None => (rest, None),
+                _ => (rest, None),
             };
 
         let (name, array_len) = if let Some(open) = name_and_arr.rfind('[') {
