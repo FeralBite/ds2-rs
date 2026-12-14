@@ -6,5 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ds2-formats.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+ds2-vfs.workspace = true

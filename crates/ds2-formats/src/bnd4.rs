@@ -147,6 +147,20 @@ impl<'a> Bnd4Archive<'a> {
     /// Parses a `BND4` container (or `.bnd.dcx` container transparently) and validates all entry bounds.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, FormatError> {
         let data = decompress_if_dcx(bytes)?;
+        Self::parse_from_cow(data)
+    }
+
+    /// Parses an owned `BND4` or `.bnd.dcx` byte vector into a `'static` [`Bnd4Archive`].
+    pub fn parse_owned(bytes: Vec<u8>) -> Result<Bnd4Archive<'static>, FormatError> {
+        let data = if is_dcx(&bytes) {
+            Cow::Owned(crate::dcx::decompress_dcx(&bytes)?)
+        } else {
+            Cow::Owned(bytes)
+        };
+        Bnd4Archive::parse_from_cow(data)
+    }
+
+    fn parse_from_cow(data: Cow<'a, [u8]>) -> Result<Self, FormatError> {
         let (header, layout) = Bnd4Header::parse_with_layout(&data)?;
 
         let expected_stride = expected_entry_header_size(layout.logical_format);

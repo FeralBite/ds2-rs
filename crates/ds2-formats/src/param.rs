@@ -1,7 +1,9 @@
-//! Clean-room parser for FromSoftware `PARAM` gameplay parameter tables.
+//! Clean-room parser and typed row decoder for FromSoftware `PARAM` gameplay parameter tables.
 
 use serde::{Deserialize, Serialize};
 
+use crate::dcx::decompress_if_dcx;
+use crate::paramdef::{DecodedParamRow, ParamDef};
 use crate::{BinaryCursor, FormatError};
 
 /// Row descriptor inside a `PARAM` table.
@@ -17,53 +19,128 @@ pub struct ParamRowDescriptor {
 pub struct ParamTable {
     pub strings_offset: u32,
     pub short_data_offset: u16,
+    pub data_version: u16,
+    pub big_endian: bool,
     pub format_2d: u8,
     pub format_2e: u8,
     pub param_type: String,
     pub rows: Vec<ParamRowDescriptor>,
 }
 
-impl ParamTable {
-    /// Parses a little-endian `PARAM` table header and its row descriptor entries.
-    pub fn parse(data: &[u8]) -> Result<Self, FormatError> {
-        let mut cursor = BinaryCursor::new(data);
-        let strings_offset = cursor.read_u32_le("PARAM strings_offset")?;
-        let short_data_offset = cursor.read_u16_le("PARAM short_data_offset")?;
-        let _unk06 = cursor.read_u16_le("PARAM unk06")?;
-        let _paramdef_data_version = cursor.read_u16_le("PARAM paramdef_data_version")?;
-        let row_count = cursor.read_u16_le("PARAM row_count")?;
-        let raw_type = cursor.read_array::<32>("PARAM param_type")?;
-        let type_end = raw_type.iter().position(|&b| b == 0).unwrap_or(32);
-        let param_type = std::str::from_utf8(&raw_type[..type_end])
-            .map_err(|_| FormatError::InvalidEncoding { format: "PARAM" })?
-            .to_owned();
+/// Owned `PARAM` (or `.param.dcx`) container holding both the decompressed bytes and parsed index.
+#[derive(Debug, Clone)]
+pub struct ParamFile {
+    data: Vec<u8>,
+    table: ParamTable,
+}
 
+impl ParamFile {
+    /// Parses a `.param` or `.param.dcx` buffer into an owned [`ParamFile`].
+    pub fn parse(bytes: &[u8]) -> Result<Self, FormatError> {
+        let data = decompress_if_dcx(bytes)?.into_owned();
+        let table = ParamTable::parse(&data)?;
+        Ok(Self { data, table })
+    }
+
+    /// Returns the parsed [`ParamTable`] index.
+    pub fn table(&self) -> &ParamTable {
+        &self.table
+    }
+
+    /// Returns the raw decompressed `PARAM` byte slice.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Decodes a single row by `id` using `def`.
+    pub fn decode_row(&self, id: u32, def: &ParamDef) -> Result<DecodedParamRow, FormatError> {
+        self.table.decode_row(&self.data, id, def)
+    }
+
+    /// Decodes every row in the table using `def`.
+    pub fn decode_all_rows(&self, def: &ParamDef) -> Result<Vec<DecodedParamRow>, FormatError> {
+        self.table.decode_all_rows(&self.data, def)
+    }
+}
+
+impl ParamTable {
+    /// Parses a `PARAM` table header and its row descriptor entries (32-bit classic and 64-bit SotFS).
+    pub fn parse(data: &[u8]) -> Result<Self, FormatError> {
+        if data.len() < 0x30 {
+            return Err(FormatError::UnexpectedEof {
+                context: "PARAM header",
+                offset: data.len(),
+                needed: 0x30 - data.len(),
+            });
+        }
+
+        let endian_flag = data[0x2C];
+        let big_endian = endian_flag == 0xFF || endian_flag == 1;
+        let mut cursor = BinaryCursor::new(data);
+
+        let strings_offset = read_u32(&mut cursor, big_endian, "PARAM strings_offset")?;
+        let short_data_offset = read_u16(&mut cursor, big_endian, "PARAM short_data_offset")?;
+        let _unk06 = read_u16(&mut cursor, big_endian, "PARAM unk06")?;
+        let data_version = read_u16(&mut cursor, big_endian, "PARAM paramdef_data_version")?;
+        let row_count = read_u16(&mut cursor, big_endian, "PARAM row_count")?;
+
+        let raw_type = cursor.read_array::<32>("PARAM param_type")?;
         let _endianness = cursor.read_u8("PARAM endianness")?;
         let format_2d = cursor.read_u8("PARAM format_2d")?;
         let format_2e = cursor.read_u8("PARAM format_2e")?;
         let _paramdef_format_version = cursor.read_u8("PARAM paramdef_format_version")?;
 
-        // Classic 32-bit row descriptors (12 bytes each); 64-bit extended tables begin at offset 0x40.
-        if (format_2d & 0x80) != 0 {
+        let param_type = if (format_2d & 0x80) != 0 {
+            let type_off = u64::from_le_bytes([
+                raw_type[4],
+                raw_type[5],
+                raw_type[6],
+                raw_type[7],
+                raw_type[8],
+                raw_type[9],
+                raw_type[10],
+                raw_type[11],
+            ]);
+            let off = usize::try_from(type_off).map_err(|_| FormatError::MalformedRecord {
+                format: "PARAM",
+                detail: "param_type offset exceeds addressable memory".to_owned(),
+            })?;
+            if off == 0 || off >= data.len() {
+                String::new()
+            } else {
+                cursor.read_cstring_at(off, "PARAM")?
+            }
+        } else {
+            let type_end = raw_type.iter().position(|&b| b == 0).unwrap_or(32);
+            std::str::from_utf8(&raw_type[..type_end])
+                .map_err(|_| FormatError::InvalidEncoding { format: "PARAM" })?
+                .to_owned()
+        };
+
+        let is_64bit =
+            (format_2d & 0x04) != 0 || ((format_2d & 0x80) != 0 && short_data_offset == 0);
+        if is_64bit {
             let _header_ext = cursor.read_bytes(16, "PARAM 64-bit header extension")?;
         }
 
         let mut rows = Vec::with_capacity(row_count as usize);
         for _ in 0..row_count {
-            if (format_2d & 0x80) != 0 {
-                let id = cursor.read_u32_le("PARAM row id")?;
-                let _pad = cursor.read_u32_le("PARAM row pad")?;
-                let data_offset = cursor.read_u64_le("PARAM row data_offset")? as u32;
-                let param_offset = cursor.read_u64_le("PARAM row param_offset")? as u32;
+            if is_64bit {
+                let id = read_u32(&mut cursor, big_endian, "PARAM row id")?;
+                let _pad = read_u32(&mut cursor, big_endian, "PARAM row pad")?;
+                let data_offset =
+                    read_u64(&mut cursor, big_endian, "PARAM row data_offset")? as u32;
+                let param_offset =
+                    read_u64(&mut cursor, big_endian, "PARAM row param_offset")? as u32;
                 rows.push(ParamRowDescriptor {
                     id,
                     data_offset,
                     param_offset,
                 });
             } else {
-                let id = cursor.read_u32_le("PARAM row id")?;
-                let data_offset = cursor.read_u32_le("PARAM row data_offset")?;
-                let param_offset = cursor.read_u32_le("PARAM row param_offset")?;
+                let id = read_u32(&mut cursor, big_endian, "PARAM row id")?;
+                let data_offset = read_u32(&mut cursor, big_endian, "PARAM row data_offset")?;
+                let param_offset = read_u32(&mut cursor, big_endian, "PARAM row param_offset")?;
                 rows.push(ParamRowDescriptor {
                     id,
                     data_offset,
@@ -75,16 +152,262 @@ impl ParamTable {
         Ok(Self {
             strings_offset,
             short_data_offset,
+            data_version,
+            big_endian,
             format_2d,
             format_2e,
             param_type,
             rows,
         })
     }
+
+    /// Finds a row descriptor by `id`, returning `(row_index, descriptor)`.
+    pub fn find_row(&self, id: u32) -> Option<(usize, &ParamRowDescriptor)> {
+        let is_sorted = self.rows.windows(2).all(|w| w[0].id < w[1].id);
+        if is_sorted {
+            self.rows
+                .binary_search_by_key(&id, |r| r.id)
+                .ok()
+                .map(|idx| (idx, &self.rows[idx]))
+        } else {
+            self.rows.iter().enumerate().find(|(_, r)| r.id == id)
+        }
+    }
+
+    /// Reads the optional row name from the `PARAM` string table.
+    pub fn row_name(
+        &self,
+        data: &[u8],
+        row: &ParamRowDescriptor,
+    ) -> Result<Option<String>, FormatError> {
+        let off = row.param_offset as usize;
+        if off == 0 || off >= data.len() {
+            return Ok(None);
+        }
+        let cursor = BinaryCursor::new(data);
+        let text = if (self.format_2e & 0x01) != 0 {
+            if self.big_endian {
+                cursor.read_utf16be_at(off, "PARAM row name")?
+            } else {
+                cursor.read_utf16le_at(off, "PARAM row name")?
+            }
+        } else {
+            cursor.read_cstring_at(off, "PARAM row name")?
+        };
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
+    }
+
+    /// Returns the raw `row_size`-byte data slice for row `id`.
+    pub fn row_bytes<'a>(
+        &self,
+        data: &'a [u8],
+        id: u32,
+        row_size: usize,
+    ) -> Result<&'a [u8], FormatError> {
+        let (_, row) = self
+            .find_row(id)
+            .ok_or_else(|| FormatError::EntryNotFound {
+                format: "PARAM",
+                entry: format!("row {id}"),
+            })?;
+        slice_row_bytes(data, row, row_size)
+    }
+
+    /// Decodes a single row by `id` using `def`.
+    pub fn decode_row(
+        &self,
+        data: &[u8],
+        id: u32,
+        def: &ParamDef,
+    ) -> Result<DecodedParamRow, FormatError> {
+        self.validate_schema(def)?;
+        let (_, row) = self
+            .find_row(id)
+            .ok_or_else(|| FormatError::EntryNotFound {
+                format: "PARAM",
+                entry: format!("row {id}"),
+            })?;
+        let slice = slice_row_bytes(data, row, def.row_byte_size())?;
+        let name = self.row_name(data, row)?;
+        def.decode_row_slice(row.id, name, slice)
+    }
+
+    /// Decodes every row in the table using `def`.
+    pub fn decode_all_rows(
+        &self,
+        data: &[u8],
+        def: &ParamDef,
+    ) -> Result<Vec<DecodedParamRow>, FormatError> {
+        self.validate_schema(def)?;
+        let row_size = def.row_byte_size();
+        let mut out = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let slice = slice_row_bytes(data, row, row_size)?;
+            let name = self.row_name(data, row)?;
+            out.push(def.decode_row_slice(row.id, name, slice)?);
+        }
+        Ok(out)
+    }
+
+    fn validate_schema(&self, def: &ParamDef) -> Result<(), FormatError> {
+        if !self.param_type.is_empty() && self.param_type != def.param_type {
+            return Err(FormatError::SchemaMismatch {
+                expected: def.param_type.clone(),
+                found: self.param_type.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Clean-room encoder producing a little-endian `PARAM` table for unit tests.
+pub fn encode_param_table(
+    param_type: &str,
+    data_version: u16,
+    is_64bit: bool,
+    unicode_names: bool,
+    rows: &[(u32, Option<&str>, &[u8])],
+) -> Vec<u8> {
+    let header_size = if is_64bit { 0x40 } else { 0x30 };
+    let desc_size = if is_64bit { 24 } else { 12 };
+    let data_start = header_size + rows.len() * desc_size;
+
+    let mut data_blob = Vec::new();
+    let mut data_offsets = Vec::with_capacity(rows.len());
+    for (_, _, payload) in rows {
+        data_offsets.push(data_start + data_blob.len());
+        data_blob.extend_from_slice(payload);
+    }
+
+    let strings_offset = data_start + data_blob.len();
+    let mut strings_blob = Vec::new();
+    let mut name_offsets = Vec::with_capacity(rows.len());
+    for (_, name, _) in rows {
+        match name {
+            Some(s) if !s.is_empty() => {
+                name_offsets.push(strings_offset + strings_blob.len());
+                if unicode_names {
+                    for u in s.encode_utf16() {
+                        strings_blob.extend_from_slice(&u.to_le_bytes());
+                    }
+                    strings_blob.extend_from_slice(&0u16.to_le_bytes());
+                } else {
+                    strings_blob.extend_from_slice(s.as_bytes());
+                    strings_blob.push(0);
+                }
+            }
+            _ => name_offsets.push(0),
+        }
+    }
+
+    let format_2d = if is_64bit { 0x04 } else { 0x03 };
+    let format_2e = if unicode_names { 0x07 } else { 0x06 };
+    let short_data_offset = if is_64bit { 0 } else { data_start as u16 };
+
+    let mut out = Vec::with_capacity(strings_offset + strings_blob.len());
+    out.extend_from_slice(&(strings_offset as u32).to_le_bytes());
+    out.extend_from_slice(&short_data_offset.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // unk06
+    out.extend_from_slice(&data_version.to_le_bytes());
+    out.extend_from_slice(&(rows.len() as u16).to_le_bytes());
+
+    let mut ptype = [0u8; 32];
+    let copy_len = param_type.len().min(32);
+    ptype[..copy_len].copy_from_slice(&param_type.as_bytes()[..copy_len]);
+    out.extend_from_slice(&ptype);
+    out.extend_from_slice(&[0, format_2d, format_2e, 0x02]);
+
+    if is_64bit {
+        out.extend_from_slice(&(data_start as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    for (idx, (id, _, _)) in rows.iter().enumerate() {
+        if is_64bit {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data_offsets[idx] as u64).to_le_bytes());
+            out.extend_from_slice(&(name_offsets[idx] as u64).to_le_bytes());
+        } else {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(data_offsets[idx] as u32).to_le_bytes());
+            out.extend_from_slice(&(name_offsets[idx] as u32).to_le_bytes());
+        }
+    }
+
+    out.extend_from_slice(&data_blob);
+    out.extend_from_slice(&strings_blob);
+    out
+}
+
+fn slice_row_bytes<'a>(
+    data: &'a [u8],
+    row: &ParamRowDescriptor,
+    row_size: usize,
+) -> Result<&'a [u8], FormatError> {
+    let start = row.data_offset as usize;
+    let end = start
+        .checked_add(row_size)
+        .ok_or(FormatError::UnexpectedEof {
+            context: "PARAM row slice",
+            offset: start,
+            needed: row_size,
+        })?;
+    if end > data.len() {
+        return Err(FormatError::UnexpectedEof {
+            context: "PARAM row slice",
+            offset: data.len(),
+            needed: end - data.len(),
+        });
+    }
+    Ok(&data[start..end])
+}
+
+fn read_u16(
+    cursor: &mut BinaryCursor<'_>,
+    big_endian: bool,
+    context: &'static str,
+) -> Result<u16, FormatError> {
+    if big_endian {
+        cursor.read_u16_be(context)
+    } else {
+        cursor.read_u16_le(context)
+    }
+}
+
+fn read_u32(
+    cursor: &mut BinaryCursor<'_>,
+    big_endian: bool,
+    context: &'static str,
+) -> Result<u32, FormatError> {
+    if big_endian {
+        cursor.read_u32_be(context)
+    } else {
+        cursor.read_u32_le(context)
+    }
+}
+
+fn read_u64(
+    cursor: &mut BinaryCursor<'_>,
+    big_endian: bool,
+    context: &'static str,
+) -> Result<u64, FormatError> {
+    if big_endian {
+        cursor.read_u64_be(context)
+    } else {
+        cursor.read_u64_le(context)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::dcx::encode_dcx_dflt;
+    use crate::paramdef::{ParamFieldType, ParamValue};
+
     use super::*;
 
     #[test]
@@ -114,5 +437,69 @@ mod tests {
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.rows[0].id, 1000);
         assert_eq!(table.rows[1].id, 1010);
+    }
+
+    #[test]
+    fn decodes_64bit_sotfs_param_rows_and_dcx_wrapped_param_file() {
+        let def = ParamDef::new("RING_PARAM", 4)
+            .with_def_str("f32 Weight")
+            .unwrap()
+            .with_def_str("f32 Durability")
+            .unwrap()
+            .with_def_str("s32 Repair Cost")
+            .unwrap()
+            .with_def_str("s32 Item Discovery")
+            .unwrap();
+        assert_eq!(def.fields[0].field_type, ParamFieldType::F32);
+
+        let r0 = def
+            .encode_row_values(&[
+                ParamValue::F32(0.5),
+                ParamValue::F32(95.0),
+                ParamValue::I32(1200),
+                ParamValue::I32(0),
+            ])
+            .unwrap();
+        let r1 = def
+            .encode_row_values(&[
+                ParamValue::F32(1.0),
+                ParamValue::F32(25.0),
+                ParamValue::I32(1500),
+                ParamValue::I32(100),
+            ])
+            .unwrap();
+
+        let raw_param = encode_param_table(
+            "RING_PARAM",
+            4,
+            true,
+            true,
+            &[
+                (4001, Some("Royal Soldier's Ring +2"), &r0),
+                (4002, Some("Covetous Gold Serpent Ring +2"), &r1),
+            ],
+        );
+        let dcx_param = encode_dcx_dflt(&raw_param);
+        let file = ParamFile::parse(&dcx_param).unwrap();
+        let decoded = file.decode_row(4001, &def).unwrap();
+        assert_eq!(decoded.name.as_deref(), Some("Royal Soldier's Ring +2"));
+        assert_eq!(decoded.req_f32("Weight").unwrap(), 0.5);
+        assert_eq!(decoded.req_f32("Durability").unwrap(), 95.0);
+        assert_eq!(decoded.req_i32("Repair Cost").unwrap(), 1200);
+
+        let all = file.decode_all_rows(&def).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].req_i32("Item Discovery").unwrap(), 100);
+    }
+
+    #[test]
+    fn rejects_schema_mismatch_on_decode() {
+        let raw_param = encode_param_table("RING_PARAM", 4, true, false, &[]);
+        let table = ParamTable::parse(&raw_param).unwrap();
+        let wrong_def = ParamDef::new("ARMOR_PARAM", 7);
+        assert!(matches!(
+            table.decode_all_rows(&raw_param, &wrong_def),
+            Err(FormatError::SchemaMismatch { .. })
+        ));
     }
 }

@@ -23,6 +23,12 @@ pub enum ActionState {
         total_frames: u32,
         iframes: u32,
     },
+    Backstep {
+        frame: u32,
+        startup_frames: u32,
+        iframes: u32,
+        total_frames: u32,
+    },
     Attack {
         frame: u32,
         startup: u32,
@@ -77,6 +83,7 @@ impl CharacterStateMachine {
                     Ok(())
                 }
                 ActionState::Roll { .. }
+                | ActionState::Backstep { .. }
                 | ActionState::Attack { .. }
                 | ActionState::Stagger { .. } => Err(StateTransitionError::ActionLocked),
                 ActionState::Dead => Err(StateTransitionError::CharacterDead),
@@ -102,6 +109,24 @@ impl CharacterStateMachine {
                         frame: next,
                         total_frames,
                         iframes,
+                    }
+                }
+            }
+            ActionState::Backstep {
+                frame,
+                startup_frames,
+                iframes,
+                total_frames,
+            } => {
+                let next = frame.saturating_add(1);
+                if next >= total_frames {
+                    ActionState::Idle
+                } else {
+                    ActionState::Backstep {
+                        frame: next,
+                        startup_frames,
+                        iframes,
+                        total_frames,
                     }
                 }
             }
@@ -137,9 +162,18 @@ impl CharacterStateMachine {
         };
     }
 
-    /// Returns `true` when the character currently has roll invulnerability frames.
+    /// Returns `true` when the character currently has roll or backstep invulnerability frames.
     pub fn is_invulnerable(&self) -> bool {
-        matches!(self.state, ActionState::Roll { frame, iframes, .. } if frame < iframes)
+        match self.state {
+            ActionState::Roll { frame, iframes, .. } => frame < iframes,
+            ActionState::Backstep {
+                frame,
+                startup_frames,
+                iframes,
+                ..
+            } => frame >= startup_frames && frame < startup_frames.saturating_add(iframes),
+            _ => false,
+        }
     }
 
     /// Returns `true` when an attack hitbox window is currently active.

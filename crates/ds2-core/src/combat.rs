@@ -1,8 +1,40 @@
-//! Clean-room combat hit resolution, elemental mitigation, and poise breaks.
+//! Clean-room SotFS combat hit resolution, defense mitigation, counter/sweet-spot multipliers,
+//! and poise regeneration.
 
 use serde::{Deserialize, Serialize};
 
+use crate::equipment::PhysicalDamageType;
 use crate::state_machine::{ActionState, CharacterStateMachine};
+
+/// Continuous passive poise regeneration rate in Dark Souls II (poise points/second).
+pub const POISE_REGEN_PER_SEC: f32 = 0.56;
+
+/// Innate player elemental defense baseline (`100` points = `10%` base mitigation).
+pub const PLAYER_INNATE_ELEMENTAL_DEF: f32 = 100.0;
+
+/// Spacing zone for weapons with sweet-spot mechanics (e.g. Halberds, Axes, Hammers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SweetSpotZone {
+    #[default]
+    Standard,
+    /// Active blade sweet-spot (`9/8 = 1.125x` post-defense damage).
+    SweetSpot,
+    /// Close-range shaft hit (`1.0x`).
+    CloseShaft,
+    /// Late/whiff sour-spot (`4/5 = 0.8x` post-defense damage).
+    LateSourSpot,
+}
+
+impl SweetSpotZone {
+    /// Post-defense damage multiplier for this hit zone.
+    pub fn multiplier(self) -> f32 {
+        match self {
+            Self::Standard | Self::CloseShaft => 1.0,
+            Self::SweetSpot => 1.125,
+            Self::LateSourSpot => 0.8,
+        }
+    }
+}
 
 /// Incoming multi-type damage and poise impulse from an attack hitbox.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -13,23 +45,94 @@ pub struct DamagePacket {
     pub lightning: f32,
     pub dark: f32,
     pub poise_damage: f32,
+    pub physical_type: PhysicalDamageType,
+    pub motion_multiplier: f32,
+    /// Weapon counter strength (`100` = no bonus, `140` = `1.4x`, `150` = `1.5x`).
+    pub counter_strength: u16,
+    /// Whether the attacker has the Old Leo Ring active (`1.125x` counter on Thrust).
+    pub leo_ring_active: bool,
+    pub sweet_spot: SweetSpotZone,
 }
 
-/// Defender mitigation profile (`elemental_resist`: `[magic, fire, lightning, dark]`).
+impl Default for DamagePacket {
+    fn default() -> Self {
+        Self {
+            physical: 0.0,
+            magic: 0.0,
+            fire: 0.0,
+            lightning: 0.0,
+            dark: 0.0,
+            poise_damage: 0.0,
+            physical_type: PhysicalDamageType::Standard,
+            motion_multiplier: 1.0,
+            counter_strength: 100,
+            leo_ring_active: false,
+            sweet_spot: SweetSpotZone::Standard,
+        }
+    }
+}
+
+impl DamagePacket {
+    /// Convenience constructor for a standard physical attack with `1.0x` motion value.
+    pub fn simple_physical(physical: f32, poise_damage: f32) -> Self {
+        Self {
+            physical,
+            poise_damage,
+            ..Self::default()
+        }
+    }
+
+    fn has_positive_damage(&self) -> bool {
+        (self.physical > 0.0
+            || self.magic > 0.0
+            || self.fire > 0.0
+            || self.lightning > 0.0
+            || self.dark > 0.0)
+            && self.motion_multiplier > 0.0
+    }
+}
+
+/// Defender mitigation profile (`elemental_def`: `[Magic, Fire, Lightning, Dark]` defense points).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DefenseProfile {
     pub physical_def: f32,
-    pub elemental_resist: [f32; 4],
+    pub slash_def: Option<f32>,
+    pub strike_def: Option<f32>,
+    pub thrust_def: Option<f32>,
+    pub elemental_def: [f32; 4],
+    pub innate_elemental_def: f32,
     pub max_poise: f32,
 }
 
 impl Default for DefenseProfile {
     fn default() -> Self {
         Self {
-            physical_def: 50.0,
-            elemental_resist: [0.1, 0.1, 0.1, 0.1],
+            physical_def: 55.0,
+            slash_def: None,
+            strike_def: None,
+            thrust_def: None,
+            elemental_def: [0.0; 4],
+            innate_elemental_def: PLAYER_INNATE_ELEMENTAL_DEF,
             max_poise: 40.0,
         }
+    }
+}
+
+impl DefenseProfile {
+    /// Returns the physical defense value applicable to `dmg_type`.
+    pub fn physical_def_for(&self, dmg_type: PhysicalDamageType) -> f32 {
+        match dmg_type {
+            PhysicalDamageType::Standard => self.physical_def,
+            PhysicalDamageType::Slash => self.slash_def.unwrap_or(self.physical_def),
+            PhysicalDamageType::Strike => self.strike_def.unwrap_or(self.physical_def),
+            PhysicalDamageType::Thrust => self.thrust_def.unwrap_or(self.physical_def),
+        }
+    }
+
+    /// Computes linear elemental mitigation ratio (`0.0..=0.99`) for channel `idx` (`0..4`).
+    pub fn elemental_mitigation_ratio(&self, idx: usize) -> f32 {
+        let total_pts = (self.innate_elemental_def + self.elemental_def[idx]).max(0.0);
+        (total_pts / 1000.0).clamp(0.0, 0.99)
     }
 }
 
@@ -38,7 +141,10 @@ impl Default for DefenseProfile {
 pub struct Combatant {
     pub hp: i32,
     pub stamina: f32,
+    pub max_stamina: f32,
+    pub stamina_regen_per_sec: f32,
     pub poise: f32,
+    pub hyper_armor_active: bool,
     pub defense: DefenseProfile,
     pub fsm: CharacterStateMachine,
 }
@@ -49,9 +155,30 @@ impl Combatant {
         Self {
             hp,
             stamina,
+            max_stamina: stamina,
+            stamina_regen_per_sec: crate::stats::BASE_STAMINA_REGEN_PER_SEC,
             poise: defense.max_poise,
+            hyper_armor_active: false,
             defense,
             fsm: CharacterStateMachine::new(),
+        }
+    }
+
+    /// Advances one 60 FPS simulation frame: ticks FSM, regenerates poise (`0.56/s`), and regenerates stamina.
+    pub fn tick_frame(&mut self) {
+        self.fsm.tick_frame();
+        if self.hp <= 0 || self.fsm.state() == ActionState::Dead {
+            return;
+        }
+        if self.poise < self.defense.max_poise {
+            self.poise = (self.poise + POISE_REGEN_PER_SEC / 60.0).min(self.defense.max_poise);
+        }
+        if matches!(
+            self.fsm.state(),
+            ActionState::Idle | ActionState::Locomotion
+        ) && self.stamina < self.max_stamina
+        {
+            self.stamina = (self.stamina + self.stamina_regen_per_sec / 60.0).min(self.max_stamina);
         }
     }
 }
@@ -64,7 +191,8 @@ pub enum HitOutcome {
     AlreadyDead,
 }
 
-/// Applies clean-room damage mitigation, i-frame evasion, poise depletion, and stagger/death transitions.
+/// Resolves an incoming [`DamagePacket`] using exact SotFS physical/elemental mitigation,
+/// counter-hit & sweet-spot multipliers, and hyper-armor poise rules.
 pub fn resolve_hit(target: &mut Combatant, packet: &DamagePacket) -> HitOutcome {
     if target.hp <= 0 || target.fsm.state() == ActionState::Dead {
         return HitOutcome::AlreadyDead;
@@ -74,31 +202,76 @@ pub fn resolve_hit(target: &mut Combatant, packet: &DamagePacket) -> HitOutcome 
         return HitOutcome::EvadedByIframes;
     }
 
-    // Physical defense uses a smooth diminishing-returns curve; elemental resists clamp to 99%.
-    let phys_mitigation = 100.0 / (100.0 + target.defense.physical_def.max(0.0));
-    let phys_dmg = packet.physical.max(0.0) * phys_mitigation;
+    let mv = packet.motion_multiplier.max(0.0);
+    let raw_phys = packet.physical.max(0.0) * mv;
+    let phys_def = target
+        .defense
+        .physical_def_for(packet.physical_type)
+        .max(0.0);
+    let mitigated_phys = if raw_phys > 0.0 {
+        (raw_phys - 0.2 * phys_def).max(raw_phys * 0.10)
+    } else {
+        0.0
+    };
 
     let elem_inputs = [packet.magic, packet.fire, packet.lightning, packet.dark];
-    let elem_dmg: f32 = elem_inputs
+    let mitigated_elem: f32 = elem_inputs
         .iter()
-        .zip(target.defense.elemental_resist.iter())
-        .map(|(&dmg, &res)| dmg.max(0.0) * (1.0 - res.clamp(0.0, 0.99)))
+        .enumerate()
+        .map(|(idx, &dmg)| {
+            let scaled = f64::from(dmg.max(0.0)) * f64::from(mv);
+            let total_pts = f64::from(
+                (target.defense.innate_elemental_def + target.defense.elemental_def[idx])
+                    .clamp(0.0, 990.0),
+            );
+            (scaled * ((1000.0 - total_pts) / 1000.0)) as f32
+        })
         .sum();
 
-    let total_damage = (phys_dmg + elem_dmg).round().max(1.0) as i32;
+    let is_counter = matches!(target.fsm.state(), ActionState::Attack { .. });
+    let counter_mult = if is_counter {
+        let base_counter = f32::from(packet.counter_strength.max(100)) / 100.0;
+        let leo_mult =
+            if packet.leo_ring_active && packet.physical_type == PhysicalDamageType::Thrust {
+                1.125
+            } else {
+                1.0
+            };
+        base_counter * leo_mult
+    } else {
+        1.0
+    };
+
+    let sweet_mult = packet.sweet_spot.multiplier();
+    let final_phys = mitigated_phys * counter_mult * sweet_mult;
+    let final_elem = mitigated_elem * sweet_mult;
+
+    let total_damage = if packet.has_positive_damage() {
+        (final_phys + final_elem).floor().max(1.0) as i32
+    } else {
+        0
+    };
     target.hp = (target.hp - total_damage).max(0);
 
     let mut poise_broken = false;
     if target.hp == 0 {
         let _ = target.fsm.transition(ActionState::Dead);
     } else {
-        target.poise -= packet.poise_damage.max(0.0);
-        if target.poise <= 0.0 {
-            poise_broken = true;
-            target.poise = target.defense.max_poise;
-            let _ = target
-                .fsm
-                .transition(ActionState::Stagger { remaining_frames: 24 });
+        let hyper_mult = if target.hyper_armor_active && target.fsm.is_attack_active() {
+            0.5
+        } else {
+            1.0
+        };
+        let effective_poise_dmg = packet.poise_damage.max(0.0) * hyper_mult;
+        if effective_poise_dmg > 0.0 {
+            target.poise -= effective_poise_dmg;
+            if target.poise <= 0.0 {
+                poise_broken = true;
+                target.poise = target.defense.max_poise;
+                let _ = target.fsm.transition(ActionState::Stagger {
+                    remaining_frames: 24,
+                });
+            }
         }
     }
 
@@ -120,23 +293,19 @@ mod tests {
             .transition(ActionState::Roll {
                 frame: 0,
                 total_frames: 28,
-                iframes: 11,
+                iframes: 22,
             })
             .unwrap();
 
-        let packet = DamagePacket {
-            physical: 250.0,
-            magic: 0.0,
-            fire: 0.0,
-            lightning: 0.0,
-            dark: 0.0,
-            poise_damage: 50.0,
-        };
+        let packet = DamagePacket::simple_physical(250.0, 50.0);
 
-        assert_eq!(resolve_hit(&mut defender, &packet), HitOutcome::EvadedByIframes);
+        assert_eq!(
+            resolve_hit(&mut defender, &packet),
+            HitOutcome::EvadedByIframes
+        );
         assert_eq!(defender.hp, 1000);
 
-        for _ in 0..11 {
+        for _ in 0..22 {
             defender.fsm.tick_frame();
         }
         assert!(!defender.fsm.is_invulnerable());
@@ -149,14 +318,7 @@ mod tests {
     #[test]
     fn poise_break_triggers_stagger_and_lethal_hit_sets_dead() {
         let mut defender = Combatant::new(300, 100.0, DefenseProfile::default());
-        let heavy = DamagePacket {
-            physical: 120.0,
-            magic: 0.0,
-            fire: 0.0,
-            lightning: 0.0,
-            dark: 0.0,
-            poise_damage: 45.0,
-        };
+        let heavy = DamagePacket::simple_physical(120.0, 45.0);
 
         let outcome = resolve_hit(&mut defender, &heavy);
         assert!(matches!(
@@ -173,14 +335,7 @@ mod tests {
             }
         ));
 
-        let lethal = DamagePacket {
-            physical: 900.0,
-            magic: 0.0,
-            fire: 0.0,
-            lightning: 0.0,
-            dark: 0.0,
-            poise_damage: 10.0,
-        };
+        let lethal = DamagePacket::simple_physical(900.0, 10.0);
         assert!(matches!(
             resolve_hit(&mut defender, &lethal),
             HitOutcome::Hit { .. }

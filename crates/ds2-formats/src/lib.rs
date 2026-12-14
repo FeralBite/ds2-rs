@@ -4,7 +4,9 @@
 //! - [`bhd_bdt`]: `BHD5` archive index headers and `BDF4` (`BDT`) data containers
 //! - [`bnd4`]: `BND4` binder containers
 //! - [`dcx`]: `DCX` (`DFLT`/zlib and `ZSTD`) compression containers
-//! - [`param`]: `PARAM` gameplay parameter tables
+//! - [`regulation`]: `enc_regulation.bnd.dcx` AES-CBC decryption wrapper
+//! - [`paramdef`]: `PARAMDEF` typed schema definitions and bitfield readers
+//! - [`param`]: `PARAM` gameplay parameter tables and row decoding
 //! - [`fmg`]: `FMG` localized UTF-16LE string tables
 //! - [`tpf`]: `TPF` texture package headers
 //! - [`flver`]: `FLVER` 3D model headers
@@ -17,9 +19,20 @@ pub mod flver;
 pub mod fmg;
 pub mod morpheme;
 pub mod param;
+pub mod paramdef;
+pub mod regulation;
 pub mod tpf;
 
 pub use dcx::{DcxCompression, DcxHeader, decompress_dcx, decompress_if_dcx, is_dcx};
+pub use fmg::{FmgCatalog, FmgTable, LocalizedItemText};
+pub use param::{ParamFile, ParamRowDescriptor, ParamTable};
+pub use paramdef::{
+    DecodedParamField, DecodedParamRow, ParamDef, ParamFieldDef, ParamFieldType, ParamValue,
+};
+pub use regulation::{
+    DS2_REGULATION_AES_IV_ENV, DS2_REGULATION_AES_KEY_ENV, RegulationAesKey, RegulationKeyConfig,
+    decrypt_regulation_bytes, encrypt_regulation_cbc, unwrap_regulation_archive,
+};
 
 use thiserror::Error;
 
@@ -70,6 +83,15 @@ pub enum FormatError {
 
     #[error("entry '{entry}' not found in {format}")]
     EntryNotFound { format: &'static str, entry: String },
+
+    #[error("invalid decryption key for {format}: {detail}")]
+    InvalidKey {
+        format: &'static str,
+        detail: String,
+    },
+
+    #[error("PARAM schema mismatch: expected '{expected}', found '{found}'")]
+    SchemaMismatch { expected: String, found: String },
 }
 
 /// Bounds-checked cursor for reading little-endian and big-endian binary structures.
@@ -166,8 +188,16 @@ impl<'a> BinaryCursor<'a> {
         Ok(self.read_array::<1>(context)?[0])
     }
 
+    pub fn read_i8(&mut self, context: &'static str) -> Result<i8, FormatError> {
+        Ok(i8::from_le_bytes(self.read_array::<1>(context)?))
+    }
+
     pub fn read_u16_le(&mut self, context: &'static str) -> Result<u16, FormatError> {
         Ok(u16::from_le_bytes(self.read_array::<2>(context)?))
+    }
+
+    pub fn read_i16_le(&mut self, context: &'static str) -> Result<i16, FormatError> {
+        Ok(i16::from_le_bytes(self.read_array::<2>(context)?))
     }
 
     pub fn read_u32_le(&mut self, context: &'static str) -> Result<u32, FormatError> {
@@ -186,8 +216,16 @@ impl<'a> BinaryCursor<'a> {
         Ok(f32::from_le_bytes(self.read_array::<4>(context)?))
     }
 
+    pub fn read_f64_le(&mut self, context: &'static str) -> Result<f64, FormatError> {
+        Ok(f64::from_le_bytes(self.read_array::<8>(context)?))
+    }
+
     pub fn read_u16_be(&mut self, context: &'static str) -> Result<u16, FormatError> {
         Ok(u16::from_be_bytes(self.read_array::<2>(context)?))
+    }
+
+    pub fn read_i16_be(&mut self, context: &'static str) -> Result<i16, FormatError> {
+        Ok(i16::from_be_bytes(self.read_array::<2>(context)?))
     }
 
     pub fn read_u32_be(&mut self, context: &'static str) -> Result<u32, FormatError> {
@@ -200,6 +238,14 @@ impl<'a> BinaryCursor<'a> {
 
     pub fn read_u64_be(&mut self, context: &'static str) -> Result<u64, FormatError> {
         Ok(u64::from_be_bytes(self.read_array::<8>(context)?))
+    }
+
+    pub fn read_f32_be(&mut self, context: &'static str) -> Result<f32, FormatError> {
+        Ok(f32::from_be_bytes(self.read_array::<4>(context)?))
+    }
+
+    pub fn read_f64_be(&mut self, context: &'static str) -> Result<f64, FormatError> {
+        Ok(f64::from_be_bytes(self.read_array::<8>(context)?))
     }
 
     /// Reads a UTF-16LE null-terminated string starting at an absolute `offset`.

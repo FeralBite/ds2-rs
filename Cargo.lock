@@ -282,6 +282,8 @@ dependencies = [
 name = "ds2-core"
 version = "0.1.0"
 dependencies = [
+ "ds2-formats",
+ "ds2-vfs",
  "serde",
  "thiserror",
 ]
@@ -290,6 +292,7 @@ dependencies = [
 name = "ds2-formats"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bitflags",
  "flate2",
  "glam",
