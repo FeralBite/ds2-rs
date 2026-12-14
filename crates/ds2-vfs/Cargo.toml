@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aes.workspace = true
+ds2-formats.workspace = true
+num-bigint.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

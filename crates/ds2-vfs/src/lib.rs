@@ -1,6 +1,7 @@
 //! Virtual file system and priority-layered mod override loader for `ds2-rs`.
 
 pub mod archive;
+pub mod crypto;
 pub mod manifest;
 mod toml_lite;
 
@@ -15,8 +16,12 @@ use thiserror::Error;
 use tracing::{debug, warn};
 
 pub use archive::{
-    Bhd5ArchiveEntry, Bhd5ArchiveHeader, Bhd5ArchiveIndex, BhdBdtSource, bhd5_hash_path,
-    encode_bhd_bdt_archive,
+    Bhd5ArchiveEntry, Bhd5ArchiveHeader, Bhd5ArchiveIndex, BhdBdtSource, EncryptedBhdEntry,
+    bhd5_hash_path, encode_bhd_bdt_archive, encode_encrypted_bhd_bdt_archive,
+};
+pub use crypto::{
+    Bhd5AesKey, Bhd5AesRange, BhdKeyConfig, DS2_BHD_RSA_EXPONENT_ENV, DS2_BHD_RSA_KEY_ENV,
+    DS2_BHD_RSA_KEY_PATH_ENV, DS2_BHD_RSA_MODULUS_ENV, RsaPublicKey,
 };
 pub use manifest::{LoadOrder, LoadedMod, ModDependency, ModManifest};
 
@@ -36,9 +41,14 @@ pub const MOD_BASE_PRIORITY: i32 = 100;
 pub const KNOWN_RETAIL_ARCHIVES: &[(&str, &str)] = &[
     ("GameDataEbl.bhd", "GameDataEbl.bdt"),
     ("DataEbl.bhd", "DataEbl.bdt"),
+    ("LqChrEbl.bhd", "LqChrEbl.bdt"),
+    ("LqMapEbl.bhd", "LqMapEbl.bdt"),
+    ("LqObjEbl.bhd", "LqObjEbl.bdt"),
+    ("LqPartsEbl.bhd", "LqPartsEbl.bdt"),
     ("HqChrEbl.bhd", "HqChrEbl.bdt"),
     ("HqMapEbl.bhd", "HqMapEbl.bdt"),
     ("HqObjEbl.bhd", "HqObjEbl.bdt"),
+    ("HqPartsEbl.bhd", "HqPartsEbl.bdt"),
 ];
 
 /// Errors returned by virtual file system operations.
@@ -53,7 +63,9 @@ pub enum VfsError {
     NotFound(String),
 
     /// `DS2_GAME_DIR` environment variable was unset or empty.
-    #[error("{DS2_GAME_DIR_ENV} is not set; set {DS2_GAME_DIR_ENV} to your Dark Souls II: Scholar of the First Sin directory")]
+    #[error(
+        "{DS2_GAME_DIR_ENV} is not set; set {DS2_GAME_DIR_ENV} to your Dark Souls II: Scholar of the First Sin directory"
+    )]
     GameDirNotConfigured,
 
     /// `DS2_GAME_DIR` does not point to an existing directory.
@@ -97,6 +109,18 @@ pub enum VfsError {
         path: String,
         #[source]
         source: std::io::Error,
+    },
+
+    /// Invalid RSA or AES decryption key configuration.
+    #[error("invalid archive decryption key: {detail}")]
+    InvalidKey { detail: String },
+
+    /// Failed to decompress a `DCX`-wrapped asset read through the VFS.
+    #[error("failed to decompress '{path}': {source}")]
+    Decompression {
+        path: String,
+        #[source]
+        source: ds2_formats::FormatError,
     },
 }
 
@@ -344,6 +368,20 @@ impl VirtualFileSystem {
         Ok(vfs)
     }
 
+    /// Builds a priority-ordered [`VirtualFileSystem`] using an explicit [`BhdKeyConfig`].
+    pub fn from_roots_with_keys(
+        game_dir: impl AsRef<Path>,
+        mods_dir: Option<&Path>,
+        keys: &BhdKeyConfig,
+    ) -> Result<Self, VfsError> {
+        let mut vfs = Self::new();
+        vfs.mount_game_dir_with_keys(game_dir, keys)?;
+        if let Some(mods) = mods_dir {
+            vfs.mount_mods_dir(mods)?;
+        }
+        Ok(vfs)
+    }
+
     /// Resolves `DS2_GAME_DIR` from the environment and mounts base + optional `mods_dir` layers.
     pub fn from_env(mods_dir: Option<&Path>) -> Result<Self, VfsError> {
         let game_dir = resolve_game_dir_from_env()?;
@@ -367,11 +405,23 @@ impl VirtualFileSystem {
         });
     }
 
-    /// Mounts Layer 2 (Base) from `DS2_GAME_DIR`:
-    /// - Any unencrypted/decrypted `GameDataEbl.bhd`/`.bdt` (and sibling `*Ebl` archives) at
-    ///   [`BASE_ARCHIVE_PRIORITY`].
+    /// Mounts Layer 2 (Base) from `DS2_GAME_DIR` using [`BhdKeyConfig::from_env`]:
+    /// - `GameDataEbl.bhd`/`.bdt` (and sibling `*Ebl` archives) at [`BASE_ARCHIVE_PRIORITY`].
     /// - Unpacked loose files in `game_dir` at [`BASE_DIR_PRIORITY`].
-    pub fn mount_game_dir(&mut self, game_dir: impl AsRef<Path>) -> Result<BaseMountReport, VfsError> {
+    pub fn mount_game_dir(
+        &mut self,
+        game_dir: impl AsRef<Path>,
+    ) -> Result<BaseMountReport, VfsError> {
+        let keys = BhdKeyConfig::from_env()?;
+        self.mount_game_dir_with_keys(game_dir, &keys)
+    }
+
+    /// Mounts Layer 2 (Base) from `DS2_GAME_DIR` using an explicit [`BhdKeyConfig`].
+    pub fn mount_game_dir_with_keys(
+        &mut self,
+        game_dir: impl AsRef<Path>,
+        keys: &BhdKeyConfig,
+    ) -> Result<BaseMountReport, VfsError> {
         let game_dir = game_dir.as_ref();
         if !game_dir.is_dir() {
             return Err(VfsError::InvalidGameDir(game_dir.to_path_buf()));
@@ -390,8 +440,9 @@ impl VirtualFileSystem {
                 continue;
             }
 
+            let rsa_key = keys.resolve_key_for_archive(bhd_name, Some(game_dir))?;
             let layer_name = bhd_name.strip_suffix(".bhd").unwrap_or(bhd_name);
-            match BhdBdtSource::open(layer_name, &bhd_path, &bdt_path) {
+            match BhdBdtSource::open_with_key(layer_name, &bhd_path, &bdt_path, rsa_key.as_ref()) {
                 Ok(archive_source) => {
                     self.mount(BASE_ARCHIVE_PRIORITY, archive_source);
                     report.mounted_archives.push(bhd_name.to_owned());
@@ -420,7 +471,10 @@ impl VirtualFileSystem {
     /// When `mods/load_order.toml` exists, only the listed mods are mounted in exact order
     /// (`MOD_BASE_PRIORITY + idx`, so later entries override earlier entries). When `load_order.toml`
     /// does not exist, immediate subdirectories of `mods_dir` are mounted in sorted order.
-    pub fn mount_mods_dir(&mut self, mods_dir: impl AsRef<Path>) -> Result<Vec<LoadedMod>, VfsError> {
+    pub fn mount_mods_dir(
+        &mut self,
+        mods_dir: impl AsRef<Path>,
+    ) -> Result<Vec<LoadedMod>, VfsError> {
         let mods_dir = mods_dir.as_ref();
         if !mods_dir.exists() {
             return Ok(Vec::new());
@@ -534,16 +588,45 @@ impl VirtualFileSystem {
     /// Reads an asset from the highest-priority mounted layer that provides it.
     pub fn read(&self, raw_path: &str) -> Result<Vec<u8>, VfsError> {
         let path = VfsPath::parse(raw_path)?;
+        self.read_path(&path)
+    }
+
+    /// Reads an asset by normalized [`VfsPath`] from the highest-priority mounted layer.
+    pub fn read_path(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
         for layer in &self.layers {
-            if layer.source.exists(&path) {
-                return layer.source.read_bytes(&path);
+            if layer.source.exists(path) {
+                return layer.source.read_bytes(path);
             }
         }
         Err(VfsError::NotFound(path.to_string()))
     }
+
+    /// Reads an asset by [`VfsPath`] and transparently decompresses it if wrapped in `DCX\0`.
+    ///
+    /// If `path` is not found verbatim and does not end in `.dcx`, also probes `<path>.dcx`
+    /// so callers can open both unpacked and `.dcx`-compressed retail assets uniformly.
+    pub fn read_decompressed(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
+        let bytes = match self.read_path(path) {
+            Ok(bytes) => bytes,
+            Err(VfsError::NotFound(_)) if !path.as_str().ends_with(".dcx") => {
+                let dcx_path = VfsPath::parse(&format!("{}.dcx", path.as_str()))?;
+                self.read_path(&dcx_path)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        if ds2_formats::dcx::is_dcx(&bytes) {
+            ds2_formats::dcx::decompress_dcx(&bytes).map_err(|source| VfsError::Decompression {
+                path: path.to_string(),
+                source,
+            })
+        } else {
+            Ok(bytes)
+        }
+    }
 }
 
-fn find_child_case_insensitive(dir: &Path, expected_name: &str) -> Option<PathBuf> {
+pub(crate) fn find_child_case_insensitive(dir: &Path, expected_name: &str) -> Option<PathBuf> {
     let direct = dir.join(expected_name);
     if direct.exists() {
         return Some(direct);
@@ -637,10 +720,7 @@ mod tests {
             vfs.resolve_layer("param/gameparam.param").unwrap(),
             "mod-overhaul"
         );
-        assert_eq!(
-            vfs.read("param/gameparam.param").unwrap(),
-            b"mod-a-param"
-        );
+        assert_eq!(vfs.read("param/gameparam.param").unwrap(), b"mod-a-param");
         assert_eq!(
             vfs.resolve_layer("msg/english/item.fmg").unwrap(),
             "retail-base"
@@ -688,7 +768,11 @@ mod tests {
 
         fs::create_dir_all(game_dir.join("param")).unwrap();
         fs::create_dir_all(game_dir.join("msg").join("english")).unwrap();
-        fs::write(game_dir.join("param").join("gameparam.param"), b"base-gameparam").unwrap();
+        fs::write(
+            game_dir.join("param").join("gameparam.param"),
+            b"base-gameparam",
+        )
+        .unwrap();
         fs::write(
             game_dir.join("msg").join("english").join("item.fmg"),
             b"base-item-fmg",
@@ -713,7 +797,11 @@ mod tests {
             "#,
         )
         .unwrap();
-        fs::write(mod_dir.join("param").join("gameparam.param"), b"mod-gameparam").unwrap();
+        fs::write(
+            mod_dir.join("param").join("gameparam.param"),
+            b"mod-gameparam",
+        )
+        .unwrap();
 
         let before = snapshot_tree(&game_dir);
         let vfs = VirtualFileSystem::from_roots(&game_dir, Some(&mods_dir)).unwrap();
@@ -778,7 +866,11 @@ mod tests {
             "#,
         )
         .unwrap();
-        fs::write(mod_dir.join("param").join("weapon.param"), b"mod-weapon-override").unwrap();
+        fs::write(
+            mod_dir.join("param").join("weapon.param"),
+            b"mod-weapon-override",
+        )
+        .unwrap();
 
         let before = snapshot_tree(&game_dir);
         let vfs = VirtualFileSystem::from_roots(&game_dir, Some(&mods_dir)).unwrap();
@@ -787,7 +879,10 @@ mod tests {
             vfs.resolve_layer("param/weapon.param").unwrap(),
             "Weapon Rebalance"
         );
-        assert_eq!(vfs.read("param/weapon.param").unwrap(), b"mod-weapon-override");
+        assert_eq!(
+            vfs.read("param/weapon.param").unwrap(),
+            b"mod-weapon-override"
+        );
 
         assert_eq!(vfs.resolve_layer(r"\Chr\C0001.bnd").unwrap(), "GameDataEbl");
         assert_eq!(vfs.read(r"\Chr\C0001.bnd").unwrap(), b"archive-c0001");
@@ -817,7 +912,10 @@ mod tests {
             fs::write(dir.join("param").join("shared.bin"), content).unwrap();
         }
         fs::write(
-            mods_dir.join("mod-unlisted").join("param").join("only-unlisted.bin"),
+            mods_dir
+                .join("mod-unlisted")
+                .join("param")
+                .join("only-unlisted.bin"),
             b"secret",
         )
         .unwrap();
@@ -846,11 +944,7 @@ mod tests {
             Err(VfsError::ModNotFound { .. })
         ));
 
-        fs::write(
-            mods_dir.join("load_order.toml"),
-            "mods = [\"../escape\"]\n",
-        )
-        .unwrap();
+        fs::write(mods_dir.join("load_order.toml"), "mods = [\"../escape\"]\n").unwrap();
         assert!(matches!(
             VirtualFileSystem::from_roots(&game_dir, Some(&mods_dir)),
             Err(VfsError::InvalidModName(_))
@@ -912,5 +1006,358 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn synthetic_rsa_keypair() -> (num_bigint::BigUint, num_bigint::BigUint, RsaPublicKey) {
+        use num_bigint::{BigInt, BigUint};
+
+        // Textbook primes: p = 2^255 - 19, q = 2^256 - 189 (511-bit modulus -> 64-byte blocks)
+        let p = (BigUint::from(1u8) << 255) - 19u8;
+        let q = (BigUint::from(1u8) << 256) - 189u8;
+        let n: BigUint = &p * &q;
+        let phi: BigUint = (&p - 1u8) * (&q - 1u8);
+        let e = BigUint::from(65537u32);
+
+        // Extended Euclidean algorithm for d = e^-1 mod phi
+        let mut r0 = BigInt::from(phi.clone());
+        let mut r1 = BigInt::from(e.clone());
+        let mut t0 = BigInt::from(0i32);
+        let mut t1 = BigInt::from(1i32);
+        while r1 != BigInt::from(0i32) {
+            let q_div = &r0 / &r1;
+            let r_next = &r0 - &q_div * &r1;
+            let t_next = &t0 - &q_div * &t1;
+            r0 = r1;
+            r1 = r_next;
+            t0 = t1;
+            t1 = t_next;
+        }
+        let phi_i = BigInt::from(phi);
+        let d_i = ((t0 % &phi_i) + &phi_i) % &phi_i;
+        let d = d_i.to_biguint().expect("modular inverse is positive");
+
+        let pub_key = RsaPublicKey::from_components_be(&n.to_bytes_be(), &e.to_bytes_be()).unwrap();
+        (d, n, pub_key)
+    }
+
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(char::from(TABLE[(b0 >> 2) as usize]));
+            out.push(char::from(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]));
+            if chunk.len() > 1 {
+                out.push(char::from(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize]));
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(char::from(TABLE[(b2 & 0x3F) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn der_tlv_for_test(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else {
+            let mut len_bytes = Vec::new();
+            let mut tmp = len;
+            while tmp > 0 {
+                len_bytes.push((tmp & 0xFF) as u8);
+                tmp >>= 8;
+            }
+            len_bytes.reverse();
+            out.push(0x80 | (len_bytes.len() as u8));
+            out.extend_from_slice(&len_bytes);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_int_for_test(be_bytes: &[u8]) -> Vec<u8> {
+        let mut content = be_bytes.to_vec();
+        if content.is_empty() || (content[0] & 0x80) != 0 {
+            content.insert(0, 0);
+        }
+        der_tlv_for_test(0x02, &content)
+    }
+
+    #[test]
+    fn parses_pkcs1_spki_pem_hex_and_env_key_config() {
+        let (_, _, pub_key) = synthetic_rsa_keypair();
+        let mod_int = der_int_for_test(&pub_key.modulus_be());
+        let exp_int = der_int_for_test(&pub_key.exponent_be());
+        let mut pkcs1_seq = Vec::new();
+        pkcs1_seq.extend_from_slice(&mod_int);
+        pkcs1_seq.extend_from_slice(&exp_int);
+        let pkcs1_der = der_tlv_for_test(0x30, &pkcs1_seq);
+
+        let pkcs1_pem = format!(
+            "-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----\n",
+            encode_base64_for_test(&pkcs1_der)
+        );
+        assert_eq!(RsaPublicKey::from_pem(&pkcs1_pem).unwrap(), pub_key);
+
+        let mut bit_str = vec![0x00u8];
+        bit_str.extend_from_slice(&pkcs1_der);
+        let mut spki_seq = der_tlv_for_test(0x30, &[0x05, 0x00]);
+        spki_seq.extend_from_slice(&der_tlv_for_test(0x03, &bit_str));
+        let spki_der = der_tlv_for_test(0x30, &spki_seq);
+        let spki_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            encode_base64_for_test(&spki_der)
+        );
+        assert_eq!(RsaPublicKey::from_pem(&spki_pem).unwrap(), pub_key);
+
+        let mod_hex: String = pub_key
+            .modulus_be()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let exp_hex: String = pub_key
+            .exponent_be()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let combined = format!("{mod_hex}:{exp_hex}");
+        let cfg = BhdKeyConfig::from_env_lookup(|name| match name {
+            DS2_BHD_RSA_KEY_ENV => Some(OsString::from(&combined)),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_key_for_archive("GameDataEbl.bhd", None)
+                .unwrap(),
+            Some(pub_key)
+        );
+    }
+
+    #[test]
+    fn decrypts_rsa_bhd5_and_aes128_ecb_bdt_entries() {
+        let (priv_d, modulus_n, pub_key) = synthetic_rsa_keypair();
+        let aes_key_full = [0x11u8; 16];
+        let aes_key_partial = [0x22u8; 16];
+
+        // 48-byte payload with mixed active, EOF (-1), and sentinel (-1, -1) ranges.
+        let partial_payload = b"0123456789ABCDEF__PLAIN_MIDDLE__FINAL_16_BYTES!!";
+        let full_payload = b"AES_FULL_16_BYTE_ENCRYPTED_BLOCK";
+
+        let (enc_bhd, bdt) = encode_encrypted_bhd_bdt_archive(
+            Some("FRPG2_TEST_SALT"),
+            4,
+            &[
+                EncryptedBhdEntry {
+                    path: "raw/plain.txt",
+                    payload: b"plain-16-bytes!!",
+                    aes: None,
+                },
+                EncryptedBhdEntry {
+                    path: "param/full_aes.bin",
+                    payload: full_payload,
+                    aes: Some((aes_key_full, &[(0, -1)])),
+                },
+                EncryptedBhdEntry {
+                    path: "param/partial_aes.bin",
+                    payload: partial_payload,
+                    aes: Some((aes_key_partial, &[(0, 16), (-1, -1), (32, -1)])),
+                },
+            ],
+            Some((&priv_d, &modulus_n)),
+        )
+        .unwrap();
+
+        // Missing or wrong key reports EncryptedArchive cleanly.
+        assert!(matches!(
+            BhdBdtSource::from_bytes("GameDataEbl", &enc_bhd, bdt.clone()),
+            Err(VfsError::EncryptedArchive { .. })
+        ));
+        let wrong_key =
+            RsaPublicKey::from_components_be(&modulus_n.to_bytes_be(), &[0x03]).unwrap();
+        assert!(matches!(
+            BhdBdtSource::from_bytes_with_key(
+                "GameDataEbl",
+                &enc_bhd,
+                bdt.clone(),
+                Some(&wrong_key)
+            ),
+            Err(VfsError::EncryptedArchive { .. })
+        ));
+
+        let src = BhdBdtSource::from_bytes_with_key("GameDataEbl", &enc_bhd, bdt, Some(&pub_key))
+            .unwrap();
+        assert_eq!(
+            src.read_bytes(&VfsPath::parse("raw/plain.txt").unwrap())
+                .unwrap(),
+            b"plain-16-bytes!!"
+        );
+        assert_eq!(
+            src.read_bytes(&VfsPath::parse("param/full_aes.bin").unwrap())
+                .unwrap(),
+            full_payload
+        );
+        assert_eq!(
+            src.read_bytes(&VfsPath::parse("param/partial_aes.bin").unwrap())
+                .unwrap(),
+            partial_payload
+        );
+    }
+
+    #[test]
+    fn vfs_mounts_encrypted_bhd_with_pem_discovery_uxm_fallback_and_read_decompressed() {
+        use ds2_formats::bnd4::{Bnd4Archive, Bnd4WriteEntry, encode_bnd4};
+        use ds2_formats::dcx::{encode_dcx_dflt, encode_dcx_zstd};
+
+        let root = unique_temp_dir("retail_crypto_dcx");
+        let game_dir = root.join("Game");
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(game_dir.join("unpacked")).unwrap();
+        fs::create_dir_all(mods_dir.join("patch").join("unpacked")).unwrap();
+
+        let (priv_d, modulus_n, pub_key) = synthetic_rsa_keypair();
+        let mod_int = der_int_for_test(&pub_key.modulus_be());
+        let exp_int = der_int_for_test(&pub_key.exponent_be());
+        let mut pkcs1_seq = Vec::new();
+        pkcs1_seq.extend_from_slice(&mod_int);
+        pkcs1_seq.extend_from_slice(&exp_int);
+        let pkcs1_der = der_tlv_for_test(0x30, &pkcs1_seq);
+        let pem = format!(
+            "-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----\n",
+            encode_base64_for_test(&pkcs1_der)
+        );
+        fs::write(game_dir.join("GameDataKeyCode.pem"), pem).unwrap();
+
+        let inner_bnd = encode_bnd4(
+            true,
+            &[Bnd4WriteEntry {
+                id: 7,
+                path: "Param/Test.param",
+                payload: b"test-param-inside-dcx-bnd4",
+                compress_zlib: false,
+            }],
+        );
+        let dflt_bnd_dcx = encode_dcx_dflt(&inner_bnd);
+        let zstd_dcx = encode_dcx_zstd(b"zstd-decompressed-via-vfs");
+        let aes_key = [0x42u8; 16];
+
+        let (enc_bhd, bdt) = encode_encrypted_bhd_bdt_archive(
+            Some("FRPG2_RETAIL_TEST"),
+            4,
+            &[
+                EncryptedBhdEntry {
+                    path: "font/test.fontbnd.dcx",
+                    payload: &dflt_bnd_dcx,
+                    aes: Some((aes_key, &[(0, -1)])),
+                },
+                EncryptedBhdEntry {
+                    path: "data/zstd_asset.bin.dcx",
+                    payload: &zstd_dcx,
+                    aes: None,
+                },
+                EncryptedBhdEntry {
+                    path: "unpacked/override_me.txt",
+                    payload: b"from-archive-16!",
+                    aes: None,
+                },
+            ],
+            Some((&priv_d, &modulus_n)),
+        )
+        .unwrap();
+        fs::write(game_dir.join("GameDataEbl.bhd"), enc_bhd).unwrap();
+        fs::write(game_dir.join("GameDataEbl.bdt"), bdt).unwrap();
+
+        // UXM-unpacked loose file overrides archive, and mod overrides UXM loose file.
+        fs::write(
+            game_dir.join("unpacked").join("override_me.txt"),
+            b"from-uxm-unpacked",
+        )
+        .unwrap();
+        fs::write(
+            game_dir.join("unpacked").join("loose_only.txt"),
+            b"uxm-loose-raw",
+        )
+        .unwrap();
+        fs::write(
+            mods_dir
+                .join("patch")
+                .join("unpacked")
+                .join("override_me.txt"),
+            b"from-mod-override",
+        )
+        .unwrap();
+
+        let before = snapshot_tree(&game_dir);
+        let vfs = VirtualFileSystem::from_roots_with_keys(
+            &game_dir,
+            Some(&mods_dir),
+            &BhdKeyConfig::new(),
+        )
+        .unwrap();
+
+        // Read compressed BND4 via read_decompressed (both explicit .dcx and implicit suffix).
+        let bnd_bytes = vfs
+            .read_decompressed(&VfsPath::parse("font/test.fontbnd.dcx").unwrap())
+            .unwrap();
+        let bnd = Bnd4Archive::parse(&bnd_bytes).unwrap();
+        assert_eq!(
+            &*bnd.entry_bytes_by_path("param/test.param").unwrap(),
+            b"test-param-inside-dcx-bnd4"
+        );
+        assert_eq!(
+            vfs.read_decompressed(&VfsPath::parse("data/zstd_asset.bin").unwrap())
+                .unwrap(),
+            b"zstd-decompressed-via-vfs"
+        );
+
+        // UXM loose file and mod priority remain intact.
+        assert_eq!(
+            vfs.read_decompressed(&VfsPath::parse("unpacked/loose_only.txt").unwrap())
+                .unwrap(),
+            b"uxm-loose-raw"
+        );
+        assert_eq!(
+            vfs.read("unpacked/override_me.txt").unwrap(),
+            b"from-mod-override"
+        );
+
+        let after = snapshot_tree(&game_dir);
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "requires local DS2_GAME_DIR retail Dark Souls II: SotFS installation"]
+    fn extracts_real_retail_dcx_and_bnd4_from_ds2_game_dir() {
+        let Some(raw_dir) = std::env::var_os(DS2_GAME_DIR_ENV).filter(|v| !v.is_empty()) else {
+            return;
+        };
+        let game_dir = resolve_game_dir_from_os(Some(raw_dir)).unwrap();
+        let mut vfs = VirtualFileSystem::new();
+        let report = vfs.mount_game_dir(&game_dir).unwrap();
+        if game_dir.join("GameDataKeyCode.pem").is_file() {
+            assert!(
+                report
+                    .mounted_archives
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("GameDataEbl.bhd")),
+                "expected GameDataEbl.bhd to mount with GameDataKeyCode.pem: {report:?}"
+            );
+        }
+
+        let font_path = VfsPath::parse("font/English/FeFont_Small.fontbnd.dcx").unwrap();
+        let font_bnd_bytes = vfs.read_decompressed(&font_path).unwrap();
+        let font_bnd = ds2_formats::bnd4::Bnd4Archive::parse(&font_bnd_bytes).unwrap();
+        assert!(!font_bnd.is_empty());
+        let first_entry = font_bnd.entry_bytes(0).unwrap();
+        assert!(!first_entry.is_empty());
     }
 }

@@ -3,6 +3,7 @@
 //! Supported format families:
 //! - [`bhd_bdt`]: `BHD5` archive index headers and `BDF4` (`BDT`) data containers
 //! - [`bnd4`]: `BND4` binder containers
+//! - [`dcx`]: `DCX` (`DFLT`/zlib and `ZSTD`) compression containers
 //! - [`param`]: `PARAM` gameplay parameter tables
 //! - [`fmg`]: `FMG` localized UTF-16LE string tables
 //! - [`tpf`]: `TPF` texture package headers
@@ -11,18 +12,23 @@
 
 pub mod bhd_bdt;
 pub mod bnd4;
+pub mod dcx;
 pub mod flver;
 pub mod fmg;
 pub mod morpheme;
 pub mod param;
 pub mod tpf;
 
+pub use dcx::{DcxCompression, DcxHeader, decompress_dcx, decompress_if_dcx, is_dcx};
+
 use thiserror::Error;
 
 /// Errors emitted while parsing FromSoftware or Morpheme binary containers.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FormatError {
-    #[error("unexpected end of buffer while reading {context} (offset {offset}, need {needed} bytes)")]
+    #[error(
+        "unexpected end of buffer while reading {context} (offset {offset}, need {needed} bytes)"
+    )]
     UnexpectedEof {
         context: &'static str,
         offset: usize,
@@ -37,7 +43,10 @@ pub enum FormatError {
     },
 
     #[error("unsupported {format} version: {version}")]
-    UnsupportedVersion { format: &'static str, version: String },
+    UnsupportedVersion {
+        format: &'static str,
+        version: String,
+    },
 
     #[error("invalid string encoding in {format}")]
     InvalidEncoding { format: &'static str },
@@ -48,8 +57,19 @@ pub enum FormatError {
         detail: String,
     },
 
-    #[error("encrypted retail payload detected in {format}; supply decrypted header or key provider")]
+    #[error(
+        "encrypted retail payload detected in {format}; supply decrypted header or key provider"
+    )]
     EncryptedPayload { format: &'static str },
+
+    #[error("decompression failed in {format}: {detail}")]
+    DecompressionFailed {
+        format: &'static str,
+        detail: String,
+    },
+
+    #[error("entry '{entry}' not found in {format}")]
+    EntryNotFound { format: &'static str, entry: String },
 }
 
 /// Bounds-checked cursor for reading little-endian and big-endian binary structures.
@@ -166,11 +186,45 @@ impl<'a> BinaryCursor<'a> {
         Ok(f32::from_le_bytes(self.read_array::<4>(context)?))
     }
 
+    pub fn read_u16_be(&mut self, context: &'static str) -> Result<u16, FormatError> {
+        Ok(u16::from_be_bytes(self.read_array::<2>(context)?))
+    }
+
+    pub fn read_u32_be(&mut self, context: &'static str) -> Result<u32, FormatError> {
+        Ok(u32::from_be_bytes(self.read_array::<4>(context)?))
+    }
+
+    pub fn read_i32_be(&mut self, context: &'static str) -> Result<i32, FormatError> {
+        Ok(i32::from_be_bytes(self.read_array::<4>(context)?))
+    }
+
+    pub fn read_u64_be(&mut self, context: &'static str) -> Result<u64, FormatError> {
+        Ok(u64::from_be_bytes(self.read_array::<8>(context)?))
+    }
+
     /// Reads a UTF-16LE null-terminated string starting at an absolute `offset`.
     pub fn read_utf16le_at(
         &self,
         offset: usize,
         format: &'static str,
+    ) -> Result<String, FormatError> {
+        self.read_utf16_at(offset, format, false)
+    }
+
+    /// Reads a UTF-16BE null-terminated string starting at an absolute `offset`.
+    pub fn read_utf16be_at(
+        &self,
+        offset: usize,
+        format: &'static str,
+    ) -> Result<String, FormatError> {
+        self.read_utf16_at(offset, format, true)
+    }
+
+    fn read_utf16_at(
+        &self,
+        offset: usize,
+        format: &'static str,
+        big_endian: bool,
     ) -> Result<String, FormatError> {
         if offset >= self.data.len() {
             return Err(FormatError::UnexpectedEof {
@@ -182,7 +236,12 @@ impl<'a> BinaryCursor<'a> {
         let mut units = Vec::new();
         let mut pos = offset;
         while pos + 1 < self.data.len() {
-            let unit = u16::from_le_bytes([self.data[pos], self.data[pos + 1]]);
+            let pair = [self.data[pos], self.data[pos + 1]];
+            let unit = if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            };
             if unit == 0 {
                 return String::from_utf16(&units)
                     .map_err(|_| FormatError::InvalidEncoding { format });
@@ -195,5 +254,37 @@ impl<'a> BinaryCursor<'a> {
             offset: pos,
             needed: 2,
         })
+    }
+
+    /// Reads a null-terminated single-byte string starting at an absolute `offset`.
+    ///
+    /// Uses UTF-8 when valid, falling back to lossless Latin-1 byte-to-char mapping for
+    /// legacy single-byte/Shift-JIS binder path strings.
+    pub fn read_cstring_at(
+        &self,
+        offset: usize,
+        format: &'static str,
+    ) -> Result<String, FormatError> {
+        if offset >= self.data.len() {
+            return Err(FormatError::UnexpectedEof {
+                context: format,
+                offset,
+                needed: 1,
+            });
+        }
+        let tail = &self.data[offset..];
+        let end = tail
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(FormatError::UnexpectedEof {
+                context: format,
+                offset: self.data.len(),
+                needed: 1,
+            })?;
+        let slice = &tail[..end];
+        match std::str::from_utf8(slice) {
+            Ok(s) => Ok(s.to_owned()),
+            Err(_) => Ok(slice.iter().map(|&b| char::from(b)).collect()),
+        }
     }
 }
