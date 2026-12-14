@@ -15,16 +15,25 @@
 pub mod bhd_bdt;
 pub mod bnd4;
 pub mod dcx;
+pub mod dds;
 pub mod flver;
 pub mod fmg;
 pub mod morpheme;
+pub mod msb;
 pub mod param;
 pub mod paramdef;
 pub mod regulation;
 pub mod tpf;
 
+pub use bnd4::{Bnd4Archive, Bxf4Archive};
 pub use dcx::{DcxCompression, DcxHeader, decompress_dcx, decompress_if_dcx, is_dcx};
+pub use dds::{DdsImage, DdsMipLevel, DdsPixelFormat};
+pub use flver::{
+    Flver2, FlverBone, FlverFaceSet, FlverHeader, FlverLayoutMember, FlverLayoutSemantic,
+    FlverLayoutType, FlverMaterial, FlverMesh, FlverTextureSlot, FlverVertex,
+};
 pub use fmg::{FmgCatalog, FmgTable, LocalizedItemText};
+pub use msb::{MsbFile, MsbMapPiecePart, MsbModelEntry, MsbModelType};
 pub use param::{ParamFile, ParamRowDescriptor, ParamTable};
 pub use paramdef::{
     DecodedParamField, DecodedParamRow, ParamDef, ParamFieldDef, ParamFieldType, ParamValue,
@@ -33,6 +42,7 @@ pub use regulation::{
     DS2_REGULATION_AES_IV_ENV, DS2_REGULATION_AES_KEY_ENV, RegulationAesKey, RegulationKeyConfig,
     decrypt_regulation_bytes, encrypt_regulation_cbc, unwrap_regulation_archive,
 };
+pub use tpf::{TpfHeader, TpfPackage, TpfTextureEntry};
 
 use thiserror::Error;
 

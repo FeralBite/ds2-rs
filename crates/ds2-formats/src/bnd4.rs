@@ -50,13 +50,21 @@ struct Bnd4Layout {
 impl Bnd4Header {
     /// Parses a 64-byte `BND4` header from `data`.
     pub fn parse(data: &[u8]) -> Result<Self, FormatError> {
-        let (header, _) = Self::parse_with_layout(data)?;
+        let (header, _) = Self::parse_with_magic(data, *b"BND4", "BND4")?;
         Ok(header)
     }
 
     fn parse_with_layout(data: &[u8]) -> Result<(Self, Bnd4Layout), FormatError> {
+        Self::parse_with_magic(data, *b"BND4", "BND4")
+    }
+
+    fn parse_with_magic(
+        data: &[u8],
+        magic: [u8; 4],
+        format: &'static str,
+    ) -> Result<(Self, Bnd4Layout), FormatError> {
         let mut cursor = BinaryCursor::new(data);
-        cursor.expect_magic("BND4", *b"BND4")?;
+        cursor.expect_magic(format, magic)?;
         let _unk04 = cursor.read_u8("BND4 unk04")?;
         let _unk05 = cursor.read_u8("BND4 unk05")?;
         let _unk06 = cursor.read_u8("BND4 unk06")?;
@@ -162,143 +170,7 @@ impl<'a> Bnd4Archive<'a> {
 
     fn parse_from_cow(data: Cow<'a, [u8]>) -> Result<Self, FormatError> {
         let (header, layout) = Bnd4Header::parse_with_layout(&data)?;
-
-        let expected_stride = expected_entry_header_size(layout.logical_format);
-        if header.entry_header_size < expected_stride {
-            return Err(FormatError::MalformedRecord {
-                format: "BND4",
-                detail: format!(
-                    "entry_header_size {} smaller than required {expected_stride} for format 0x{:02X}",
-                    header.entry_header_size, layout.logical_format
-                ),
-            });
-        }
-
-        let file_count = header.file_count as usize;
-        let stride = usize::try_from(header.entry_header_size).map_err(|_| {
-            FormatError::MalformedRecord {
-                format: "BND4",
-                detail: "entry_header_size exceeds addressable memory".to_owned(),
-            }
-        })?;
-
-        let mut entries = Vec::with_capacity(file_count);
-        for idx in 0..file_count {
-            let entry_offset = layout
-                .header_size
-                .checked_add(idx.checked_mul(stride).ok_or_else(|| {
-                    FormatError::MalformedRecord {
-                        format: "BND4",
-                        detail: "entry table offset overflow".to_owned(),
-                    }
-                })?)
-                .ok_or_else(|| FormatError::MalformedRecord {
-                    format: "BND4",
-                    detail: "entry table offset overflow".to_owned(),
-                })?;
-
-            let mut cursor = BinaryCursor::new(&data);
-            cursor.seek(entry_offset, "BND4 entry header")?;
-
-            let raw_flags = cursor.read_u8("BND4 entry flags")?;
-            let _pad = cursor.read_bytes(3, "BND4 entry padding")?;
-            let _marker = read_i32(&mut cursor, layout.big_endian, "BND4 entry marker")?;
-
-            let logical_flags = if layout.big_endian || layout.bit_big_endian {
-                raw_flags
-            } else {
-                raw_flags.reverse_bits()
-            };
-            let is_compressed = (logical_flags & 0x01) != 0;
-
-            let compressed_size =
-                read_u64(&mut cursor, layout.big_endian, "BND4 entry compressed_size")?;
-            let uncompressed_size = if (layout.logical_format & 0x20) != 0 {
-                Some(read_u64(
-                    &mut cursor,
-                    layout.big_endian,
-                    "BND4 entry uncompressed_size",
-                )?)
-            } else {
-                None
-            };
-            let data_offset = if (layout.logical_format & 0x10) != 0 {
-                read_u64(&mut cursor, layout.big_endian, "BND4 entry data_offset")?
-            } else {
-                u64::from(read_u32(
-                    &mut cursor,
-                    layout.big_endian,
-                    "BND4 entry data_offset32",
-                )?)
-            };
-            let id = if (layout.logical_format & 0x02) != 0 {
-                Some(read_i32(&mut cursor, layout.big_endian, "BND4 entry id")?)
-            } else {
-                None
-            };
-            let name_offset = if (layout.logical_format & 0x0C) != 0 {
-                Some(read_u32(
-                    &mut cursor,
-                    layout.big_endian,
-                    "BND4 entry name_offset",
-                )?)
-            } else {
-                None
-            };
-
-            let start = usize::try_from(data_offset).map_err(|_| FormatError::UnexpectedEof {
-                context: "BND4 entry data_offset",
-                offset: data.len(),
-                needed: 1,
-            })?;
-            let len = usize::try_from(compressed_size).map_err(|_| FormatError::UnexpectedEof {
-                context: "BND4 entry compressed_size",
-                offset: start,
-                needed: usize::MAX,
-            })?;
-            let end = start.checked_add(len).ok_or(FormatError::UnexpectedEof {
-                context: "BND4 entry payload",
-                offset: start,
-                needed: len,
-            })?;
-            if end > data.len() {
-                return Err(FormatError::UnexpectedEof {
-                    context: "BND4 entry payload",
-                    offset: data.len(),
-                    needed: end - data.len(),
-                });
-            }
-
-            let (name, virtual_path) = match name_offset {
-                Some(noff) => {
-                    let raw_name = if header.unicode {
-                        if layout.big_endian {
-                            cursor.read_utf16be_at(noff as usize, "BND4 entry name")?
-                        } else {
-                            cursor.read_utf16le_at(noff as usize, "BND4 entry name")?
-                        }
-                    } else {
-                        cursor.read_cstring_at(noff as usize, "BND4 entry name")?
-                    };
-                    let norm = normalize_bnd4_path(&raw_name);
-                    let vpath = if norm.is_empty() { None } else { Some(norm) };
-                    (Some(raw_name), vpath)
-                }
-                None => (None, None),
-            };
-
-            entries.push(Bnd4Entry {
-                index: idx,
-                id,
-                name,
-                virtual_path,
-                flags: raw_flags,
-                is_compressed,
-                data_offset,
-                compressed_size,
-                uncompressed_size,
-            });
-        }
+        let entries = parse_binder_entries(&data, data.len(), &header, &layout, "BND4")?;
 
         Ok(Self {
             data,
@@ -408,6 +280,258 @@ impl<'a> Bnd4Archive<'a> {
             })?;
         self.entry_bytes(entry.index)
     }
+}
+
+/// Parsed split `BXF4` (`BHF4` index + `BDF4` payload) binder container.
+#[derive(Debug, Clone)]
+pub struct Bxf4Archive<'a> {
+    bdt_data: &'a [u8],
+    header: Bnd4Header,
+    entries: Vec<Bnd4Entry>,
+}
+
+impl<'a> Bxf4Archive<'a> {
+    /// Parses a split `BHF4` (`.mapbhd` / `.tpfbhd`) + `BDF4` (`.mapbdt` / `.tpfbdt`) archive.
+    pub fn parse(bhd_bytes: &'a [u8], bdt_bytes: &'a [u8]) -> Result<Self, FormatError> {
+        let bhd_data = decompress_if_dcx(bhd_bytes)?;
+        let (header, layout) = Bnd4Header::parse_with_magic(&bhd_data, *b"BHF4", "BHF4")?;
+        if bdt_bytes.len() >= 4 && &bdt_bytes[..4] != b"BDF4" {
+            return Err(FormatError::InvalidMagic {
+                format: "BDF4",
+                expected: *b"BDF4",
+                found: [bdt_bytes[0], bdt_bytes[1], bdt_bytes[2], bdt_bytes[3]],
+            });
+        }
+        let entries = parse_binder_entries(&bhd_data, bdt_bytes.len(), &header, &layout, "BXF4")?;
+        Ok(Self {
+            bdt_data: bdt_bytes,
+            header,
+            entries,
+        })
+    }
+
+    /// Returns the parsed `BHF4` header.
+    pub fn header(&self) -> &Bnd4Header {
+        &self.header
+    }
+
+    /// Returns all parsed entry descriptors in index order.
+    pub fn entries(&self) -> &[Bnd4Entry] {
+        &self.entries
+    }
+
+    /// Returns the number of entries in the split binder.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the split binder contains zero entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Finds an entry matching `query` by normalized virtual path, suffix, or filename.
+    pub fn find_entry(&self, query: &str) -> Option<&Bnd4Entry> {
+        let target = normalize_bnd4_path(query);
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self
+            .entries
+            .iter()
+            .find(|e| e.virtual_path.as_deref() == Some(target.as_str()))
+        {
+            return Some(exact);
+        }
+        let suffix = format!("/{target}");
+        let mut matches = self.entries.iter().filter(|e| {
+            e.virtual_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(&suffix))
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// Returns the raw stored slice for entry `index` from the `BDF4` payload without decompression.
+    pub fn raw_entry_bytes(&self, index: usize) -> Result<&'a [u8], FormatError> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or_else(|| FormatError::EntryNotFound {
+                format: "BXF4",
+                entry: format!("index {index}"),
+            })?;
+        let start = entry.data_offset as usize;
+        let end = start + entry.compressed_size as usize;
+        Ok(&self.bdt_data[start..end])
+    }
+
+    /// Extracts and transparently decompresses entry `index` (`DCX\0` or binder-zlib).
+    pub fn extract_entry(&self, index: usize) -> Result<Cow<'a, [u8]>, FormatError> {
+        let raw = self.raw_entry_bytes(index)?;
+        if is_dcx(raw) {
+            return decompress_if_dcx(raw);
+        }
+        if self.entries[index].is_compressed {
+            let expected = self.entries[index].uncompressed_size.map(|n| n as usize);
+            return decompress_dflt_stream(raw, expected).map(Cow::Owned);
+        }
+        Ok(Cow::Borrowed(raw))
+    }
+}
+
+fn parse_binder_entries(
+    bhd_data: &[u8],
+    payload_len: usize,
+    header: &Bnd4Header,
+    layout: &Bnd4Layout,
+    format: &'static str,
+) -> Result<Vec<Bnd4Entry>, FormatError> {
+    let expected_stride = expected_entry_header_size(layout.logical_format);
+    if header.entry_header_size < expected_stride {
+        return Err(FormatError::MalformedRecord {
+            format,
+            detail: format!(
+                "entry_header_size {} smaller than required {expected_stride} for format 0x{:02X}",
+                header.entry_header_size, layout.logical_format
+            ),
+        });
+    }
+
+    let file_count = header.file_count as usize;
+    let stride =
+        usize::try_from(header.entry_header_size).map_err(|_| FormatError::MalformedRecord {
+            format,
+            detail: "entry_header_size exceeds addressable memory".to_owned(),
+        })?;
+
+    let mut entries = Vec::with_capacity(file_count);
+    for idx in 0..file_count {
+        let entry_offset = layout
+            .header_size
+            .checked_add(
+                idx.checked_mul(stride)
+                    .ok_or_else(|| FormatError::MalformedRecord {
+                        format,
+                        detail: "entry table offset overflow".to_owned(),
+                    })?,
+            )
+            .ok_or_else(|| FormatError::MalformedRecord {
+                format,
+                detail: "entry table offset overflow".to_owned(),
+            })?;
+
+        let mut cursor = BinaryCursor::new(bhd_data);
+        cursor.seek(entry_offset, "binder entry header")?;
+
+        let raw_flags = cursor.read_u8("binder entry flags")?;
+        let _pad = cursor.read_bytes(3, "binder entry padding")?;
+        let _marker = read_i32(&mut cursor, layout.big_endian, "binder entry marker")?;
+
+        let logical_flags = if layout.big_endian || layout.bit_big_endian {
+            raw_flags
+        } else {
+            raw_flags.reverse_bits()
+        };
+        let is_compressed = (logical_flags & 0x01) != 0;
+
+        let compressed_size = read_u64(
+            &mut cursor,
+            layout.big_endian,
+            "binder entry compressed_size",
+        )?;
+        let uncompressed_size = if (layout.logical_format & 0x20) != 0 {
+            Some(read_u64(
+                &mut cursor,
+                layout.big_endian,
+                "binder entry uncompressed_size",
+            )?)
+        } else {
+            None
+        };
+        let data_offset = if (layout.logical_format & 0x10) != 0 {
+            read_u64(&mut cursor, layout.big_endian, "binder entry data_offset")?
+        } else {
+            u64::from(read_u32(
+                &mut cursor,
+                layout.big_endian,
+                "binder entry data_offset32",
+            )?)
+        };
+        let id = if (layout.logical_format & 0x02) != 0 {
+            Some(read_i32(&mut cursor, layout.big_endian, "binder entry id")?)
+        } else {
+            None
+        };
+        let name_offset = if (layout.logical_format & 0x0C) != 0 {
+            Some(read_u32(
+                &mut cursor,
+                layout.big_endian,
+                "binder entry name_offset",
+            )?)
+        } else {
+            None
+        };
+
+        let start = usize::try_from(data_offset).map_err(|_| FormatError::UnexpectedEof {
+            context: "binder entry data_offset",
+            offset: payload_len,
+            needed: 1,
+        })?;
+        let len = usize::try_from(compressed_size).map_err(|_| FormatError::UnexpectedEof {
+            context: "binder entry compressed_size",
+            offset: start,
+            needed: usize::MAX,
+        })?;
+        let end = start.checked_add(len).ok_or(FormatError::UnexpectedEof {
+            context: "binder entry payload",
+            offset: start,
+            needed: len,
+        })?;
+        if end > payload_len {
+            return Err(FormatError::UnexpectedEof {
+                context: "binder entry payload",
+                offset: payload_len,
+                needed: end - payload_len,
+            });
+        }
+
+        let (name, virtual_path) = match name_offset {
+            Some(noff) => {
+                let raw_name = if header.unicode {
+                    if layout.big_endian {
+                        cursor.read_utf16be_at(noff as usize, "binder entry name")?
+                    } else {
+                        cursor.read_utf16le_at(noff as usize, "binder entry name")?
+                    }
+                } else {
+                    cursor.read_cstring_at(noff as usize, "binder entry name")?
+                };
+                let norm = normalize_bnd4_path(&raw_name);
+                let vpath = if norm.is_empty() { None } else { Some(norm) };
+                (Some(raw_name), vpath)
+            }
+            None => (None, None),
+        };
+
+        entries.push(Bnd4Entry {
+            index: idx,
+            id,
+            name,
+            virtual_path,
+            flags: raw_flags,
+            is_compressed,
+            data_offset,
+            compressed_size,
+            uncompressed_size,
+        });
+    }
+
+    Ok(entries)
 }
 
 /// Normalizes a FromSoftware binder path (strips drive prefix, converts `\` to `/`, ASCII-lowercases).
@@ -688,5 +812,59 @@ mod tests {
             Bnd4Archive::parse(&bnd_bytes),
             Err(FormatError::UnexpectedEof { .. })
         ));
+    }
+
+    #[test]
+    fn parses_bxf4_split_binder_and_extracts_entries() {
+        let payload0 = encode_dcx_dflt(b"flver-mesh-bytes");
+        let payload1 = b"mte-bytes".to_vec();
+
+        let mut bdt = Vec::new();
+        bdt.extend_from_slice(b"BDF4");
+        bdt.extend_from_slice(&[0u8; 44]);
+        let off0 = bdt.len() as u64;
+        bdt.extend_from_slice(&payload0);
+        let off1 = bdt.len() as u64;
+        bdt.extend_from_slice(&payload1);
+
+        let name0 = b"m10_04_00_00\\m0000.flv.dcx\0";
+        let name1 = b"m10_04_00_00\\m0000.mte\0";
+        let str_base = 64u32 + 2 * 36;
+        let name0_off = str_base;
+        let name1_off = str_base + name0.len() as u32;
+
+        let mut bhd = Vec::new();
+        bhd.extend_from_slice(b"BHF4");
+        bhd.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 0]); // bit_little_endian = 1
+        bhd.extend_from_slice(&2i32.to_le_bytes());
+        bhd.extend_from_slice(&64u64.to_le_bytes());
+        bhd.extend_from_slice(b"15B27X34");
+        bhd.extend_from_slice(&36u64.to_le_bytes());
+        bhd.extend_from_slice(&0u64.to_le_bytes());
+        bhd.push(0); // unicode = false
+        bhd.push(0x74); // format flags
+        bhd.extend_from_slice(&[0u8; 14]);
+
+        for (id, off, sz, noff) in [
+            (0i32, off0, payload0.len() as u64, name0_off),
+            (1i32, off1, payload1.len() as u64, name1_off),
+        ] {
+            bhd.extend_from_slice(&[0x40, 0, 0, 0]);
+            bhd.extend_from_slice(&(-1i32).to_le_bytes());
+            bhd.extend_from_slice(&sz.to_le_bytes());
+            bhd.extend_from_slice(&sz.to_le_bytes());
+            bhd.extend_from_slice(&(off as u32).to_le_bytes());
+            bhd.extend_from_slice(&id.to_le_bytes());
+            bhd.extend_from_slice(&noff.to_le_bytes());
+        }
+        bhd.extend_from_slice(name0);
+        bhd.extend_from_slice(name1);
+
+        let bxf = Bxf4Archive::parse(&bhd, &bdt).unwrap();
+        assert_eq!(bxf.len(), 2);
+        let e0 = bxf.find_entry("m0000.flv.dcx").unwrap();
+        assert_eq!(&*bxf.extract_entry(e0.index).unwrap(), b"flver-mesh-bytes");
+        let e1 = bxf.find_entry("m10_04_00_00/m0000.mte").unwrap();
+        assert_eq!(&*bxf.extract_entry(e1.index).unwrap(), b"mte-bytes");
     }
 }
