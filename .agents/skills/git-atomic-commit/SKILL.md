@@ -25,13 +25,22 @@ Follow this workflow for every code, asset-parser, documentation, or CI change i
   git checkout -b feat/bhd5-aes-decrypt
   ```
 
-## 2. Mandatory Pre-Commit Verification Gate
+## 2. Mandatory Pre-Commit Verification Gate & `Cargo.lock` Hook
 
-Before staging or committing **any** change, run the full workspace check and test suite:
+Ensure the version-controlled `Cargo.lock` pre-commit hook is enabled in your local clone:
 
 ```bash
-cargo check --workspace --all-targets
-cargo test --workspace
+chmod +x .githooks/pre-commit
+git config core.hooksPath .githooks
+```
+
+Whenever any `Cargo.toml` changes, `.githooks/pre-commit` verifies `cargo metadata --format-version 1 --locked` and automatically runs `cargo generate-lockfile && git add Cargo.lock` if `Cargo.lock` is out of sync. Never manually edit `Cargo.lock`.
+
+Before staging or committing **any** change, run the full workspace check and test suite (using `--locked` to match CI):
+
+```bash
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
 ```
 
 - **Zero failures allowed**: If any compilation warning, check, or test fails, fix it before committing.
