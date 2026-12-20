@@ -3,6 +3,7 @@
 
 pub mod combat;
 pub mod equipment;
+pub mod physics;
 pub mod state_machine;
 pub mod stats;
 
@@ -15,6 +16,16 @@ pub use equipment::{
     PhysicalDamageType, PlayerStatusParamRecord, RingEffectModifiers, RingParamRecord,
     ScalingGrade, WeaponParamRecord, WeaponReinforceRecord, WeaponScalingFactors, WeaponSpec,
     WeaponStatsAffectRecord, aggregate_armor_and_rings,
+};
+pub use physics::{
+    ANALOG_DEADZONE_RADIAL, AUTOSTEP_MAX_HEIGHT, BACKSTEP_CANCEL_FRAME, BACKSTEP_STAMINA_COST,
+    BACKSTEP_TOTAL_FRAMES, CAPSULE_HALF_HEIGHT, CAPSULE_RADIUS, CollisionWorld,
+    DEFAULT_ATTACK_STAMINA_COST, DIR8_SNAP_HALF_ANGLE_RAD, FAST_ROLL_CANCEL_FRAME,
+    FAST_ROLL_TOTAL_FRAMES, FAT_ROLL_CANCEL_FRAME, FAT_ROLL_TOTAL_FRAMES, FIXED_DT_60HZ, GRAVITY_Y,
+    GROUND_SNAP_DISTANCE, JOG_SPEED, LocomotionGait, LocomotionInput, MAX_SLOPE_CLIMB_ANGLE_RAD,
+    PlayerCharacterController, ROLL_STAMINA_COST, SPRINT_SPEED, SPRINT_STAMINA_PER_SEC,
+    STAMINA_EXHAUSTED_DELAY_FRAMES, STAMINA_REGEN_DELAY_FRAMES, STRAFE_SPEED, WALK_SPEED,
+    apply_sotfs_analog_deadzone,
 };
 pub use state_machine::{ActionState, CharacterStateMachine, StateTransitionError};
 pub use stats::{
