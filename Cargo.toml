@@ -26,6 +26,7 @@ glam = { version = "0.34", features = ["serde"] }
 mlua = { version = "0.12", features = ["lua54", "vendored", "send"] }
 num-bigint = "0.5"
 pollster = "1"
+rapier3d = { version = "0.36", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

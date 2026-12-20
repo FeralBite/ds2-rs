@@ -1,9 +1,103 @@
 //! Left-handed Y-up free-cam controller supporting `WASD` + mouse look and `gilrs` analog sticks.
 
+use ds2_core::CollisionWorld;
 use ds2_render::CameraUniform;
 use glam::{Mat4, Vec2, Vec3};
 
 const STICK_DEADZONE: f32 = 0.15;
+
+/// Active camera mode toggled via `Tab` inside the viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraMode {
+    #[default]
+    FreeCam,
+    ThirdPerson,
+}
+
+/// Orbiting third-person follow camera with collision raycast pull-in.
+#[derive(Debug, Clone)]
+pub struct ThirdPersonCamera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub target_offset: Vec3,
+    pub fov_y_rad: f32,
+    pub z_near: f32,
+    pub z_far: f32,
+    pub mouse_sensitivity: f32,
+    pub stick_look_speed: f32,
+    eye: Vec3,
+    target: Vec3,
+}
+
+impl Default for ThirdPersonCamera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.0,
+            pitch: 0.25,
+            distance: 4.0,
+            target_offset: Vec3::new(0.0, 1.45, 0.0),
+            fov_y_rad: 60.0f32.to_radians(),
+            z_near: 0.2,
+            z_far: 5000.0,
+            mouse_sensitivity: 0.0025,
+            stick_look_speed: 2.4,
+            eye: Vec3::new(0.0, 2.0, -4.0),
+            target: Vec3::new(0.0, 1.45, 0.0),
+        }
+    }
+}
+
+impl ThirdPersonCamera {
+    /// Updates orbit angles and resolves camera eye position against map collision.
+    pub fn update_from_player(
+        &mut self,
+        player_foot: Vec3,
+        world: &CollisionWorld,
+        mouse_delta: (f32, f32),
+        analog_look: Vec2,
+        dt_secs: f32,
+    ) {
+        let dt = dt_secs.clamp(0.0, 0.25);
+        let stick = apply_radial_deadzone(analog_look, STICK_DEADZONE);
+        self.yaw += mouse_delta.0 * self.mouse_sensitivity + stick.x * self.stick_look_speed * dt;
+        self.pitch = (self.pitch + mouse_delta.1 * self.mouse_sensitivity
+            - stick.y * self.stick_look_speed * dt)
+            .clamp(-0.65, 1.25);
+
+        self.target = player_foot + self.target_offset;
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let back_dir = Vec3::new(-sy * cp, sp, -cy * cp).normalize();
+
+        let desired_dist = self.distance;
+        let actual_dist =
+            if let Some((hit_d, _n)) = world.cast_ray_normal(self.target, back_dir, desired_dist) {
+                (hit_d - 0.25).clamp(0.5, desired_dist)
+            } else {
+                desired_dist
+            };
+        self.eye = self.target + back_dir * actual_dist;
+    }
+
+    /// Computes the Left-Handed DirectX/WebGPU view-projection matrix.
+    pub fn view_proj_matrix(&self, aspect_ratio: f32) -> Mat4 {
+        let fwd = (self.target - self.eye).normalize_or(Vec3::Z);
+        let view = glam::camera::lh::view::look_to_mat4(self.eye, fwd, Vec3::Y);
+        let proj = glam::camera::lh::proj::directx::perspective(
+            self.fov_y_rad,
+            aspect_ratio.max(0.01),
+            self.z_near,
+            self.z_far,
+        );
+        proj * view
+    }
+
+    /// Builds a GPU [`CameraUniform`] for the current frame.
+    pub fn uniform(&self, aspect_ratio: f32) -> CameraUniform {
+        CameraUniform::from_matrix(self.view_proj_matrix(aspect_ratio), self.eye)
+    }
+}
 
 /// Input snapshot accumulated over a frame for [`FreeCamera::update`].
 #[derive(Debug, Clone, Copy, Default)]

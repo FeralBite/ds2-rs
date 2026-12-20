@@ -9,8 +9,14 @@ pub enum StateTransitionError {
     #[error("cannot transition while dead")]
     CharacterDead,
 
-    #[error("cannot interrupt active action state")]
+    #[error("cannot interrupt active action state outside cancel window")]
     ActionLocked,
+
+    #[error("insufficient stamina for requested action")]
+    InsufficientStamina,
+
+    #[error("action blocked by current equip load tier")]
+    EquipLoadBlocked,
 }
 
 /// Frame-driven character action state.
@@ -41,10 +47,51 @@ pub enum ActionState {
     Dead,
 }
 
+impl ActionState {
+    /// Returns the default 60 Hz cancel-window start frame for locked actions, if any.
+    pub fn default_cancel_start_frame(&self) -> Option<u32> {
+        match *self {
+            ActionState::Roll { total_frames, .. } => {
+                if total_frames >= 54 {
+                    Some(46)
+                } else {
+                    Some(32.min(total_frames))
+                }
+            }
+            ActionState::Backstep { total_frames, .. } => Some(24.min(total_frames)),
+            ActionState::Attack {
+                startup,
+                active,
+                recovery,
+                ..
+            } => Some(
+                startup
+                    .saturating_add(active)
+                    .saturating_add(recovery.div_ceil(2)),
+            ),
+            ActionState::Idle
+            | ActionState::Locomotion
+            | ActionState::Stagger { .. }
+            | ActionState::Dead => None,
+        }
+    }
+
+    /// Returns the current frame index for timed states (`0` for non-timed states).
+    pub fn current_frame(&self) -> u32 {
+        match *self {
+            ActionState::Roll { frame, .. }
+            | ActionState::Backstep { frame, .. }
+            | ActionState::Attack { frame, .. } => frame,
+            _ => 0,
+        }
+    }
+}
+
 /// Deterministic 60 Hz character state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterStateMachine {
     state: ActionState,
+    cancel_start_override: Option<u32>,
 }
 
 impl Default for CharacterStateMachine {
@@ -58,6 +105,7 @@ impl CharacterStateMachine {
     pub fn new() -> Self {
         Self {
             state: ActionState::Idle,
+            cancel_start_override: None,
         }
     }
 
@@ -66,8 +114,43 @@ impl CharacterStateMachine {
         self.state
     }
 
+    /// Returns the current frame index for timed states (`0` for non-timed states).
+    pub fn current_frame(&self) -> u32 {
+        self.state.current_frame()
+    }
+
+    /// Returns the active cancel-window start frame, honoring any explicit override.
+    pub fn cancel_window_start(&self) -> Option<u32> {
+        self.cancel_start_override
+            .or_else(|| self.state.default_cancel_start_frame())
+    }
+
+    /// Returns `true` if the state machine may currently accept voluntary state transitions.
+    pub fn is_in_cancel_window(&self) -> bool {
+        match self.state {
+            ActionState::Idle | ActionState::Locomotion => true,
+            ActionState::Roll { frame, .. }
+            | ActionState::Backstep { frame, .. }
+            | ActionState::Attack { frame, .. } => self
+                .cancel_window_start()
+                .is_some_and(|start| frame >= start),
+            ActionState::Stagger { .. } | ActionState::Dead => false,
+        }
+    }
+
     /// Attempts to transition to `next`. `Stagger` and `Dead` may interrupt active states.
+    /// Other transitions during `Roll`, `Backstep`, or `Attack` succeed only inside the active
+    /// cancel window.
     pub fn transition(&mut self, next: ActionState) -> Result<(), StateTransitionError> {
+        self.transition_with_cancel_window(next, None)
+    }
+
+    /// Attempts to transition to `next`, optionally overriding its cancel-window start frame.
+    pub fn transition_with_cancel_window(
+        &mut self,
+        next: ActionState,
+        cancel_start_override: Option<u32>,
+    ) -> Result<(), StateTransitionError> {
         if matches!(self.state, ActionState::Dead) {
             return Err(StateTransitionError::CharacterDead);
         }
@@ -75,17 +158,27 @@ impl CharacterStateMachine {
         match next {
             ActionState::Dead | ActionState::Stagger { .. } => {
                 self.state = next;
+                self.cancel_start_override = None;
                 Ok(())
             }
             _ => match self.state {
                 ActionState::Idle | ActionState::Locomotion => {
                     self.state = next;
+                    self.cancel_start_override = cancel_start_override;
                     Ok(())
                 }
                 ActionState::Roll { .. }
                 | ActionState::Backstep { .. }
-                | ActionState::Attack { .. }
-                | ActionState::Stagger { .. } => Err(StateTransitionError::ActionLocked),
+                | ActionState::Attack { .. } => {
+                    if self.is_in_cancel_window() {
+                        self.state = next;
+                        self.cancel_start_override = cancel_start_override;
+                        Ok(())
+                    } else {
+                        Err(StateTransitionError::ActionLocked)
+                    }
+                }
+                ActionState::Stagger { .. } => Err(StateTransitionError::ActionLocked),
                 ActionState::Dead => Err(StateTransitionError::CharacterDead),
             },
         }
@@ -103,6 +196,7 @@ impl CharacterStateMachine {
             } => {
                 let next = frame.saturating_add(1);
                 if next >= total_frames {
+                    self.cancel_start_override = None;
                     ActionState::Idle
                 } else {
                     ActionState::Roll {
@@ -120,6 +214,7 @@ impl CharacterStateMachine {
             } => {
                 let next = frame.saturating_add(1);
                 if next >= total_frames {
+                    self.cancel_start_override = None;
                     ActionState::Idle
                 } else {
                     ActionState::Backstep {
@@ -139,6 +234,7 @@ impl CharacterStateMachine {
                 let next = frame.saturating_add(1);
                 let total = startup.saturating_add(active).saturating_add(recovery);
                 if next >= total {
+                    self.cancel_start_override = None;
                     ActionState::Idle
                 } else {
                     ActionState::Attack {
@@ -151,6 +247,7 @@ impl CharacterStateMachine {
             }
             ActionState::Stagger { remaining_frames } => {
                 if remaining_frames <= 1 {
+                    self.cancel_start_override = None;
                     ActionState::Idle
                 } else {
                     ActionState::Stagger {

@@ -1,10 +1,54 @@
 //! Clean-room parser for `FLVER` / `FLVER2` 3D mesh, material, and skeleton containers.
 
-use glam::{Vec2, Vec3, Vec4};
+use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 use crate::dcx::decompress_if_dcx;
 use crate::{BinaryCursor, FormatError};
+
+/// Standard `FLVER2` `Dummy` reference ID for the right-hand weapon socket (`c0001.flv`).
+pub const DUMMY_RIGHT_HAND_WEAPON: i16 = 20;
+/// Standard `FLVER2` `Dummy` reference ID for the left-hand weapon/shield socket (`c0001.flv`).
+pub const DUMMY_LEFT_HAND_WEAPON: i16 = 21;
+
+/// `Dummy` attachment point record in a `FLVER2` model (64 bytes at offset `0x80`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FlverDummy {
+    pub position: Vec3,
+    pub color_bgra: [u8; 4],
+    pub forward: Vec3,
+    pub reference_id: i16,
+    pub parent_bone_index: i16,
+    pub upward: Vec3,
+    pub attach_bone_index: i16,
+    pub flag_unk2e: u8,
+    pub use_upward_vector: bool,
+}
+
+impl FlverDummy {
+    /// Computes the local attachment transform relative to its parent bone.
+    ///
+    /// Uses `forward` (`+Z`), `upward` (`+Y` when `use_upward_vector` is set or upward is
+    /// non-degenerate), and `position` in Left-Handed Y-Up space.
+    pub fn local_matrix(&self) -> Mat4 {
+        let z = self.forward.normalize_or(Vec3::Z);
+        let up_hint = if self.use_upward_vector && self.upward.length_squared() > 1e-6 {
+            self.upward.normalize()
+        } else if z.y.abs() > 0.99 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let x = up_hint.cross(z).normalize_or(Vec3::X);
+        let y = z.cross(x).normalize_or(Vec3::Y);
+        Mat4::from_cols(
+            x.extend(0.0),
+            y.extend(0.0),
+            z.extend(0.0),
+            self.position.extend(1.0),
+        )
+    }
+}
 
 /// Parsed header of a `FLVER` 3D model (`.flv` / `.flver`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -236,6 +280,27 @@ pub struct FlverBone {
     pub scale: Vec3,
 }
 
+impl FlverBone {
+    /// Converts the bone's local Euler rotation to a quaternion using DS2 SotFS intrinsic `YZX` order.
+    pub fn local_rotation_quat(&self) -> Quat {
+        Quat::from_euler(
+            EulerRot::YZX,
+            self.rotation.y,
+            self.rotation.z,
+            self.rotation.x,
+        )
+    }
+
+    /// Computes the bone's local transform matrix relative to its parent bone.
+    pub fn local_matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            self.scale,
+            self.local_rotation_quat(),
+            self.translation,
+        )
+    }
+}
+
 /// Unpacked vertex attributes in Dantelion Left-Handed Y-up space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlverVertex {
@@ -291,11 +356,34 @@ pub struct FlverMesh {
     pub face_sets: Vec<FlverFaceSet>,
 }
 
+impl FlverMesh {
+    /// Remaps a vertex's compact per-mesh bone indices to global skeleton bone indices via
+    /// `self.bone_indices` when populated (used by dynamic armor/weapon meshes).
+    pub fn resolve_vertex_skinning(&self, vertex: &FlverVertex) -> ([u16; 4], [f32; 4]) {
+        if self.bone_indices.is_empty() {
+            return (vertex.bone_indices, vertex.bone_weights);
+        }
+        let mut out_idx = [0u16; 4];
+        for i in 0..4 {
+            let local = vertex.bone_indices[i] as usize;
+            let mapped = self
+                .bone_indices
+                .get(local)
+                .copied()
+                .filter(|&b| b >= 0)
+                .unwrap_or(0);
+            out_idx[i] = mapped as u16;
+        }
+        (out_idx, vertex.bone_weights)
+    }
+}
+
 /// Fully decoded `FLVER2` 3D model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flver2 {
     pub header: FlverHeader,
     pub unicode: bool,
+    pub dummies: Vec<FlverDummy>,
     pub materials: Vec<FlverMaterial>,
     pub bones: Vec<FlverBone>,
     pub meshes: Vec<FlverMesh>,
@@ -369,15 +457,38 @@ impl Flver2 {
         let texture_count = cursor.read_i32_le("FLVER2 texture_count")?;
         cursor.seek(0x80, "FLVER2 tables")?;
 
-        // 1. Skip Dummies (64 bytes each)
-        let dummy_bytes = usize::try_from(header.dummy_count.max(0))
-            .ok()
-            .and_then(|n| n.checked_mul(64))
-            .ok_or_else(|| FormatError::MalformedRecord {
-                format: "FLVER2",
-                detail: "dummy_count overflow".to_owned(),
-            })?;
-        let _ = cursor.read_bytes(dummy_bytes, "FLVER2 dummies")?;
+        // 1. Dummies (64 bytes each)
+        let dummy_count = validate_non_neg(header.dummy_count, "dummy_count")?;
+        let mut dummies = Vec::with_capacity(dummy_count);
+        for _ in 0..dummy_count {
+            let px = cursor.read_f32_le("FLVER2 dummy px")?;
+            let py = cursor.read_f32_le("FLVER2 dummy py")?;
+            let pz = cursor.read_f32_le("FLVER2 dummy pz")?;
+            let color_bgra = cursor.read_array::<4>("FLVER2 dummy color_bgra")?;
+            let fx = cursor.read_f32_le("FLVER2 dummy fx")?;
+            let fy = cursor.read_f32_le("FLVER2 dummy fy")?;
+            let fz = cursor.read_f32_le("FLVER2 dummy fz")?;
+            let reference_id = cursor.read_i16_le("FLVER2 dummy reference_id")?;
+            let parent_bone_index = cursor.read_i16_le("FLVER2 dummy parent_bone_index")?;
+            let ux = cursor.read_f32_le("FLVER2 dummy ux")?;
+            let uy = cursor.read_f32_le("FLVER2 dummy uy")?;
+            let uz = cursor.read_f32_le("FLVER2 dummy uz")?;
+            let attach_bone_index = cursor.read_i16_le("FLVER2 dummy attach_bone_index")?;
+            let flag_unk2e = cursor.read_u8("FLVER2 dummy flag_unk2e")?;
+            let use_upward_vector = cursor.read_u8("FLVER2 dummy use_upward_vector")? != 0;
+            let _pad = cursor.read_bytes(16, "FLVER2 dummy pad")?;
+            dummies.push(FlverDummy {
+                position: Vec3::new(px, py, pz),
+                color_bgra,
+                forward: Vec3::new(fx, fy, fz),
+                reference_id,
+                parent_bone_index,
+                upward: Vec3::new(ux, uy, uz),
+                attach_bone_index,
+                flag_unk2e,
+                use_upward_vector,
+            });
+        }
 
         // 2. Materials (32 bytes each)
         let mat_count = validate_non_neg(header.material_count, "material_count")?;
@@ -672,10 +783,139 @@ impl Flver2 {
         Ok(Self {
             header,
             unicode,
+            dummies,
             materials,
             bones,
             meshes,
         })
+    }
+
+    /// Computes bind-pose world matrices for every bone by walking parent indices top-down.
+    pub fn compute_bind_pose_matrices(&self) -> Vec<Mat4> {
+        let local: Vec<Mat4> = self.bones.iter().map(FlverBone::local_matrix).collect();
+        self.compute_world_bones_from_local(&local)
+    }
+
+    /// Computes inverse bind-pose matrices (`bind_world[i].inverse()`) for every bone.
+    pub fn compute_inverse_bind_pose_matrices(&self) -> Vec<Mat4> {
+        self.compute_bind_pose_matrices()
+            .into_iter()
+            .map(|m| m.inverse())
+            .collect()
+    }
+
+    /// Computes world-space bone matrices from an array of local bone transforms.
+    /// Handles arbitrary parent ordering via memoized recursion with cycle protection.
+    pub fn compute_world_bones_from_local(&self, local_transforms: &[Mat4]) -> Vec<Mat4> {
+        let n = self.bones.len();
+        let mut world: Vec<Option<Mat4>> = vec![None; n];
+        let mut visiting = vec![false; n];
+
+        fn resolve(
+            idx: usize,
+            bones: &[FlverBone],
+            locals: &[Mat4],
+            world: &mut [Option<Mat4>],
+            visiting: &mut [bool],
+        ) -> Mat4 {
+            if let Some(m) = world[idx] {
+                return m;
+            }
+            if visiting[idx] {
+                return locals.get(idx).copied().unwrap_or(Mat4::IDENTITY);
+            }
+            visiting[idx] = true;
+            let local = locals.get(idx).copied().unwrap_or(Mat4::IDENTITY);
+            let parent = bones[idx].parent_index;
+            let result = if parent >= 0 && (parent as usize) < bones.len() {
+                resolve(parent as usize, bones, locals, world, visiting) * local
+            } else {
+                local
+            };
+            visiting[idx] = false;
+            world[idx] = Some(result);
+            result
+        }
+
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(resolve(
+                i,
+                &self.bones,
+                local_transforms,
+                &mut world,
+                &mut visiting,
+            ));
+        }
+        out
+    }
+
+    /// Computes the linear blend skinning palette: `skin[i] = animated_world[i] * inverse_bind[i]`.
+    pub fn compute_skinning_matrices(
+        &self,
+        animated_world: &[Mat4],
+        inverse_bind: &[Mat4],
+    ) -> Vec<Mat4> {
+        let n = self.bones.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let anim = animated_world.get(i).copied().unwrap_or(Mat4::IDENTITY);
+            let inv = inverse_bind.get(i).copied().unwrap_or(Mat4::IDENTITY);
+            out.push(anim * inv);
+        }
+        out
+    }
+
+    /// Returns all `Dummy` attachment points matching `reference_id`.
+    pub fn dummies_by_reference_id(&self, reference_id: i16) -> Vec<&FlverDummy> {
+        self.dummies
+            .iter()
+            .filter(|d| d.reference_id == reference_id)
+            .collect()
+    }
+
+    /// Computes a `Dummy` attachment point's world-space transform given animated bone world matrices.
+    pub fn dummy_world_matrix(&self, dummy: &FlverDummy, animated_world: &[Mat4]) -> Mat4 {
+        let parent_world = if dummy.parent_bone_index >= 0 {
+            animated_world
+                .get(dummy.parent_bone_index as usize)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY)
+        } else {
+            Mat4::IDENTITY
+        };
+        parent_world * dummy.local_matrix()
+    }
+
+    /// Resolves the first `Dummy` matching `reference_id` and returns its world-space matrix.
+    pub fn socket_world_matrix(&self, reference_id: i16, animated_world: &[Mat4]) -> Option<Mat4> {
+        let dummy = self
+            .dummies
+            .iter()
+            .find(|d| d.reference_id == reference_id)?;
+        Some(self.dummy_world_matrix(dummy, animated_world))
+    }
+
+    /// Builds a skinning palette for a part skeleton (e.g. armor piece) retargeted onto a master
+    /// character skeleton (e.g. `c0001.flv`) by matching bone names.
+    pub fn retarget_skinning_from_master(
+        &self,
+        master_bones: &[FlverBone],
+        master_animated_world: &[Mat4],
+    ) -> Vec<Mat4> {
+        let inv_bind = self.compute_inverse_bind_pose_matrices();
+        let part_bind = self.compute_bind_pose_matrices();
+        let mut out = Vec::with_capacity(self.bones.len());
+        for (i, bone) in self.bones.iter().enumerate() {
+            let anim = master_bones
+                .iter()
+                .position(|mb| mb.name == bone.name)
+                .and_then(|mi| master_animated_world.get(mi).copied())
+                .unwrap_or_else(|| part_bind.get(i).copied().unwrap_or(Mat4::IDENTITY));
+            let inv = inv_bind.get(i).copied().unwrap_or(Mat4::IDENTITY);
+            out.push(anim * inv);
+        }
+        out
     }
 }
 
@@ -1273,5 +1513,94 @@ mod tests {
         assert!((flv.meshes[0].vertices[0].uv0.y - 1.0).abs() < 1e-4);
         assert!((flv.meshes[0].vertices[0].normal.y - 1.0).abs() < 1e-3);
         assert_eq!(flv.meshes[0].face_sets[0].indices, vec![0, 1, 2, 2, 1, 3]);
+    }
+
+    #[test]
+    fn computes_yzx_bind_pose_inverse_bind_and_dummy_socket_world() {
+        let root = FlverBone {
+            name: "Root".to_owned(),
+            parent_index: -1,
+            child_index: 1,
+            next_sibling_index: -1,
+            prev_sibling_index: -1,
+            translation: Vec3::new(0.0, 1.0, 0.0),
+            rotation: Vec3::new(0.0, std::f32::consts::FRAC_PI_2, 0.0),
+            scale: Vec3::ONE,
+        };
+        let hand = FlverBone {
+            name: "R_Weapon".to_owned(),
+            parent_index: 0,
+            child_index: -1,
+            next_sibling_index: -1,
+            prev_sibling_index: -1,
+            translation: Vec3::new(0.0, 0.0, 0.5),
+            rotation: Vec3::ZERO,
+            scale: Vec3::ONE,
+        };
+        let dummy = FlverDummy {
+            position: Vec3::new(0.0, 0.2, 0.0),
+            color_bgra: [255; 4],
+            forward: Vec3::Z,
+            reference_id: DUMMY_RIGHT_HAND_WEAPON,
+            parent_bone_index: 1,
+            upward: Vec3::Y,
+            attach_bone_index: -1,
+            flag_unk2e: 0,
+            use_upward_vector: true,
+        };
+        let flv = Flver2 {
+            header: FlverHeader {
+                big_endian: false,
+                version: 0x20010,
+                data_offset: 0,
+                data_size: 0,
+                dummy_count: 1,
+                material_count: 0,
+                bone_count: 2,
+                mesh_count: 0,
+                vertex_buffer_count: 0,
+                bounding_min: Vec3::ZERO,
+                bounding_max: Vec3::ONE,
+            },
+            unicode: true,
+            dummies: vec![dummy],
+            materials: vec![],
+            bones: vec![root, hand],
+            meshes: vec![],
+        };
+
+        let bind = flv.compute_bind_pose_matrices();
+        let inv = flv.compute_inverse_bind_pose_matrices();
+        let skin = flv.compute_skinning_matrices(&bind, &inv);
+        for m in &skin {
+            assert!((*m - Mat4::IDENTITY).abs_diff_eq(Mat4::ZERO, 1e-5));
+        }
+
+        // Verify socket world matrix locks to parent bone translation + dummy offset
+        let sock = flv
+            .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &bind)
+            .expect("right-hand weapon socket should exist");
+        let origin = sock.transform_point3(Vec3::ZERO);
+        assert!((origin.x - 0.5).abs() < 1e-4);
+        assert!((origin.y - 1.2).abs() < 1e-4);
+        assert!(origin.z.abs() < 1e-4);
+
+        // Verify dynamic mesh bone_indices remapping
+        let mesh = FlverMesh {
+            is_dynamic: true,
+            material_index: 0,
+            default_bone_index: 0,
+            bone_indices: vec![12, 27, 51],
+            vertices: vec![],
+            face_sets: vec![],
+        };
+        let vert = FlverVertex {
+            bone_indices: [2, 1, 0, 0],
+            bone_weights: [0.7, 0.3, 0.0, 0.0],
+            ..Default::default()
+        };
+        let (idx, weights) = mesh.resolve_vertex_skinning(&vert);
+        assert_eq!(idx, [51, 27, 12, 12]);
+        assert_eq!(weights, [0.7, 0.3, 0.0, 0.0]);
     }
 }
