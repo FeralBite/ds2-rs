@@ -392,6 +392,7 @@ mod tests {
                 bounding_max: Vec3::ONE,
             },
             unicode: true,
+            dummies: vec![],
             materials: vec![
                 FlverMaterial {
                     name: "OpaqueMat".to_owned(),
