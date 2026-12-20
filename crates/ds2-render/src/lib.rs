@@ -8,8 +8,9 @@ use thiserror::Error;
 use tracing::info;
 
 pub use pipeline::{
-    DEFAULT_ALPHA_CUTOFF, GpuScene, GpuTexture, GpuVertex, InstanceTransform, LightingUniform,
-    SceneModelInput, ScenePipeline, upload_dds_texture,
+    AttachedItemInput, BonePaletteUniform, DEFAULT_ALPHA_CUTOFF, GpuScene, GpuTexture, GpuVertex,
+    InstanceTransform, LightingUniform, MAX_SKIN_BONES, SceneModelInput, ScenePipeline,
+    SkinnedMeshInput, compose_attached_weapon_matrix, upload_dds_texture,
 };
 
 /// Depth buffer format used by all windowed and offscreen `ds2-render` passes.
@@ -520,6 +521,140 @@ mod tests {
             glam::camera::lh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
         let cam = CameraUniform::from_matrix(proj * view, Vec3::ZERO);
 
+        scene.render_to_views(&renderer, &color_view, &depth_view, &cam);
+    }
+
+    #[test]
+    fn validates_skeletal_skinning_palette_and_weapon_socket_render_pass() {
+        let palette = BonePaletteUniform::from_matrices(&[
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+        ]);
+        assert_eq!(
+            std::mem::size_of::<BonePaletteUniform>(),
+            MAX_SKIN_BONES * 64
+        );
+        assert_eq!(palette.bones[1][3][1], 2.0);
+
+        let char_world = Mat4::from_translation(Vec3::new(10.0, 0.0, -5.0));
+        let socket_local = Mat4::from_translation(Vec3::new(0.5, 1.2, 0.3));
+        let weapon_world = compose_attached_weapon_matrix(char_world, socket_local);
+        let tip = weapon_world.transform_point3(Vec3::ZERO);
+        assert!((tip - Vec3::new(10.5, 1.2, -4.7)).length() < 1e-4);
+
+        let renderer = Renderer::new_headless(true).expect("headless/noop renderer should init");
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let textures = HashMap::new();
+        let mut scene =
+            GpuScene::upload(&renderer, color_format, &textures, &[]).expect("empty scene upload");
+
+        let dummy_part = Flver2 {
+            header: FlverHeader {
+                big_endian: false,
+                version: 0x20010,
+                data_offset: 0,
+                data_size: 0,
+                dummy_count: 0,
+                material_count: 1,
+                bone_count: 1,
+                mesh_count: 1,
+                vertex_buffer_count: 1,
+                bounding_min: Vec3::NEG_ONE,
+                bounding_max: Vec3::ONE,
+            },
+            unicode: true,
+            dummies: vec![],
+            materials: vec![FlverMaterial {
+                name: "Body".to_owned(),
+                mtd_path: "C_M.mtd".to_owned(),
+                flags: 0,
+                textures: vec![],
+            }],
+            bones: vec![FlverBone {
+                name: "Root".to_owned(),
+                parent_index: -1,
+                child_index: -1,
+                next_sibling_index: -1,
+                prev_sibling_index: -1,
+                translation: Vec3::ZERO,
+                rotation: Vec3::ZERO,
+                scale: Vec3::ONE,
+            }],
+            meshes: vec![FlverMesh {
+                is_dynamic: true,
+                material_index: 0,
+                default_bone_index: 0,
+                bone_indices: vec![0],
+                vertices: vec![
+                    FlverVertex {
+                        position: Vec3::new(-0.2, 0.0, 0.0),
+                        bone_indices: [0, 0, 0, 0],
+                        bone_weights: [1.0, 0.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    FlverVertex {
+                        position: Vec3::new(0.2, 0.0, 0.0),
+                        bone_indices: [0, 0, 0, 0],
+                        bone_weights: [1.0, 0.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    FlverVertex {
+                        position: Vec3::new(0.0, 1.0, 0.0),
+                        bone_indices: [0, 0, 0, 0],
+                        bone_weights: [1.0, 0.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                ],
+                face_sets: vec![FlverFaceSet {
+                    flags: 0,
+                    triangle_strip: false,
+                    cull_backfaces: false,
+                    indices: vec![0, 1, 2],
+                }],
+            }],
+        };
+
+        let skin_mats = [Mat4::from_translation(Vec3::new(0.0, 0.25, 0.0))];
+        scene
+            .set_player_actor(
+                &renderer,
+                &textures,
+                char_world,
+                &[SkinnedMeshInput {
+                    name: "player_body",
+                    flver: &dummy_part,
+                    skin_matrices: &skin_mats,
+                }],
+                &[AttachedItemInput {
+                    name: "right_weapon",
+                    flver: &dummy_part,
+                    world_matrix: weapon_world,
+                }],
+            )
+            .expect("upload player actor");
+
+        let color_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("ci-skinned-color"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let (_depth_tex, depth_view) = create_depth_target(renderer.device(), 64, 64);
+        let view =
+            glam::camera::lh::view::look_to_mat4(Vec3::new(10.0, 1.0, -8.0), Vec3::Z, Vec3::Y);
+        let proj =
+            glam::camera::lh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let cam = CameraUniform::from_matrix(proj * view, Vec3::new(10.0, 1.0, -8.0));
         scene.render_to_views(&renderer, &color_view, &depth_view, &cam);
     }
 }
