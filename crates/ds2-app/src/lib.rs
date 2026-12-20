@@ -14,8 +14,11 @@ use ds2_render::{GpuScene, Renderer, create_depth_target};
 use ds2_vfs::resolve_game_dir_from_os;
 use tracing::{debug, info};
 
-pub use camera::{CameraInputState, FreeCamera};
-pub use map_loader::{LoadedMapModel, LoadedMapScene, load_map_scene, mount_vfs_with_mods};
+pub use camera::{CameraInputState, CameraMode, FreeCamera, ThirdPersonCamera};
+pub use map_loader::{
+    LoadedMapModel, LoadedMapScene, LoadedPlayerAssets, load_map_scene, load_player_assets,
+    mount_vfs_with_mods,
+};
 pub use viewer::run_windowed_viewer;
 
 /// Environment variable pointing to the user's retail Dark Souls II: SotFS installation.

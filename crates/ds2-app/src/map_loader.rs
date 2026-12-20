@@ -5,7 +5,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
-use ds2_formats::{Bxf4Archive, DdsImage, Flver2, MsbFile, TpfPackage};
+use ds2_core::CollisionWorld;
+use ds2_formats::{
+    Bnd4Archive, Bxf4Archive, DUMMY_RIGHT_HAND_WEAPON, DdsImage, Flver2, HkxCollisionMesh, MsbFile,
+    NsaAnimationClip, TpfPackage, map_collision_archive_stem,
+};
 use ds2_mod::ModEngine;
 use ds2_render::SceneModelInput;
 use ds2_vfs::{VfsPath, VirtualFileSystem};
@@ -27,6 +31,8 @@ pub struct LoadedMapScene {
     pub models: Vec<LoadedMapModel>,
     pub textures: HashMap<String, DdsImage>,
     pub placed_instance_count: usize,
+    pub collision_meshes: Vec<(HkxCollisionMesh, Mat4)>,
+    pub player_assets: Option<LoadedPlayerAssets>,
 }
 
 impl LoadedMapScene {
@@ -41,6 +47,240 @@ impl LoadedMapScene {
             })
             .collect()
     }
+
+    /// Builds a deterministic `rapier3d` [`CollisionWorld`] from all loaded non-killplane `.hkx`
+    /// map collision meshes.
+    pub fn build_collision_world(&self) -> CollisionWorld {
+        let mut world = CollisionWorld::new();
+        for (mesh, xform) in &self.collision_meshes {
+            world.add_hkx_collision(mesh, *xform);
+        }
+        world.step();
+        world
+    }
+}
+
+/// Loaded player master skeleton, armor parts, right-hand weapon, and Morpheme `.nsa` clips.
+#[derive(Debug, Clone)]
+pub struct LoadedPlayerAssets {
+    pub skeleton: Flver2,
+    pub parts: Vec<(String, Flver2)>,
+    pub right_weapon: Option<(String, Flver2)>,
+    pub textures: HashMap<String, DdsImage>,
+    pub clips: HashMap<String, NsaAnimationClip>,
+    pub bind_pose: Vec<Mat4>,
+    pub inverse_bind: Vec<Mat4>,
+}
+
+impl LoadedPlayerAssets {
+    /// Finds the first clip key matching any of `prefixes` (sorted deterministically).
+    pub fn find_clip_by_prefixes(&self, prefixes: &[&str]) -> Option<&str> {
+        let mut keys: Vec<&str> = self.clips.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for prefix in prefixes {
+            if let Some(k) = keys.iter().copied().find(|k| k.starts_with(prefix)) {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// Evaluates bone transforms for `clip_name` at `time_sec`, returning
+    /// `(master_animated_world, per_part_skin_palettes, right_hand_socket_local)`.
+    pub fn evaluate_pose(
+        &self,
+        clip_name: Option<&str>,
+        time_sec: f32,
+    ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
+        let mut locals: Vec<Mat4> = self
+            .skeleton
+            .bones
+            .iter()
+            .map(|b| b.local_matrix())
+            .collect();
+        if let Some(name) = clip_name
+            && let Some(clip) = self.clips.get(name)
+        {
+            let t = if clip.duration > 0.0 {
+                time_sec.rem_euclid(clip.duration)
+            } else {
+                0.0
+            };
+            for (bi, local) in locals.iter_mut().enumerate() {
+                if let Some(track) = clip.tracks.iter().find(|tr| tr.bone_index == bi)
+                    && let Some((pos, rot)) = clip.sample_bone_local(bi, t)
+                {
+                    let bone = &self.skeleton.bones[bi];
+                    let final_pos = if track.translations.is_empty() {
+                        bone.translation
+                    } else {
+                        pos
+                    };
+                    let final_rot = if track.rotations.is_empty() {
+                        bone.local_rotation_quat()
+                    } else {
+                        rot
+                    };
+                    *local =
+                        Mat4::from_scale_rotation_translation(bone.scale, final_rot, final_pos);
+                }
+            }
+        }
+        let world_bones = self.skeleton.compute_world_bones_from_local(&locals);
+        let palettes = self
+            .parts
+            .iter()
+            .map(|(_name, part)| {
+                part.retarget_skinning_from_master(&self.skeleton.bones, &world_bones)
+            })
+            .collect();
+        let right_socket = self
+            .skeleton
+            .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &world_bones);
+        (world_bones, palettes, right_socket)
+    }
+}
+
+/// Loads the player character skeleton (`c0001.bnd`), optional armor/weapon parts, and Morpheme
+/// animation clips (`morpheme4/chr/c0001.anibnd.dcx`) from `vfs`.
+pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlayerAssets> {
+    let chr_path = VfsPath::parse("model/chr/c0001.bnd")?;
+    let chr_bytes = vfs
+        .read_decompressed(&chr_path)
+        .with_context(|| format!("failed to read '{chr_path}'"))?;
+    let chr_bnd = Bnd4Archive::parse(&chr_bytes).context("failed to parse c0001.bnd")?;
+    let flv_entry = chr_bnd
+        .entries()
+        .iter()
+        .find(|e| {
+            e.virtual_path
+                .as_deref()
+                .or(e.name.as_deref())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .ends_with(".flv")
+        })
+        .ok_or_else(|| anyhow::anyhow!("c0001.bnd contains no .flv skeleton"))?;
+    let skeleton = Flver2::parse(&chr_bnd.entry_bytes(flv_entry.index)?)
+        .context("failed to parse c0001.flv")?;
+    let bind_pose = skeleton.compute_bind_pose_matrices();
+    let inverse_bind = skeleton.compute_inverse_bind_pose_matrices();
+
+    let mut textures = HashMap::new();
+    let mut parts = Vec::new();
+    for part_path in [
+        "model/parts/head/hd_1010_m.bnd",
+        "model/parts/body/bd_1010_m.bnd",
+        "model/parts/arm/am_1010_m.bnd",
+        "model/parts/leg/lg_1010_m.bnd",
+    ] {
+        if let Ok(vp) = VfsPath::parse(part_path)
+            && let Ok(bytes) = vfs.read_decompressed(&vp)
+            && let Ok(bnd) = Bnd4Archive::parse(&bytes)
+        {
+            for entry in bnd.entries() {
+                let entry_name = entry
+                    .virtual_path
+                    .as_deref()
+                    .or(entry.name.as_deref())
+                    .unwrap_or_default();
+                let lower = entry_name.to_ascii_lowercase();
+                if lower.ends_with(".flv") || lower.ends_with(".flver") {
+                    if let Ok(raw) = bnd.entry_bytes(entry.index)
+                        && let Ok(flver) = Flver2::parse(&raw)
+                    {
+                        parts.push((entry_name.to_owned(), flver));
+                    }
+                } else if lower.ends_with(".tpf")
+                    && let Ok(raw) = bnd.entry_bytes(entry.index)
+                    && let Ok(tpf) = TpfPackage::parse(&raw)
+                {
+                    for te in tpf.entries {
+                        if let Ok(dds) = te.parse_dds() {
+                            textures.insert(te.name.to_ascii_lowercase(), dds);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut right_weapon = None;
+    for wp_path in [
+        "model/parts/weapon/wp_1000_m.bnd",
+        "model/parts/weapon/wp_1010_m.bnd",
+    ] {
+        if let Ok(vp) = VfsPath::parse(wp_path)
+            && let Ok(bytes) = vfs.read_decompressed(&vp)
+            && let Ok(bnd) = Bnd4Archive::parse(&bytes)
+        {
+            for entry in bnd.entries() {
+                let entry_name = entry
+                    .virtual_path
+                    .as_deref()
+                    .or(entry.name.as_deref())
+                    .unwrap_or_default();
+                let lower = entry_name.to_ascii_lowercase();
+                if (lower.ends_with(".flv") || lower.ends_with(".flver")) && right_weapon.is_none()
+                {
+                    if let Ok(raw) = bnd.entry_bytes(entry.index)
+                        && let Ok(flver) = Flver2::parse(&raw)
+                    {
+                        right_weapon = Some((entry_name.to_owned(), flver));
+                    }
+                } else if lower.ends_with(".tpf")
+                    && let Ok(raw) = bnd.entry_bytes(entry.index)
+                    && let Ok(tpf) = TpfPackage::parse(&raw)
+                {
+                    for te in tpf.entries {
+                        if let Ok(dds) = te.parse_dds() {
+                            textures.insert(te.name.to_ascii_lowercase(), dds);
+                        }
+                    }
+                }
+            }
+            if right_weapon.is_some() {
+                break;
+            }
+        }
+    }
+
+    let mut clips = HashMap::new();
+    if let Ok(vp) = VfsPath::parse("morpheme4/chr/c0001.anibnd.dcx")
+        && let Ok(bytes) = vfs.read_decompressed(&vp)
+        && let Ok(bnd) = Bnd4Archive::parse(&bytes)
+    {
+        for entry in bnd.entries() {
+            let entry_name = entry
+                .virtual_path
+                .as_deref()
+                .or(entry.name.as_deref())
+                .unwrap_or_default();
+            let lower = entry_name.to_ascii_lowercase();
+            if lower.ends_with(".nsa")
+                && let Ok(raw) = bnd.entry_bytes(entry.index)
+            {
+                let stem = entry_name
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(entry_name)
+                    .trim_end_matches(".nsa");
+                if let Ok(clip) = NsaAnimationClip::parse(stem, &raw) {
+                    clips.insert(stem.to_owned(), clip);
+                }
+            }
+        }
+    }
+
+    Ok(LoadedPlayerAssets {
+        skeleton,
+        parts,
+        right_weapon,
+        textures,
+        clips,
+        bind_pose,
+        inverse_bind,
+    })
 }
 
 /// Mounts `DS2_GAME_DIR` and `mods/` (`load_order.toml` + `mod.toml`) into a [`VirtualFileSystem`].
@@ -205,11 +445,54 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         });
     }
 
+    // Load map collision meshes from model/map/h<stem>.hkxbhd + .hkxbdt (excluding h99_* killplanes)
+    let mut collision_meshes = Vec::new();
+    let hkx_stem = map_collision_archive_stem(map_id);
+    let hkxbhd_path = VfsPath::parse(&format!("model/map/{hkx_stem}.hkxbhd"))?;
+    let hkxbdt_path = VfsPath::parse(&format!("model/map/{hkx_stem}.hkxbdt"))?;
+    if let (Ok(hkxbhd), Ok(hkxbdt)) = (
+        vfs.read_decompressed(&hkxbhd_path),
+        vfs.read_path(&hkxbdt_path),
+    ) && let Ok(hkx_bxf) = Bxf4Archive::parse(&hkxbhd, &hkxbdt)
+    {
+        let mut parsed_cache: HashMap<String, HkxCollisionMesh> = HashMap::new();
+        for part in &msb.collisions {
+            if part.is_killplane_or_trigger() || part.model_name.is_empty() {
+                continue;
+            }
+            let key = part.model_name.to_ascii_lowercase();
+            let mesh = if let Some(cached) = parsed_cache.get(&key) {
+                cached.clone()
+            } else {
+                let entry = hkx_bxf
+                    .find_entry(&format!("{map_id}/{key}.hkx.dcx"))
+                    .or_else(|| hkx_bxf.find_entry(&format!("{key}.hkx.dcx")))
+                    .or_else(|| hkx_bxf.find_entry(&format!("{key}.hkx")));
+                let Some(e) = entry else {
+                    continue;
+                };
+                let Ok(raw) = hkx_bxf.extract_entry(e.index) else {
+                    continue;
+                };
+                let Ok(parsed) = HkxCollisionMesh::parse(&raw) else {
+                    continue;
+                };
+                parsed_cache.insert(key, parsed.clone());
+                parsed
+            };
+            collision_meshes.push((mesh, part.world_matrix()));
+        }
+    }
+
+    let player_assets = load_player_assets(vfs).ok();
+
     info!(
         map_id,
         unique_models = models.len(),
         placed_instances = placed_instance_count,
         textures = textures.len(),
+        collision_meshes = collision_meshes.len(),
+        has_player_assets = player_assets.is_some(),
         "loaded map scene"
     );
 
@@ -218,6 +501,8 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         models,
         textures,
         placed_instance_count,
+        collision_meshes,
+        player_assets,
     })
 }
 
