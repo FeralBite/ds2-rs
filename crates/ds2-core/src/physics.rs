@@ -42,18 +42,20 @@ pub const STAMINA_REGEN_DELAY_FRAMES: u32 = 42;
 /// Exhausted stamina regen delay (`1.60 s` @ 60 Hz).
 pub const STAMINA_EXHAUSTED_DELAY_FRAMES: u32 = 96;
 
-/// Fast roll total duration (60 Hz frames).
-pub const FAST_ROLL_TOTAL_FRAMES: u32 = 46;
-/// Fast roll cancel window start frame.
-pub const FAST_ROLL_CANCEL_FRAME: u32 = 32;
+/// Fast roll total duration (60 Hz frames, matches `a00_12_0021` `1.5333 s`).
+pub const FAST_ROLL_TOTAL_FRAMES: u32 = 92;
+/// Fast roll cancel window start frame (active travel completes at ~frame 64).
+pub const FAST_ROLL_CANCEL_FRAME: u32 = 64;
 /// Fat roll total duration (60 Hz frames).
-pub const FAT_ROLL_TOTAL_FRAMES: u32 = 58;
+pub const FAT_ROLL_TOTAL_FRAMES: u32 = 108;
 /// Fat roll cancel window start frame.
-pub const FAT_ROLL_CANCEL_FRAME: u32 = 46;
+pub const FAT_ROLL_CANCEL_FRAME: u32 = 80;
 /// Backstep total duration (60 Hz frames).
 pub const BACKSTEP_TOTAL_FRAMES: u32 = 38;
 /// Backstep cancel window start frame.
 pub const BACKSTEP_CANCEL_FRAME: u32 = 24;
+/// Maximum press-to-release duration (seconds) for a tap to trigger Roll rather than Sprint.
+pub const DODGE_TAP_MAX_DURATION_SEC: f32 = 0.250;
 
 /// Default player capsule radius (`m`).
 pub const CAPSULE_RADIUS: f32 = 0.35;
@@ -83,9 +85,40 @@ pub fn apply_sotfs_analog_deadzone(raw: Vec2) -> Vec2 {
     Vec2::new(c * scaled, s * scaled)
 }
 
+/// Classification of a static collider recorded for debug bounds inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColliderKind {
+    TriMesh,
+    ConvexHull,
+}
+
+/// World-space AABB recorded for each inserted static collider (`F2` wireframe bounds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColliderDebugAabb {
+    pub kind: ColliderKind,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+/// Aggregate collider counts and world-space bounds reported by [`CollisionWorld::stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CollisionWorldStats {
+    pub trimesh_count: usize,
+    pub triangle_count: usize,
+    pub convex_hull_count: usize,
+    pub convex_vertex_count: usize,
+    pub world_min: Vec3,
+    pub world_max: Vec3,
+}
+
 /// Static map collision world backed by `rapier3d` with `enhanced-determinism`.
 pub struct CollisionWorld {
     world: PhysicsWorld,
+    debug_aabbs: Vec<ColliderDebugAabb>,
+    trimesh_count: usize,
+    triangle_count: usize,
+    convex_hull_count: usize,
+    convex_vertex_count: usize,
 }
 
 impl Default for CollisionWorld {
@@ -100,7 +133,14 @@ impl CollisionWorld {
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, GRAVITY_Y, 0.0);
         world.integration_parameters.dt = FIXED_DT_60HZ;
-        Self { world }
+        Self {
+            world,
+            debug_aabbs: Vec::new(),
+            trimesh_count: 0,
+            triangle_count: 0,
+            convex_hull_count: 0,
+            convex_vertex_count: 0,
+        }
     }
 
     /// Inserts a static triangle mesh collider in `FLVER` Left-Handed Y-Up space.
@@ -112,18 +152,44 @@ impl CollisionWorld {
         if vertices.is_empty() || triangles.is_empty() {
             return None;
         }
+        let vlen = vertices.len();
+        let valid_tris: Vec<[u32; 3]> = triangles
+            .iter()
+            .copied()
+            .filter(|&[a, b, c]| {
+                a != b
+                    && b != c
+                    && a != c
+                    && (a as usize) < vlen
+                    && (b as usize) < vlen
+                    && (c as usize) < vlen
+            })
+            .collect();
+        if valid_tris.is_empty() {
+            return None;
+        }
         let pts: Vec<Vector> = vertices
             .iter()
             .map(|v| Vector::new(v.x, v.y, v.z))
             .collect();
-        let collider = ColliderBuilder::trimesh_with_flags(
-            pts,
-            triangles.to_vec(),
+        let builder = ColliderBuilder::trimesh_with_flags(
+            pts.clone(),
+            valid_tris.clone(),
             TriMeshFlags::FIX_INTERNAL_EDGES,
         )
-        .ok()?
-        .build();
+        .or_else(|_| ColliderBuilder::trimesh(pts, valid_tris.clone()))
+        .ok()?;
+        let collider = builder.build();
         let handle = self.world.colliders.insert(collider);
+        if let Some((bmin, bmax)) = compute_points_aabb(vertices) {
+            self.debug_aabbs.push(ColliderDebugAabb {
+                kind: ColliderKind::TriMesh,
+                min: bmin,
+                max: bmax,
+            });
+        }
+        self.trimesh_count += 1;
+        self.triangle_count += valid_tris.len();
         Some(handle)
     }
 
@@ -138,6 +204,15 @@ impl CollisionWorld {
             .collect();
         let collider = ColliderBuilder::convex_hull(&pts)?.build();
         let handle = self.world.colliders.insert(collider);
+        if let Some((bmin, bmax)) = compute_points_aabb(vertices) {
+            self.debug_aabbs.push(ColliderDebugAabb {
+                kind: ColliderKind::ConvexHull,
+                min: bmin,
+                max: bmax,
+            });
+        }
+        self.convex_hull_count += 1;
+        self.convex_vertex_count += vertices.len();
         Some(handle)
     }
 
@@ -163,6 +238,33 @@ impl CollisionWorld {
             }
         }
         added
+    }
+
+    /// Returns aggregate collider counts and world-space bounding extents.
+    pub fn stats(&self) -> CollisionWorldStats {
+        let mut world_min = Vec3::ZERO;
+        let mut world_max = Vec3::ZERO;
+        if let Some(first) = self.debug_aabbs.first() {
+            world_min = first.min;
+            world_max = first.max;
+            for b in &self.debug_aabbs[1..] {
+                world_min = world_min.min(b.min);
+                world_max = world_max.max(b.max);
+            }
+        }
+        CollisionWorldStats {
+            trimesh_count: self.trimesh_count,
+            triangle_count: self.triangle_count,
+            convex_hull_count: self.convex_hull_count,
+            convex_vertex_count: self.convex_vertex_count,
+            world_min,
+            world_max,
+        }
+    }
+
+    /// Returns recorded world-space collider AABBs for debug wireframe visualization.
+    pub fn debug_aabbs(&self) -> &[ColliderDebugAabb] {
+        &self.debug_aabbs
     }
 
     /// Advances the `rapier3d` world and refreshes the broad-phase BVH for queries.
@@ -195,6 +297,61 @@ impl CollisionWorld {
     }
 }
 
+fn compute_points_aabb(points: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    let first = *points.first()?;
+    let mut min = first;
+    let mut max = first;
+    for &p in &points[1..] {
+        if p.is_finite() {
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    Some((min, max))
+}
+
+/// Distinguishes short tap-release Roll (`< 250 ms`) from hold Sprint (`>= 250 ms`) on a shared
+/// dodge/dash button (`Space` / gamepad East button).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DodgeSprintInput {
+    held: bool,
+    held_duration_sec: f32,
+    hold_sprint_latched: bool,
+}
+
+impl DodgeSprintInput {
+    /// Clears any in-progress button hold state.
+    pub fn reset(&mut self) {
+        self.held = false;
+        self.held_duration_sec = 0.0;
+        self.hold_sprint_latched = false;
+    }
+
+    /// Updates hold tracking for `dt_sec` and returns `(roll_triggered, sprint_active)`.
+    pub fn update(&mut self, button_down: bool, dt_sec: f32) -> (bool, bool) {
+        if button_down {
+            if !self.held {
+                self.held = true;
+                self.held_duration_sec = 0.0;
+                self.hold_sprint_latched = false;
+                return (false, false);
+            }
+            self.held_duration_sec += dt_sec.max(0.0);
+            if self.held_duration_sec >= DODGE_TAP_MAX_DURATION_SEC {
+                self.hold_sprint_latched = true;
+            }
+            (false, self.hold_sprint_latched)
+        } else if self.held {
+            let trigger_roll =
+                !self.hold_sprint_latched && self.held_duration_sec < DODGE_TAP_MAX_DURATION_SEC;
+            self.reset();
+            (trigger_roll, false)
+        } else {
+            (false, false)
+        }
+    }
+}
+
 /// Active movement gait reported by [`PlayerCharacterController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocomotionGait {
@@ -220,6 +377,8 @@ pub struct LocomotionInput {
     pub roll_pressed: bool,
     pub backstep_pressed: bool,
     pub attack_pressed: bool,
+    /// Optional exact horizontal roll speed (`m/s`) derived from `.nsa` root motion.
+    pub roll_root_motion_speed: Option<f32>,
 }
 
 /// Deterministic 60 Hz player capsule controller integrated with [`CharacterStateMachine`].
@@ -273,8 +432,14 @@ impl PlayerCharacterController {
     }
 
     /// Model matrix placing the player's feet at [`Self::foot_position`] oriented by `self.yaw`.
+    ///
+    /// DS2 `FLVER` character models face `-Z` in bind space, so a `PI` yaw offset aligns the
+    /// rendered mesh with world movement forward (`+Z` at `yaw == 0`).
     pub fn world_matrix(&self) -> Mat4 {
-        Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), self.foot_position())
+        Mat4::from_rotation_translation(
+            Quat::from_rotation_y(self.yaw + std::f32::consts::PI),
+            self.foot_position(),
+        )
     }
 
     /// Attempts to spend stamina and apply normal or exhausted regeneration delay.
@@ -413,11 +578,48 @@ impl PlayerCharacterController {
                 total_frames,
                 ..
             } => {
-                self.gait = LocomotionGait::Roll;
-                let progress = frame as f32 / total_frames.max(1) as f32;
-                if progress < 0.72 {
-                    let mult = self.equip_load.roll_distance_multiplier.max(0.4);
-                    horiz_vel = self.roll_direction * (5.2 * mult);
+                if self.state_machine.is_in_cancel_window() && stick_mag > 0.0 {
+                    let can_sprint = input.sprint
+                        && !self.exhausted
+                        && self.equip_load.roll_tier != RollTier::Encumbered;
+                    let (speed, gait) = if can_sprint {
+                        sprinting_now = true;
+                        (SPRINT_SPEED, LocomotionGait::Sprint)
+                    } else if input.strafe {
+                        (STRAFE_SPEED * stick_mag, LocomotionGait::Strafe)
+                    } else if stick_mag < 0.5 {
+                        (
+                            WALK_SPEED * (stick_mag / 0.5).max(0.4),
+                            LocomotionGait::Walk,
+                        )
+                    } else {
+                        (JOG_SPEED * stick_mag, LocomotionGait::Jog)
+                    };
+                    horiz_vel = wish_dir * speed;
+                    self.gait = gait;
+                    if !input.strafe && wish_dir.length_squared() > 1e-4 {
+                        self.yaw = wish_dir.x.atan2(wish_dir.z);
+                    }
+                    let _ = self.state_machine.transition(ActionState::Locomotion);
+                } else {
+                    self.gait = LocomotionGait::Roll;
+                    if let Some(rm_speed) = input.roll_root_motion_speed {
+                        horiz_vel = self.roll_direction * rm_speed.max(0.0);
+                    } else {
+                        let active_frames =
+                            ((total_frames as f32) * (64.0 / 92.0)).round().max(1.0);
+                        if (frame as f32) < active_frames {
+                            let u = (frame as f32) / active_frames;
+                            let base_dist = if self.equip_load.roll_tier == RollTier::Fat {
+                                3.6
+                            } else {
+                                6.0 * self.equip_load.roll_distance_multiplier.max(0.4)
+                            };
+                            let active_dur = active_frames * FIXED_DT_60HZ;
+                            let speed = (base_dist / active_dur) * 1.5 * (1.0 - u * u);
+                            horiz_vel = self.roll_direction * speed;
+                        }
+                    }
                 }
             }
             ActionState::Backstep {
@@ -624,8 +826,8 @@ mod tests {
         )
         .unwrap();
 
-        // Advance to frame 15 (locked)
-        for _ in 0..15 {
+        // Advance to frame 30 (locked)
+        for _ in 0..30 {
             sm.tick_frame();
         }
         assert!(!sm.is_in_cancel_window());
@@ -634,8 +836,8 @@ mod tests {
             Err(StateTransitionError::ActionLocked)
         );
 
-        // Advance to frame 32 (cancel window open)
-        for _ in 15..32 {
+        // Advance to frame 64 (cancel window open)
+        for _ in 30..FAST_ROLL_CANCEL_FRAME {
             sm.tick_frame();
         }
         assert!(sm.is_in_cancel_window());
@@ -674,5 +876,129 @@ mod tests {
         assert!(p2.try_roll(Vec3::Z).is_ok());
         assert!(p2.exhausted);
         assert_eq!(p2.stamina_delay_frames, STAMINA_EXHAUSTED_DELAY_FRAMES);
+    }
+
+    #[test]
+    fn tap_release_dodge_triggers_full_duration_roll_with_horizontal_displacement_and_hold_sprints()
+    {
+        let mut world = CollisionWorld::new();
+        let (fv, ft) = make_quad(
+            Vec3::new(-20.0, 0.0, -20.0),
+            Vec3::new(20.0, 0.0, -20.0),
+            Vec3::new(20.0, 0.0, 20.0),
+            Vec3::new(-20.0, 0.0, 20.0),
+        );
+        world.add_static_trimesh(&fv, &ft);
+        // Convex boulder positioned at Z = +12.0 directly in front of player path
+        let boulder_verts = vec![
+            Vec3::new(-1.0, 0.0, 11.0),
+            Vec3::new(1.0, 0.0, 11.0),
+            Vec3::new(-1.0, 0.0, 13.0),
+            Vec3::new(1.0, 0.0, 13.0),
+            Vec3::new(-1.0, 2.0, 11.0),
+            Vec3::new(1.0, 2.0, 11.0),
+            Vec3::new(-1.0, 2.0, 13.0),
+            Vec3::new(1.0, 2.0, 13.0),
+        ];
+        world.add_static_convex_hull(&boulder_verts);
+        world.step();
+
+        let stats = world.stats();
+        assert_eq!(stats.trimesh_count, 1);
+        assert_eq!(stats.convex_hull_count, 1);
+
+        let eq = compute_equip_load_state(12, 22.0, &[], 0.0);
+        let mut player = PlayerCharacterController::new(Vec3::new(0.0, 0.9, 0.0), 100.0, eq);
+        assert_eq!(player.stamina, 100.0);
+
+        let mut dodge_input = DodgeSprintInput::default();
+        // Settle player onto floor
+        for _ in 0..30 {
+            player.step_frame(&world, &LocomotionInput::default());
+        }
+        assert!(player.grounded);
+
+        // 1. Short tap-release (100 ms < 250 ms) triggers a full-duration Roll
+        let (r0, s0) = dodge_input.update(true, FIXED_DT_60HZ);
+        assert!(!r0 && !s0);
+        for _ in 0..5 {
+            let (r, s) = dodge_input.update(true, FIXED_DT_60HZ);
+            assert!(!r && !s);
+        }
+        let (roll_triggered, s_rel) = dodge_input.update(false, FIXED_DT_60HZ);
+        assert!(roll_triggered && !s_rel);
+
+        let start_z = player.position.z;
+        player.step_frame(
+            &world,
+            &LocomotionInput {
+                move_stick: Vec2::new(0.0, 1.0),
+                roll_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(player.gait, LocomotionGait::Roll);
+        assert!(player.stamina < 100.0);
+
+        // Run remaining 91 frames of the 92-frame fast roll without resetting early
+        for f in 1..FAST_ROLL_TOTAL_FRAMES {
+            assert!(
+                matches!(player.state_machine.state(), ActionState::Roll { frame, .. } if frame == f),
+                "expected active Roll frame {f}, got {:?}",
+                player.state_machine.state()
+            );
+            player.step_frame(&world, &LocomotionInput::default());
+        }
+        assert_eq!(player.state_machine.state(), ActionState::Idle);
+        assert!(
+            player.position.z - start_z > 4.5,
+            "expected roll horizontal displacement > 4.5 m, got {}",
+            player.position.z - start_z
+        );
+
+        // 2. Wait for stamina regen delay and confirm stamina regenerates back to full
+        for _ in 0..180 {
+            player.step_frame(&world, &LocomotionInput::default());
+        }
+        assert!((player.stamina - 100.0).abs() < 1e-3);
+
+        // 3. Hold >= 250 ms triggers Sprint and does NOT roll on release
+        let mut sprinter_input = DodgeSprintInput::default();
+        let mut saw_sprint = false;
+        for _ in 0..20 {
+            let (r, s) = sprinter_input.update(true, FIXED_DT_60HZ);
+            assert!(!r);
+            if s {
+                saw_sprint = true;
+            }
+            player.step_frame(
+                &world,
+                &LocomotionInput {
+                    move_stick: Vec2::new(0.0, 1.0),
+                    sprint: s,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(saw_sprint);
+        let (roll_on_release, _) = sprinter_input.update(false, FIXED_DT_60HZ);
+        assert!(!roll_on_release);
+
+        // 4. Confirm convex boulder at Z = 11.0 blocks further forward sprint movement
+        for _ in 0..180 {
+            player.step_frame(
+                &world,
+                &LocomotionInput {
+                    move_stick: Vec2::new(0.0, 1.0),
+                    sprint: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            player.position.z < 11.0,
+            "convex boulder should block player before z=11.0, got z={}",
+            player.position.z
+        );
     }
 }

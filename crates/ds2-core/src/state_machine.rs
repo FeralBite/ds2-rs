@@ -52,10 +52,10 @@ impl ActionState {
     pub fn default_cancel_start_frame(&self) -> Option<u32> {
         match *self {
             ActionState::Roll { total_frames, .. } => {
-                if total_frames >= 54 {
-                    Some(46)
+                if total_frames >= 100 {
+                    Some(80.min(total_frames))
                 } else {
-                    Some(32.min(total_frames))
+                    Some(64.min(total_frames))
                 }
             }
             ActionState::Backstep { total_frames, .. } => Some(24.min(total_frames)),

@@ -2,7 +2,7 @@
 
 use ds2_app::{
     DS2_GAME_DIR_ENV, load_map_scene, mount_vfs_with_mods, parse_cli_args,
-    render_headless_validation, resolve_game_dir, run_windowed_viewer,
+    render_headless_validation, resolve_game_dir, run_windowed_viewer_with_options,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -18,9 +18,10 @@ fn main() -> anyhow::Result<()> {
     if cli.show_help {
         println!(
             "ds2-app — Dark Souls II: SotFS clean-room map viewer\n\n\
-             USAGE:\n  ds2-app [--map <map_id>] [--headless]\n\n\
+             USAGE:\n  ds2-app [--map <map_id>] [--headless] [--t-pose]\n\n\
              OPTIONS:\n  --map <map_id>   Map ID to load (default: m10_04_00_00, Majula)\n  \
              --headless       Load scene, render one offscreen validation frame, and exit\n  \
+             --t-pose         Render player with identity skin matrices (bind-pose check)\n  \
              -h, --help       Print this help message"
         );
         return Ok(());
@@ -36,5 +37,5 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    run_windowed_viewer(scene)
+    run_windowed_viewer_with_options(scene, cli.t_pose)
 }

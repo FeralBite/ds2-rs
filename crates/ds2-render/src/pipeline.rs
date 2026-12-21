@@ -4,10 +4,73 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use ds2_formats::{DdsImage, DdsPixelFormat, Flver2};
-use glam::{Mat3, Mat4};
+use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::{CameraUniform, DEPTH_FORMAT, RenderError, Renderer};
+
+const DEBUG_LINE_WGSL: &str = r#"
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+    eye_position: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> camera: CameraUniform;
+
+struct LineVertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct LineVertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_line(in: LineVertexInput) -> LineVertexOutput {
+    var out: LineVertexOutput;
+    out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_line(in: LineVertexOutput) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
+/// Axis-aligned bounding box rendered as a wireframe overlay when `F2` debug mode is enabled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DebugAabbInput {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct DebugLineVertex {
+    position: [f32; 3],
+    color: [f32; 4],
+}
+
+impl DebugLineVertex {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x4,
+    ];
+
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRIBUTES,
+        }
+    }
+}
 
 /// Default alpha-cutout threshold for `_alp` / `_edge` materials.
 pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
@@ -372,6 +435,7 @@ fn create_fallback_white_texture(renderer: &Renderer) -> GpuTexture {
 pub struct ScenePipeline {
     pub pipeline_culled: wgpu::RenderPipeline,
     pub pipeline_double_sided: wgpu::RenderPipeline,
+    pub debug_line_pipeline: wgpu::RenderPipeline,
     pub camera_buffer: wgpu::Buffer,
     pub lighting_buffer: wgpu::Buffer,
     pub global_bind_group: wgpu::BindGroup,
@@ -519,6 +583,56 @@ impl ScenePipeline {
         let pipeline_culled = make_pipeline("ds2-scene-pipeline-culled", Some(wgpu::Face::Back));
         let pipeline_double_sided = make_pipeline("ds2-scene-pipeline-double-sided", None);
 
+        let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ds2-debug-line-shader"),
+            source: wgpu::ShaderSource::Wgsl(DEBUG_LINE_WGSL.into()),
+        });
+        let debug_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ds2-debug-line-pipeline-layout"),
+                bind_group_layouts: &[Some(&global_layout)],
+                immediate_size: 0,
+            });
+        let debug_line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ds2-debug-line-pipeline"),
+            layout: Some(&debug_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &debug_shader,
+                entry_point: Some("vs_line"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(DebugLineVertex::layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &debug_shader,
+                entry_point: Some("fs_line"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let camera_init = CameraUniform::from_matrix(Mat4::IDENTITY, glam::Vec3::ZERO);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ds2-camera-uniform"),
@@ -577,6 +691,7 @@ impl ScenePipeline {
         Self {
             pipeline_culled,
             pipeline_double_sided,
+            debug_line_pipeline,
             camera_buffer,
             lighting_buffer,
             global_bind_group,
@@ -647,6 +762,9 @@ pub struct GpuScene {
     material_bind_groups: Vec<wgpu::BindGroup>,
     models: Vec<GpuModel>,
     player_actor: Option<GpuPlayerActor>,
+    debug_line_buffer: Option<wgpu::Buffer>,
+    debug_line_vertex_count: u32,
+    debug_wireframe_visible: bool,
 }
 
 impl GpuScene {
@@ -800,6 +918,9 @@ impl GpuScene {
             material_bind_groups,
             models,
             player_actor: None,
+            debug_line_buffer: None,
+            debug_line_vertex_count: 0,
+            debug_wireframe_visible: false,
         })
     }
 
@@ -934,6 +1055,76 @@ impl GpuScene {
         self.models.len()
     }
 
+    /// Uploads axis-aligned wireframe bounding boxes for `F2` collision debug visualization.
+    pub fn set_debug_aabbs(&mut self, renderer: &Renderer, aabbs: &[DebugAabbInput]) {
+        let mut verts = Vec::with_capacity(aabbs.len() * 24);
+        for box_in in aabbs {
+            let min = box_in.min;
+            let max = box_in.max;
+            if !min.is_finite() || !max.is_finite() {
+                continue;
+            }
+            let c = [
+                [min.x, min.y, min.z],
+                [max.x, min.y, min.z],
+                [max.x, min.y, max.z],
+                [min.x, min.y, max.z],
+                [min.x, max.y, min.z],
+                [max.x, max.y, min.z],
+                [max.x, max.y, max.z],
+                [min.x, max.y, max.z],
+            ];
+            let edges = [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ];
+            for (a, b) in edges {
+                verts.push(DebugLineVertex {
+                    position: c[a],
+                    color: box_in.color,
+                });
+                verts.push(DebugLineVertex {
+                    position: c[b],
+                    color: box_in.color,
+                });
+            }
+        }
+        if verts.is_empty() {
+            self.debug_line_buffer = None;
+            self.debug_line_vertex_count = 0;
+            return;
+        }
+        let buf = renderer
+            .device()
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ds2-debug-aabb-lines"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        self.debug_line_buffer = Some(buf);
+        self.debug_line_vertex_count = verts.len() as u32;
+    }
+
+    /// Shows or hides the uploaded debug wireframe bounding boxes.
+    pub fn set_debug_wireframe_visible(&mut self, visible: bool) {
+        self.debug_wireframe_visible = visible;
+    }
+
+    /// Returns whether the debug wireframe overlay is currently enabled.
+    pub fn debug_wireframe_visible(&self) -> bool {
+        self.debug_wireframe_visible
+    }
+
     /// Renders the scene into arbitrary color and depth views (used for both windowed & headless).
     pub fn render_to_views(
         &self,
@@ -1049,6 +1240,16 @@ impl GpuScene {
                         pass.draw_indexed(0..sub.index_count, 0, 0..1);
                     }
                 }
+            }
+
+            if self.debug_wireframe_visible
+                && self.debug_line_vertex_count > 0
+                && let Some(line_buf) = &self.debug_line_buffer
+            {
+                pass.set_pipeline(&self.pipeline.debug_line_pipeline);
+                pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
+                pass.set_vertex_buffer(0, line_buf.slice(..));
+                pass.draw(0..self.debug_line_vertex_count, 0..1);
             }
         }
 

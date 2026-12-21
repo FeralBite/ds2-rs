@@ -38,9 +38,12 @@ pub use fmg::{FmgCatalog, FmgTable, LocalizedItemText};
 pub use hkx::{HkxCollisionMesh, HkxConvexHull, HkxTriMesh, map_collision_archive_stem};
 pub use morpheme::{
     MorphemeAssetKind, MorphemeBundle, MorphemeBundleChunk, MorphemeBundleHeader, MorphemeRig,
-    NsaAnimationClip, NsaBoneTrack, morpheme_to_flver_quat, morpheme_to_flver_translation,
+    NsaAnimationClip, NsaBoneTrack, evaluate_morpheme_clip_on_flver, morpheme_to_flver_quat,
+    morpheme_to_flver_translation,
 };
-pub use msb::{MsbCollisionPart, MsbFile, MsbMapPiecePart, MsbModelEntry, MsbModelType};
+pub use msb::{
+    MsbCollisionPart, MsbFile, MsbMapPiecePart, MsbModelEntry, MsbModelType, MsbObjectPart,
+};
 pub use param::{ParamFile, ParamRowDescriptor, ParamTable};
 pub use paramdef::{
     DecodedParamField, DecodedParamRow, ParamDef, ParamFieldDef, ParamFieldType, ParamValue,

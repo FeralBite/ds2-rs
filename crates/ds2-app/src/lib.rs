@@ -16,10 +16,11 @@ use tracing::{debug, info};
 
 pub use camera::{CameraInputState, CameraMode, FreeCamera, ThirdPersonCamera};
 pub use map_loader::{
-    LoadedMapModel, LoadedMapScene, LoadedPlayerAssets, load_map_scene, load_player_assets,
-    mount_vfs_with_mods,
+    CLIP_ID_BACKSTEP, CLIP_ID_FAST_ROLL, CLIP_ID_FAT_ROLL, CLIP_ID_IDLE, CLIP_ID_JOG,
+    CLIP_ID_SPRINT, CLIP_ID_WALK, LoadedMapModel, LoadedMapScene, LoadedPlayerAssets,
+    ResolvedPlayerClips, load_map_scene, load_player_assets, mount_vfs_with_mods,
 };
-pub use viewer::run_windowed_viewer;
+pub use viewer::{run_windowed_viewer, run_windowed_viewer_with_options};
 
 /// Environment variable pointing to the user's retail Dark Souls II: SotFS installation.
 pub const DS2_GAME_DIR_ENV: &str = ds2_vfs::DS2_GAME_DIR_ENV;
@@ -32,6 +33,7 @@ pub const DEFAULT_MAP_ID: &str = "m10_04_00_00";
 pub struct CliArgs {
     pub map_id: String,
     pub headless: bool,
+    pub t_pose: bool,
     pub show_help: bool,
 }
 
@@ -40,12 +42,13 @@ impl Default for CliArgs {
         Self {
             map_id: DEFAULT_MAP_ID.to_owned(),
             headless: false,
+            t_pose: false,
             show_help: false,
         }
     }
 }
 
-/// Parses `--map <map_id>`, `--map=<map_id>`, `--headless`, and `--help`/`-h`.
+/// Parses `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, and `--help`/`-h`.
 pub fn parse_cli_args<I, S>(args: I) -> anyhow::Result<CliArgs>
 where
     I: IntoIterator<Item = S>,
@@ -59,6 +62,8 @@ where
             parsed.show_help = true;
         } else if s == "--headless" {
             parsed.headless = true;
+        } else if s == "--t-pose" {
+            parsed.t_pose = true;
         } else if s == "--map" {
             let val = iter
                 .next()
@@ -200,9 +205,10 @@ mod tests {
         assert_eq!(def.map_id, "m10_04_00_00");
         assert!(!def.headless);
 
-        let custom = parse_cli_args(["--map", "m10_02_00_00", "--headless"]).unwrap();
+        let custom = parse_cli_args(["--map", "m10_02_00_00", "--headless", "--t-pose"]).unwrap();
         assert_eq!(custom.map_id, "m10_02_00_00");
         assert!(custom.headless);
+        assert!(custom.t_pose);
 
         let eq = parse_cli_args(["--map=m20_10_00_00"]).unwrap();
         assert_eq!(eq.map_id, "m20_10_00_00");

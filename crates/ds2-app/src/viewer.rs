@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ds2_core::{
-    CollisionWorld, FIXED_DT_60HZ, LocomotionGait, LocomotionInput, PlayerCharacterController,
-    compute_equip_load_state,
+    ActionState, ColliderKind, CollisionWorld, DodgeSprintInput, FIXED_DT_60HZ, LocomotionGait,
+    LocomotionInput, PlayerCharacterController, RollTier, compute_equip_load_state,
 };
 use ds2_render::{
-    AttachedItemInput, GpuScene, Renderer, SkinnedMeshInput, compose_attached_weapon_matrix,
+    AttachedItemInput, DebugAabbInput, GpuScene, Renderer, SkinnedMeshInput,
+    compose_attached_weapon_matrix,
 };
 use gilrs::{Axis, Button, Gilrs};
 use glam::{Mat4, Vec2, Vec3};
@@ -28,9 +29,14 @@ const MAJULA_PLAYER_SPAWN: Vec3 = Vec3::new(-10.0, 6.6, -25.0);
 
 /// Launches the windowed 60 FPS free-cam viewer for `scene`.
 pub fn run_windowed_viewer(scene: LoadedMapScene) -> anyhow::Result<()> {
+    run_windowed_viewer_with_options(scene, false)
+}
+
+/// Launches the windowed 60 FPS viewer for `scene` with optional `--t-pose` startup state.
+pub fn run_windowed_viewer_with_options(scene: LoadedMapScene, t_pose: bool) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = ViewerApp::new(scene);
+    let mut app = ViewerApp::new(scene, t_pose);
     event_loop.run_app(&mut app)?;
     if let Some(err) = app.fatal_error {
         return Err(err);
@@ -49,10 +55,16 @@ struct ViewerApp {
     camera_mode: CameraMode,
     player: PlayerCharacterController,
     sim_accumulator: f32,
-    anim_time_sec: f32,
-    roll_queued: bool,
+    active_loop_clip: Option<String>,
+    loop_anim_time_sec: f32,
+    dodge_input: DodgeSprintInput,
+    space_held: bool,
+    gamepad_east_held: bool,
+    gamepad_sprint_held: bool,
     backstep_queued: bool,
     attack_queued: bool,
+    t_pose_enabled: bool,
+    collision_debug_enabled: bool,
     input: CameraInputState,
     cursor_grabbed: bool,
     right_mouse_held: bool,
@@ -62,7 +74,7 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
-    fn new(scene: LoadedMapScene) -> Self {
+    fn new(scene: LoadedMapScene, t_pose_enabled: bool) -> Self {
         let gilrs = match Gilrs::new() {
             Ok(g) => {
                 info!("initialized gilrs gamepad input");
@@ -89,10 +101,16 @@ impl ViewerApp {
             camera_mode: CameraMode::FreeCam,
             player,
             sim_accumulator: 0.0,
-            anim_time_sec: 0.0,
-            roll_queued: false,
+            active_loop_clip: None,
+            loop_anim_time_sec: 0.0,
+            dodge_input: DodgeSprintInput::default(),
+            space_held: false,
+            gamepad_east_held: false,
+            gamepad_sprint_held: false,
             backstep_queued: false,
             attack_queued: false,
+            t_pose_enabled,
+            collision_debug_enabled: false,
             input: CameraInputState::default(),
             cursor_grabbed: false,
             right_mouse_held: false,
@@ -128,6 +146,8 @@ impl ViewerApp {
         let mut look_x = 0.0f32;
         let mut look_y = 0.0f32;
         let mut vert = 0.0f32;
+        let mut east_held = false;
+        let mut sprint_held = false;
 
         for (_id, gamepad) in gilrs.gamepads() {
             if !gamepad.is_connected() {
@@ -140,14 +160,22 @@ impl ViewerApp {
             if gamepad.is_pressed(Button::South) || gamepad.is_pressed(Button::RightTrigger2) {
                 vert += 1.0;
             }
-            if gamepad.is_pressed(Button::East) || gamepad.is_pressed(Button::LeftTrigger2) {
+            if gamepad.is_pressed(Button::East) {
+                east_held = true;
+                if self.camera_mode == CameraMode::FreeCam {
+                    vert -= 1.0;
+                }
+            }
+            if gamepad.is_pressed(Button::LeftTrigger2) {
                 vert -= 1.0;
             }
             if gamepad.is_pressed(Button::LeftThumb) {
-                self.input.sprint = true;
+                sprint_held = true;
             }
         }
 
+        self.gamepad_east_held = east_held;
+        self.gamepad_sprint_held = sprint_held;
         self.input.analog_move = Vec2::new(move_x.clamp(-1.0, 1.0), move_y.clamp(-1.0, 1.0));
         self.input.analog_look = Vec2::new(look_x.clamp(-1.0, 1.0), look_y.clamp(-1.0, 1.0));
         self.input.analog_vertical = vert.clamp(-1.0, 1.0);
@@ -180,19 +208,58 @@ impl ViewerApp {
                     move_vec.x -= 1.0;
                 }
                 while self.sim_accumulator >= FIXED_DT_60HZ {
+                    let dodge_down = self.space_held || self.gamepad_east_held;
+                    let (roll_triggered, hold_sprint) =
+                        self.dodge_input.update(dodge_down, FIXED_DT_60HZ);
+
+                    let roll_root_motion_speed = if let ActionState::Roll { frame, .. } =
+                        self.player.state_machine.state()
+                        && let Some(assets) = &self.scene.player_assets
+                    {
+                        let is_fat = self.player.equip_load.roll_tier == RollTier::Fat;
+                        let roll_key = if is_fat {
+                            assets
+                                .resolved_clips
+                                .fat_roll
+                                .as_deref()
+                                .or(assets.resolved_clips.fast_roll.as_deref())
+                        } else {
+                            assets.resolved_clips.fast_roll.as_deref()
+                        };
+                        roll_key.and_then(|k| assets.clips.get(k)).and_then(|clip| {
+                            let t0 = frame as f32 * FIXED_DT_60HZ;
+                            let t1 = (frame + 1) as f32 * FIXED_DT_60HZ;
+                            let d0 = -clip.sample_root_motion_mode(t0, false).z;
+                            let d1 = -clip.sample_root_motion_mode(t1, false).z;
+                            let delta = d1 - d0;
+                            if delta > 0.0 {
+                                let scale = if is_fat {
+                                    1.0
+                                } else {
+                                    self.player.equip_load.roll_distance_multiplier.max(0.4)
+                                };
+                                Some((delta / FIXED_DT_60HZ) * scale)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+
                     let loc_input = LocomotionInput {
                         move_stick: move_vec,
                         camera_yaw: self.third_person_camera.yaw,
-                        sprint: self.input.sprint,
+                        sprint: hold_sprint || self.input.sprint || self.gamepad_sprint_held,
                         strafe: false,
-                        roll_pressed: std::mem::take(&mut self.roll_queued),
+                        roll_pressed: roll_triggered,
                         backstep_pressed: std::mem::take(&mut self.backstep_queued),
                         attack_pressed: std::mem::take(&mut self.attack_queued),
+                        roll_root_motion_speed,
                     };
                     self.player.step_frame(&self.collision_world, &loc_input);
                     self.sim_accumulator -= FIXED_DT_60HZ;
                 }
-                self.anim_time_sec += clamped_dt;
                 self.third_person_camera.update_from_player(
                     self.player.foot_position(),
                     &self.collision_world,
@@ -210,20 +277,64 @@ impl ViewerApp {
         if self.camera_mode == CameraMode::ThirdPerson {
             let char_world = self.player.world_matrix();
             if let Some(assets) = &self.scene.player_assets {
-                let prefixes: &[&str] = match self.player.gait {
-                    LocomotionGait::Idle => &["a00_00_0000"],
-                    LocomotionGait::Walk | LocomotionGait::Strafe => {
-                        &["a00_03_5010", "a00_03_0000"]
-                    }
-                    LocomotionGait::Jog => &["a00_04_5010", "a00_04_0000"],
-                    LocomotionGait::Sprint => &["a00_05_5010", "a00_05_0000"],
-                    LocomotionGait::Roll => &["a00_12_0021", "a00_12_0020"],
-                    LocomotionGait::Backstep => &["a00_11_0051"],
-                    LocomotionGait::Attack => &["a20_01_0022", "a00_00_0000"],
+                let (_wb, palettes, right_sock) = if self.t_pose_enabled {
+                    assets.evaluate_t_pose()
+                } else {
+                    let (clip_name, sample_time_sec, looping) = match self
+                        .player
+                        .state_machine
+                        .state()
+                    {
+                        ActionState::Roll { frame, .. } => {
+                            let roll_clip = if self.player.equip_load.roll_tier == RollTier::Fat {
+                                assets
+                                    .resolved_clips
+                                    .fat_roll
+                                    .as_deref()
+                                    .or(assets.resolved_clips.fast_roll.as_deref())
+                            } else {
+                                assets.resolved_clips.fast_roll.as_deref()
+                            };
+                            self.active_loop_clip = None;
+                            (roll_clip, frame as f32 * FIXED_DT_60HZ, false)
+                        }
+                        ActionState::Backstep { frame, .. } => {
+                            self.active_loop_clip = None;
+                            (
+                                assets.resolved_clips.backstep.as_deref(),
+                                frame as f32 * FIXED_DT_60HZ,
+                                false,
+                            )
+                        }
+                        ActionState::Attack { frame, .. } => {
+                            self.active_loop_clip = None;
+                            (
+                                assets.resolved_clips.attack.as_deref(),
+                                frame as f32 * FIXED_DT_60HZ,
+                                false,
+                            )
+                        }
+                        _ => {
+                            let loop_clip = match self.player.gait {
+                                LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
+                                LocomotionGait::Walk | LocomotionGait::Strafe => {
+                                    assets.resolved_clips.walk.as_deref()
+                                }
+                                LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
+                                LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
+                                _ => assets.resolved_clips.idle.as_deref(),
+                            };
+                            if self.active_loop_clip.as_deref() != loop_clip {
+                                self.active_loop_clip = loop_clip.map(str::to_owned);
+                                self.loop_anim_time_sec = 0.0;
+                            } else {
+                                self.loop_anim_time_sec += dt.clamp(0.0, 0.1);
+                            }
+                            (loop_clip, self.loop_anim_time_sec, true)
+                        }
+                    };
+                    assets.evaluate_pose_mode(clip_name, sample_time_sec, looping)
                 };
-                let clip_name = assets.find_clip_by_prefixes(prefixes);
-                let (_wb, palettes, right_sock) =
-                    assets.evaluate_pose(clip_name, self.anim_time_sec);
                 let palette_refs: Vec<&[Mat4]> = palettes.iter().map(Vec::as_slice).collect();
                 let mut attached_worlds = Vec::new();
                 if assets.right_weapon.is_some() {
@@ -302,9 +413,29 @@ impl ApplicationHandler for ViewerApp {
                 }
             };
 
+        let debug_aabbs: Vec<DebugAabbInput> = self
+            .collision_world
+            .debug_aabbs()
+            .iter()
+            .map(|b| DebugAabbInput {
+                min: b.min,
+                max: b.max,
+                color: match b.kind {
+                    ColliderKind::TriMesh => [0.2, 0.9, 0.35, 1.0],
+                    ColliderKind::ConvexHull => [1.0, 0.65, 0.15, 1.0],
+                },
+            })
+            .collect();
+        gpu_scene.set_debug_aabbs(&renderer, &debug_aabbs);
+        gpu_scene.set_debug_wireframe_visible(self.collision_debug_enabled);
+
         if let Some(assets) = &self.scene.player_assets {
-            let idle_clip = assets.find_clip_by_prefixes(&["a00_00_0000"]);
-            let (_wb, palettes, right_sock) = assets.evaluate_pose(idle_clip, 0.0);
+            let (_wb, palettes, right_sock) = if self.t_pose_enabled {
+                assets.evaluate_t_pose()
+            } else {
+                let idle_clip = assets.resolved_clips.idle.as_deref();
+                assets.evaluate_pose_mode(idle_clip, 0.0, true)
+            };
             let char_world = self.player.world_matrix();
             let skinned_inputs: Vec<SkinnedMeshInput<'_>> = assets
                 .parts
@@ -341,7 +472,8 @@ impl ApplicationHandler for ViewerApp {
         info!(
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
-            "viewer initialized (click window to capture mouse, WASD + Shift + Space/Ctrl, Esc to release/exit)"
+            t_pose = self.t_pose_enabled,
+            "viewer initialized (Tab=camera, T=t-pose, F2=collider bounds, WASD+Shift+Space/Ctrl, Esc=release/exit)"
         );
 
         self.window = Some(window);
@@ -356,6 +488,10 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::Focused(false) => {
                 self.set_cursor_grab(false);
                 self.right_mouse_held = false;
+                self.space_held = false;
+                self.gamepad_east_held = false;
+                self.gamepad_sprint_held = false;
+                self.dodge_input.reset();
                 self.input = CameraInputState::default();
             }
             WindowEvent::Resized(new_size) => {
@@ -382,12 +518,25 @@ impl ApplicationHandler for ViewerApp {
                         KeyCode::KeyD => self.input.right = pressed,
                         KeyCode::Space => {
                             self.input.up = pressed;
-                            if self.camera_mode == CameraMode::ThirdPerson
-                                && pressed
-                                && !event.repeat
-                            {
-                                self.roll_queued = true;
+                            self.space_held = pressed;
+                        }
+                        KeyCode::KeyT if pressed && !event.repeat => {
+                            self.t_pose_enabled = !self.t_pose_enabled;
+                            info!(
+                                t_pose = self.t_pose_enabled,
+                                "toggled T-pose bind-pose check"
+                            );
+                        }
+                        KeyCode::F2 if pressed && !event.repeat => {
+                            self.collision_debug_enabled = !self.collision_debug_enabled;
+                            if let Some(gpu_scene) = &mut self.gpu_scene {
+                                gpu_scene.set_debug_wireframe_visible(self.collision_debug_enabled);
                             }
+                            info!(
+                                enabled = self.collision_debug_enabled,
+                                stats = ?self.collision_world.stats(),
+                                "toggled F2 collision wireframe bounds"
+                            );
                         }
                         KeyCode::KeyE => {
                             self.input.up = pressed;
