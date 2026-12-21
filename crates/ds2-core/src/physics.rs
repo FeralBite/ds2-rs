@@ -9,7 +9,9 @@ use rapier3d::parry::shape::Capsule;
 use rapier3d::pipeline::PhysicsWorld;
 
 use crate::state_machine::{ActionState, CharacterStateMachine, StateTransitionError};
+use crate::state_machine::{CancelFrames, Command};
 use crate::stats::{BACKSTEP_STARTUP_FRAMES_60FPS, EquipLoadState, RollTier};
+use crate::{AttackKind, AttackStepSpec, MovesetSpec};
 
 /// Fixed simulation timestep (60 Hz).
 pub const FIXED_DT_60HZ: f32 = 1.0 / 60.0;
@@ -356,6 +358,47 @@ fn turn_towards(yaw: f32, target: f32, turn_rate: f32) -> f32 {
     next.sin().atan2(next.cos())
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct LocomotionTuning {
+    pub walk: f32,
+    pub jog: f32,
+    pub sprint: f32,
+    pub strafe: f32,
+    pub acceleration: f32,
+    pub braking: f32,
+    pub turn_rate: f32,
+    pub sprint_turn_rate: f32,
+    pub pivot_angle: f32,
+    pub pivot_frames: u32,
+    pub jump_speed: f32,
+    pub gravity: f32,
+}
+impl Default for LocomotionTuning {
+    fn default() -> Self {
+        Self {
+            walk: WALK_SPEED,
+            jog: JOG_SPEED,
+            sprint: SPRINT_SPEED,
+            strafe: STRAFE_SPEED,
+            acceleration: 24.,
+            braking: 32.,
+            turn_rate: 10.,
+            sprint_turn_rate: 6.,
+            pivot_angle: 120_f32.to_radians(),
+            pivot_frames: 12,
+            jump_speed: 4.2,
+            gravity: GRAVITY_Y,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpPhase {
+    Takeoff,
+    Fall,
+    Land,
+}
+
 /// Active movement gait reported by [`PlayerCharacterController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocomotionGait {
@@ -364,6 +407,8 @@ pub enum LocomotionGait {
     Strafe,
     Jog,
     Sprint,
+    JogTurn180,
+    WalkTurn180,
     Roll,
     Backstep,
     Jump,
@@ -417,15 +462,33 @@ pub struct PlayerCharacterController {
     pub playback_state: ActionState,
     /// Latched on a successful attack transition for the entire clip.
     pub heavy_attack: bool,
+    pub moveset: MovesetSpec,
+    pub tuning: LocomotionTuning,
+    pub attack_kind: AttackKind,
+    attack_step: AttackStepSpec,
+    pub jump_phase: JumpPhase,
+    pub phase_frame: u32,
+    pub pivot_frame: u32,
+    speed: f32,
     dodge: DodgeSprintInput,
     sprint_retap_frames: u32,
+    buffered_roll_dir: Vec3,
     action_direction: Vec3,
 }
 
 impl PlayerCharacterController {
     /// Creates a new player controller at `spawn_position` (capsule center).
     pub fn new(spawn_position: Vec3, max_stamina: f32, equip_load: EquipLoadState) -> Self {
+        let moveset = MovesetSpec::default();
         Self {
+            tuning: LocomotionTuning::default(),
+            attack_kind: AttackKind::Light(0),
+            attack_step: moveset.r1_chain[0],
+            moveset,
+            jump_phase: JumpPhase::Takeoff,
+            phase_frame: 0,
+            pivot_frame: 0,
+            speed: 0.,
             position: spawn_position,
             facing_yaw: 0.0,
             vertical_velocity: 0.0,
@@ -446,6 +509,7 @@ impl PlayerCharacterController {
             heavy_attack: false,
             dodge: DodgeSprintInput::default(),
             sprint_retap_frames: 0,
+            buffered_roll_dir: Vec3::ZERO,
             action_direction: Vec3::Z,
         }
     }
@@ -496,15 +560,15 @@ impl PlayerCharacterController {
                 return Err(StateTransitionError::EquipLoadBlocked);
             }
         };
-        if !self.state_machine.is_in_cancel_window() {
-            return Err(StateTransitionError::ActionLocked);
-        }
-        self.spend_stamina(ROLL_STAMINA_COST)?;
         let next = ActionState::Roll {
             frame: 0,
             total_frames,
             iframes: self.roll_iframes_60fps,
         };
+        if !self.state_machine.can_enter(next) {
+            return Err(StateTransitionError::ActionLocked);
+        }
+        self.spend_stamina(ROLL_STAMINA_COST)?;
         self.state_machine
             .transition_with_cancel_window(next, Some(cancel_frame))?;
         self.action_direction = if world_dir.length_squared() > 1e-4 {
@@ -513,21 +577,22 @@ impl PlayerCharacterController {
             let (sy, cy) = self.facing_yaw.sin_cos();
             Vec3::new(sy, 0.0, cy)
         };
+        self.facing_yaw = self.action_direction.x.atan2(self.action_direction.z);
         Ok(())
     }
 
     /// Requests a backstep honoring stamina and cancel windows.
     pub fn try_backstep(&mut self) -> Result<(), StateTransitionError> {
-        if !self.state_machine.is_in_cancel_window() {
-            return Err(StateTransitionError::ActionLocked);
-        }
-        self.spend_stamina(BACKSTEP_STAMINA_COST)?;
         let next = ActionState::Backstep {
             frame: 0,
             startup_frames: BACKSTEP_STARTUP_FRAMES_60FPS,
             iframes: self.backstep_iframes_60fps,
             total_frames: self.clip_frames.backstep.unwrap_or(BACKSTEP_TOTAL_FRAMES),
         };
+        if !self.state_machine.can_enter(next) {
+            return Err(StateTransitionError::ActionLocked);
+        }
+        self.spend_stamina(BACKSTEP_STAMINA_COST)?;
         self.state_machine
             .transition_with_cancel_window(next, Some(BACKSTEP_CANCEL_FRAME))?;
         let (sy, cy) = self.facing_yaw.sin_cos();
@@ -541,30 +606,55 @@ impl PlayerCharacterController {
     }
 
     fn start_attack(&mut self, heavy: bool) -> Result<(), StateTransitionError> {
-        if !self.state_machine.is_in_cancel_window() {
-            return Err(StateTransitionError::ActionLocked);
-        }
-        let (startup, active, fallback, cost) = if heavy {
-            (22, 8, 54, 36.0)
-        } else {
-            (12, 6, 34, DEFAULT_ATTACK_STAMINA_COST)
+        use AttackKind::*;
+        let kind = match (heavy, self.state_machine.state(), self.attack_kind) {
+            (false, ActionState::Roll { .. }, _) => RollingAttack,
+            (false, ActionState::Backstep { .. }, _) => BackstepAttack,
+            (false, ActionState::Attack { .. }, Light(i)) => {
+                Light((i + 1) % self.moveset.r1_chain.len().max(1))
+            }
+            (true, ActionState::Attack { .. }, Heavy(i)) if i + 1 < self.moveset.r2_chain.len() => {
+                Heavy(i + 1)
+            }
+            (true, _, _) => Heavy(0),
+            _ if self.gait == LocomotionGait::Sprint => RunningAttack,
+            _ => Light(0),
         };
-        self.spend_stamina(cost)?;
-        let total = if heavy {
+        let mut step = self
+            .moveset
+            .step(kind)
+            .ok_or(StateTransitionError::ActionLocked)?;
+        // Explicit legacy duration overrides retain full playback locks.
+        if let Some(total) = if heavy {
             self.clip_frames.heavy_attack
         } else {
             self.clip_frames.attack
+        } {
+            step.duration_frames = total;
+            step.move_cancel_frame = total;
+            step.windup_turn_frames = 0;
         }
-        .unwrap_or(fallback);
-        let startup = startup.min(total);
-        let active = active.min(total - startup);
+        let total = step.duration_frames.max(1);
+        let startup = step.startup.min(total);
+        let active = step.active.min(total - startup);
         let next = ActionState::Attack {
             frame: 0,
             startup,
             active,
             recovery: total - startup - active,
         };
+        if !self.state_machine.can_enter(next) {
+            return Err(StateTransitionError::ActionLocked);
+        }
+        self.spend_stamina(step.stamina_cost)?;
         self.state_machine.transition(next)?;
+        self.state_machine.set_windows(CancelFrames {
+            combo: step.combo_cancel_frame,
+            dodge: step.roll_cancel_frame,
+            movement: step.move_cancel_frame,
+        });
+        self.attack_kind = kind;
+        self.attack_step = step;
         self.heavy_attack = heavy;
         Ok(())
     }
@@ -572,6 +662,7 @@ impl PlayerCharacterController {
     /// Discard pending taps on focus or camera mode changes.
     pub fn reset_buttons(&mut self) {
         self.dodge.reset();
+        self.state_machine.clear_buffer();
         self.sprint_retap_frames = 0;
     }
 
@@ -586,13 +677,26 @@ impl PlayerCharacterController {
             landed_at: None,
         })?;
         self.action_direction = Vec3::new(self.facing_yaw.sin(), 0.0, self.facing_yaw.cos());
-        self.vertical_velocity = 4.2;
+        self.vertical_velocity = self.tuning.jump_speed;
+        self.jump_phase = JumpPhase::Takeoff;
+        self.phase_frame = 0;
         self.grounded = false;
         Ok(())
     }
 
     /// Advances the character controller by one deterministic 60 Hz frame.
     pub fn step_frame(&mut self, world: &CollisionWorld, input: &LocomotionInput) {
+        self.step_with_motion(world, input, |_| None);
+    }
+
+    /// Sample local (+Z forward) displacement after input transitions, before the capsule sweep.
+    pub fn step_with_motion(
+        &mut self,
+        world: &CollisionWorld,
+        input: &LocomotionInput,
+        sample: impl FnOnce(&Self) -> Option<Vec3>,
+    ) {
+        let tune = self.tuning;
         let dt = FIXED_DT_60HZ;
         let stick = apply_sotfs_analog_deadzone(input.move_stick);
         let stick_mag = stick.length().min(1.0);
@@ -619,14 +723,39 @@ impl PlayerCharacterController {
             let _ = self.start_jump();
         } else if input.roll_pressed || input.backstep_pressed || (tap && !retap) {
             if input.roll_pressed || (!input.backstep_pressed && stick_mag > 0.0) {
-                let _ = self.try_roll(wish_dir);
+                self.buffered_roll_dir = wish_dir;
+                self.state_machine.buffer(Command::Roll);
             } else {
-                let _ = self.try_backstep();
+                self.state_machine.buffer(Command::Backstep);
             }
-        } else if input.attack_pressed || input.heavy_attack_pressed {
-            let _ = self.start_attack(input.heavy_attack_pressed);
+        } else if input.heavy_attack_pressed {
+            self.state_machine.buffer(Command::Heavy);
+        } else if input.attack_pressed {
+            self.state_machine.buffer(Command::Light);
         }
-
+        if let Some(cmd) = self.state_machine.pending() {
+            let result = match cmd {
+                Command::Light | Command::Heavy => self.start_attack(cmd == Command::Heavy),
+                Command::Roll => self.try_roll(self.buffered_roll_dir),
+                Command::Backstep => self.try_backstep(),
+            };
+            if result != Err(StateTransitionError::ActionLocked) {
+                self.state_machine.clear_buffer();
+            }
+        }
+        if stick_mag > 0.
+            && matches!(self.state_machine.state(), ActionState::Attack { .. })
+            && self.state_machine.pending().is_none()
+        {
+            let _ = self.state_machine.transition(ActionState::Locomotion);
+        }
+        if !matches!(
+            self.state_machine.state(),
+            ActionState::Idle | ActionState::Locomotion
+        ) {
+            self.speed = 0.;
+        }
+        let forward = |yaw: f32| Vec3::new(yaw.sin(), 0., yaw.cos());
         let mut horiz_vel = Vec3::ZERO;
         let mut sprinting_now = false;
 
@@ -638,28 +767,62 @@ impl PlayerCharacterController {
                         && self.equip_load.roll_tier != RollTier::Encumbered;
                     let (speed, gait) = if can_sprint {
                         sprinting_now = true;
-                        (SPRINT_SPEED, LocomotionGait::Sprint)
+                        (tune.sprint, LocomotionGait::Sprint)
                     } else if input.strafe {
-                        (STRAFE_SPEED * stick_mag, LocomotionGait::Strafe)
+                        (tune.strafe * stick_mag, LocomotionGait::Strafe)
                     } else if stick_mag < 0.5 {
-                        (
-                            WALK_SPEED * (stick_mag / 0.5).max(0.4),
-                            LocomotionGait::Walk,
-                        )
+                        (tune.walk * (stick_mag / 0.5).max(0.4), LocomotionGait::Walk)
                     } else {
-                        (JOG_SPEED * stick_mag, LocomotionGait::Jog)
+                        (tune.jog * stick_mag, LocomotionGait::Jog)
                     };
-                    horiz_vel = wish_dir * speed;
-                    self.gait = gait;
-                    if gait != LocomotionGait::Strafe {
+                    let pivot = match self.gait {
+                        LocomotionGait::Walk => Some(LocomotionGait::WalkTurn180),
+                        LocomotionGait::Jog | LocomotionGait::Sprint => {
+                            Some(LocomotionGait::JogTurn180)
+                        }
+                        _ => None,
+                    };
+                    if pivot.is_some() {
+                        self.pivot_frame = 0;
+                    }
+                    let continuing = matches!(
+                        self.gait,
+                        LocomotionGait::JogTurn180 | LocomotionGait::WalkTurn180
+                    );
+                    let reversing = forward(self.facing_yaw).dot(wish_dir) < tune.pivot_angle.cos();
+                    let braking = !input.strafe
+                        && self.pivot_frame < tune.pivot_frames
+                        && (continuing || (pivot.is_some() && reversing));
+                    if braking {
+                        self.gait = pivot.unwrap_or(self.gait);
+                        self.pivot_frame += 1;
+                        sprinting_now = false;
+                    } else {
+                        self.gait = gait;
+                    }
+                    if !input.strafe {
                         self.facing_yaw = turn_towards(
                             self.facing_yaw,
                             wish_dir.x.atan2(wish_dir.z),
-                            if can_sprint { 6.0 } else { 10.0 },
+                            if can_sprint {
+                                tune.sprint_turn_rate
+                            } else {
+                                tune.turn_rate
+                            },
                         );
                     }
+                    let target = if braking { 0. } else { speed };
+                    self.speed +=
+                        (target - self.speed).clamp(-tune.braking * dt, tune.acceleration * dt);
+                    horiz_vel = if input.strafe {
+                        wish_dir
+                    } else {
+                        forward(self.facing_yaw)
+                    } * self.speed;
                     let _ = self.state_machine.transition(ActionState::Locomotion);
                 } else {
+                    self.speed = (self.speed - tune.braking * dt).max(0.);
+                    horiz_vel = forward(self.facing_yaw) * self.speed;
                     self.gait = LocomotionGait::Idle;
                     let _ = self.state_machine.transition(ActionState::Idle);
                 }
@@ -690,7 +853,7 @@ impl PlayerCharacterController {
             ActionState::Jump { landed_at, .. } => {
                 self.gait = LocomotionGait::Jump;
                 if landed_at.is_none() {
-                    horiz_vel = self.action_direction * SPRINT_SPEED;
+                    horiz_vel = self.action_direction * tune.sprint;
                 }
             }
             ActionState::Backstep {
@@ -705,8 +868,25 @@ impl PlayerCharacterController {
                     horiz_vel = self.action_direction * (2.304 / (travel as f32 * dt));
                 }
             }
-            ActionState::Attack { .. } => {
+            ActionState::Attack {
+                frame,
+                startup,
+                active,
+                ..
+            } => {
                 self.gait = LocomotionGait::Attack;
+                if frame < self.attack_step.windup_turn_frames.min(startup) && stick_mag > 0. {
+                    self.facing_yaw = turn_towards(
+                        self.facing_yaw,
+                        wish_dir.x.atan2(wish_dir.z),
+                        tune.turn_rate,
+                    );
+                }
+                let travel = (startup + active).max(1);
+                if frame < travel {
+                    horiz_vel = forward(self.facing_yaw)
+                        * (self.attack_step.fallback_distance / (travel as f32 * dt));
+                }
             }
             ActionState::Stagger { .. } | ActionState::Dead => {
                 self.gait = LocomotionGait::Idle;
@@ -743,9 +923,16 @@ impl PlayerCharacterController {
         if self.grounded && self.vertical_velocity < 0.0 {
             self.vertical_velocity = -1.5;
         } else {
-            self.vertical_velocity += GRAVITY_Y * dt;
+            self.vertical_velocity += tune.gravity * dt;
         }
 
+        if matches!(
+            self.gait,
+            LocomotionGait::Attack | LocomotionGait::Roll | LocomotionGait::Backstep
+        ) && let Some(delta) = sample(self).filter(|v| v.is_finite())
+        {
+            horiz_vel = Quat::from_rotation_y(self.facing_yaw) * delta / dt;
+        }
         let desired = Vector::new(
             horiz_vel.x * dt,
             self.vertical_velocity * dt,
@@ -789,6 +976,24 @@ impl PlayerCharacterController {
         if self.grounded && self.vertical_velocity <= 0.0 {
             self.state_machine.land_jump();
         }
+        if let ActionState::Jump {
+            frame, landed_at, ..
+        } = self.state_machine.state()
+        {
+            let phase = if landed_at.is_some() {
+                JumpPhase::Land
+            } else if self.vertical_velocity < 0. {
+                JumpPhase::Fall
+            } else {
+                JumpPhase::Takeoff
+            };
+            self.phase_frame = if phase == self.jump_phase && frame > 0 {
+                self.phase_frame.saturating_add(1)
+            } else {
+                0
+            };
+            self.jump_phase = phase;
+        }
         self.playback_state = self.state_machine.state();
         self.state_machine.tick_frame();
     }
@@ -824,6 +1029,157 @@ mod tests {
         }
         assert!(player.grounded);
         (world, player)
+    }
+
+    #[test]
+    fn buffered_combo_starts_on_exact_frame_and_expires_without_followup() {
+        for heavy in [false, true] {
+            let (world, mut player) = grounded_player();
+            let press = LocomotionInput {
+                attack_pressed: !heavy,
+                heavy_attack_pressed: heavy,
+                ..Default::default()
+            };
+            player.step_frame(&world, &press);
+            let steps = if heavy {
+                vec![AttackKind::Heavy(1)]
+            } else {
+                vec![AttackKind::Light(1), AttackKind::Light(0)]
+            };
+            for kind in steps {
+                let cancel = player.attack_step.combo_cancel_frame;
+                for frame in 1..=cancel {
+                    let input = if frame == cancel - 3 {
+                        press
+                    } else {
+                        Default::default()
+                    };
+                    player.step_frame(&world, &input);
+                    assert_eq!(player.playback_state.current_frame(), frame % cancel);
+                }
+                assert_eq!(player.attack_kind, kind);
+            }
+            for _ in 1..player.attack_step.duration_frames {
+                player.step_frame(&world, &Default::default());
+            }
+            assert_eq!(player.state_machine.state(), ActionState::Idle);
+        }
+    }
+
+    #[test]
+    fn buffer_lasts_sixteen_ticks_including_press() {
+        for lead in [15, 16] {
+            let (world, mut p) = grounded_player();
+            p.try_attack().unwrap();
+            let cancel = p.attack_step.combo_cancel_frame;
+            for frame in 0..=cancel {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        attack_pressed: frame == cancel - lead,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(p.attack_kind, AttackKind::Light(usize::from(lead == 15)));
+        }
+    }
+
+    #[test]
+    fn contextual_light_attacks() {
+        for (kind, cancel) in [
+            (AttackKind::RollingAttack, FAST_ROLL_CANCEL_FRAME),
+            (AttackKind::BackstepAttack, BACKSTEP_CANCEL_FRAME),
+            (AttackKind::RunningAttack, 1),
+        ] {
+            let (world, mut p) = grounded_player();
+            p.equip_load.roll_tier = RollTier::Fast;
+            for frame in 0..=cancel {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        move_stick: Vec2::Y,
+                        sprint: kind == AttackKind::RunningAttack,
+                        roll_pressed: frame == 0 && kind == AttackKind::RollingAttack,
+                        backstep_pressed: frame == 0 && kind == AttackKind::BackstepAttack,
+                        attack_pressed: frame == cancel.saturating_sub(2).max(1),
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(p.gait == LocomotionGait::Attack, frame == cancel);
+            }
+            assert_eq!(p.attack_kind, kind);
+        }
+    }
+
+    #[test]
+    fn recovery_windows_are_independent() {
+        for roll in [true, false] {
+            let (world, mut p) = grounded_player();
+            p.try_attack().unwrap();
+            let exit = if roll {
+                p.attack_step.roll_cancel_frame
+            } else {
+                p.attack_step.move_cancel_frame
+            };
+            for frame in 0..=exit {
+                let tap = roll && frame == exit - 3;
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        roll_pressed: tap,
+                        move_stick: if tap || !roll { Vec2::X } else { Vec2::ZERO },
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(p.gait == LocomotionGait::Attack, frame < exit);
+            }
+            assert_eq!(
+                p.gait,
+                if roll {
+                    LocomotionGait::Roll
+                } else {
+                    LocomotionGait::Jog
+                }
+            );
+            if roll {
+                assert_eq!(p.facing_yaw, std::f32::consts::FRAC_PI_2);
+            }
+        }
+    }
+
+    #[test]
+    fn motion_on_first_attack_tick_rotates_and_sweeps_into_wall() {
+        let (mut world, mut p) = grounded_player();
+        let (v, t) = make_quad(
+            Vec3::new(2., 0., -3.),
+            Vec3::new(2., 0., 3.),
+            Vec3::new(2., 4., 3.),
+            Vec3::new(2., 4., -3.),
+        );
+        world.add_static_trimesh(&v, &t);
+        world.step();
+        p.facing_yaw = std::f32::consts::FRAC_PI_2;
+        p.step_with_motion(
+            &world,
+            &LocomotionInput {
+                attack_pressed: true,
+                ..Default::default()
+            },
+            |controller| {
+                assert_eq!(controller.state_machine.current_frame(), 0);
+                Some(Vec3::Z * 4.)
+            },
+        );
+        assert!((1.5..1.7).contains(&p.position.x));
+        assert!(p.position.z.abs() < 0.001);
+        let x = p.position.x;
+        p.step_with_motion(&world, &Default::default(), |_| Some(Vec3::ZERO));
+        assert!((p.position.x - x).abs() < 0.001);
+        let (world, mut p) = grounded_player();
+        p.try_attack().unwrap();
+        p.step_frame(&world, &Default::default());
+        assert!(p.position.z > 0.);
     }
 
     #[test]
@@ -867,6 +1223,14 @@ mod tests {
                 let next = player.world_matrix().transform_vector3(Vec3::NEG_Z);
                 assert!(forward.angle_between(next) <= rate * FIXED_DT_60HZ + 1e-4);
                 if tick == 1 {
+                    assert_eq!(
+                        player.gait,
+                        if speed < 0.5 {
+                            LocomotionGait::WalkTurn180
+                        } else {
+                            LocomotionGait::JogTurn180
+                        }
+                    );
                     assert!(next.z > 0.9 && next.x.abs() > 0.05);
                 }
                 forward = next;
@@ -914,7 +1278,14 @@ mod tests {
                         LocomotionGait::Backstep
                     }
                 );
-                assert_eq!(player.facing_yaw, 0.);
+                assert_eq!(
+                    player.facing_yaw,
+                    if moving {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    }
+                );
                 invulnerable += u32::from(player.state_machine.is_invulnerable());
             }
             assert_eq!(player.state_machine.state(), ActionState::Idle);
@@ -956,6 +1327,7 @@ mod tests {
             player.step_frame(&world, &input);
             assert!(player.vertical_velocity > 0. && player.stamina < stamina);
             assert_eq!(player.gait, LocomotionGait::Jump);
+            assert_eq!(player.jump_phase, JumpPhase::Takeoff);
             let mut falling = false;
             let mut landing = None;
             for frame in 1..100 {
@@ -968,9 +1340,13 @@ mod tests {
                 );
                 assert_eq!(player.facing_yaw, launch_yaw);
                 assert_eq!(player.playback_state.current_frame(), frame);
-                falling |= player.vertical_velocity < 0.;
+                if player.vertical_velocity < 0. {
+                    assert_eq!(player.jump_phase, JumpPhase::Fall);
+                    falling = true;
+                }
                 if player.grounded {
-                    landing.get_or_insert(frame);
+                    assert_eq!(player.jump_phase, JumpPhase::Land);
+                    assert_eq!(player.phase_frame, frame - *landing.get_or_insert(frame));
                     if player.state_machine.state() == ActionState::Idle {
                         assert_eq!(
                             frame + 1,

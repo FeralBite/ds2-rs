@@ -3,6 +3,8 @@
 
 pub mod combat;
 pub mod equipment;
+pub mod moveset;
+pub use moveset::{AttackKind, AttackStepSpec, MovesetSpec};
 pub mod physics;
 pub mod state_machine;
 pub mod stats;
@@ -23,10 +25,10 @@ pub use physics::{
     CollisionWorld, CollisionWorldStats, DEFAULT_ATTACK_STAMINA_COST, DIR8_SNAP_HALF_ANGLE_RAD,
     DODGE_TAP_MAX_DURATION_SEC, DodgeSprintInput, FAST_ROLL_CANCEL_FRAME, FAST_ROLL_TOTAL_FRAMES,
     FAT_ROLL_CANCEL_FRAME, FAT_ROLL_TOTAL_FRAMES, FIXED_DT_60HZ, GRAVITY_Y, GROUND_SNAP_DISTANCE,
-    JOG_SPEED, LocomotionGait, LocomotionInput, MAX_SLOPE_CLIMB_ANGLE_RAD,
-    PlayerCharacterController, ROLL_STAMINA_COST, SPRINT_SPEED, SPRINT_STAMINA_PER_SEC,
-    STAMINA_EXHAUSTED_DELAY_FRAMES, STAMINA_REGEN_DELAY_FRAMES, STRAFE_SPEED, WALK_SPEED,
-    apply_sotfs_analog_deadzone,
+    JOG_SPEED, JumpPhase, LocomotionGait, LocomotionInput, LocomotionTuning,
+    MAX_SLOPE_CLIMB_ANGLE_RAD, PlayerCharacterController, ROLL_STAMINA_COST, SPRINT_SPEED,
+    SPRINT_STAMINA_PER_SEC, STAMINA_EXHAUSTED_DELAY_FRAMES, STAMINA_REGEN_DELAY_FRAMES,
+    STRAFE_SPEED, WALK_SPEED, apply_sotfs_analog_deadzone,
 };
 pub use state_machine::{ActionState, CharacterStateMachine, StateTransitionError};
 pub use stats::{

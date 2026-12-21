@@ -94,10 +94,29 @@ impl ActionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Command {
+    Light,
+    Heavy,
+    Roll,
+    Backstep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CancelFrames {
+    pub combo: u32,
+    pub dodge: u32,
+    pub movement: u32,
+}
+
 /// Deterministic 60 Hz character state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterStateMachine {
     state: ActionState,
+    #[serde(default)]
+    pending: Option<(Command, u32)>,
+    #[serde(default)]
+    windows: Option<CancelFrames>,
     cancel_start_override: Option<u32>,
 }
 
@@ -112,6 +131,8 @@ impl CharacterStateMachine {
     pub fn new() -> Self {
         Self {
             state: ActionState::Idle,
+            pending: None,
+            windows: None,
             cancel_start_override: None,
         }
     }
@@ -162,35 +183,46 @@ impl CharacterStateMachine {
             return Err(StateTransitionError::CharacterDead);
         }
 
-        match next {
-            ActionState::Dead | ActionState::Stagger { .. } => {
-                self.state = next;
-                self.cancel_start_override = None;
-                Ok(())
-            }
-            _ => match self.state {
-                ActionState::Idle | ActionState::Locomotion => {
-                    self.state = next;
-                    self.cancel_start_override = cancel_start_override;
-                    Ok(())
-                }
-                ActionState::Roll { .. }
-                | ActionState::Backstep { .. }
-                | ActionState::Attack { .. } => {
-                    if self.is_in_cancel_window() {
-                        self.state = next;
-                        self.cancel_start_override = cancel_start_override;
-                        Ok(())
-                    } else {
-                        Err(StateTransitionError::ActionLocked)
-                    }
-                }
-                ActionState::Jump { .. } | ActionState::Stagger { .. } => {
-                    Err(StateTransitionError::ActionLocked)
-                }
-                ActionState::Dead => Err(StateTransitionError::CharacterDead),
-            },
+        let forced = matches!(next, ActionState::Dead | ActionState::Stagger { .. });
+        if !forced && !self.can_enter(next) {
+            return Err(StateTransitionError::ActionLocked);
         }
+        self.state = next;
+        self.windows = None;
+        self.cancel_start_override = if forced { None } else { cancel_start_override };
+        if !matches!(next, ActionState::Locomotion | ActionState::Idle) {
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_enter(&self, next: ActionState) -> bool {
+        if let Some(w) = self.windows {
+            let start = match next {
+                ActionState::Attack { .. } => w.combo,
+                ActionState::Roll { .. } | ActionState::Backstep { .. } => w.dodge,
+                _ => w.movement,
+            };
+            self.current_frame() >= start
+        } else {
+            self.is_in_cancel_window()
+        }
+    }
+
+    pub(crate) fn set_windows(&mut self, w: CancelFrames) {
+        self.cancel_start_override = Some(w.combo.min(w.dodge).min(w.movement));
+        self.windows = Some(w);
+    }
+
+    pub(crate) fn buffer(&mut self, command: Command) {
+        self.pending = Some((command, 16));
+    }
+
+    pub(crate) fn pending(&self) -> Option<Command> {
+        self.pending.map(|p| p.0)
+    }
+    pub(crate) fn clear_buffer(&mut self) {
+        self.pending = None;
     }
 
     /// Record the first capsule touchdown. Falling off a ledge extends the jump lock.
@@ -205,6 +237,9 @@ impl CharacterStateMachine {
 
     /// Advances the current timed action by one 60 FPS frame.
     pub fn tick_frame(&mut self) {
+        self.pending = self
+            .pending
+            .and_then(|(cmd, left)| (left > 1).then(|| (cmd, left - 1)));
         self.state = match self.state {
             ActionState::Idle => ActionState::Idle,
             ActionState::Jump {
@@ -274,6 +309,7 @@ impl CharacterStateMachine {
                 let next = frame.saturating_add(1);
                 let total = startup.saturating_add(active).saturating_add(recovery);
                 if next >= total {
+                    self.windows = None;
                     self.cancel_start_override = None;
                     ActionState::Idle
                 } else {
