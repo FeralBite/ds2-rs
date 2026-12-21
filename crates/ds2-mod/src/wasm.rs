@@ -2,7 +2,7 @@
 
 use wasmi::{Caller, Engine, Linker, Module, Store};
 
-use crate::{Event, ModError, ParamOverrideRegistry};
+use crate::{Event, ModCapability, ModError, ParamOverrideRegistry, events::RESTRICTED_HOOKS};
 use wasmi::{Config, Instance, StoreLimits, StoreLimitsBuilder, WasmParams, WasmResults};
 
 const FUEL: u64 = 500_000;
@@ -14,6 +14,7 @@ pub(crate) struct WasmScript {
 
 impl WasmScript {
     fn call<P: WasmParams, R: WasmResults>(&mut self, name: &str, args: P) -> Result<R, ModError> {
+        self.store.data().params.check_hook(name)?;
         self.store.set_fuel(FUEL)?;
         let func = self.instance.get_typed_func::<P, R>(&self.store, name)?;
         Ok(func.call(&mut self.store, args)?)
@@ -52,6 +53,7 @@ impl WasmScript {
 pub struct WasmHostState {
     pub api_version: i32,
     limits: StoreLimits,
+    params: ParamOverrideRegistry,
 }
 
 /// Sandboxed WebAssembly execution host using `wasmi`.
@@ -85,10 +87,17 @@ impl WasmModHost {
         params: ParamOverrideRegistry,
     ) -> Result<WasmScript, ModError> {
         let module = Module::new(&self.engine, wasm_or_wat)?;
+        // Check exports before the module start function can run.
+        for (name, capability) in RESTRICTED_HOOKS {
+            if module.get_export(name).is_some() {
+                params.require(capability)?;
+            }
+        }
         let mut store = Store::new(
             &self.engine,
             WasmHostState {
                 api_version: 1,
+                params,
                 limits: StoreLimitsBuilder::new()
                     .memory_size(8 * 1024 * 1024)
                     .memories(1)
@@ -121,6 +130,10 @@ impl WasmModHost {
                       fl: i32,
                       value: f64|
                       -> Result<(), wasmi::Error> {
+                    let params = &caller.data().params;
+                    params
+                        .require(ModCapability::ParamWrite)
+                        .map_err(wasmi::Error::host)?;
                     let memory = caller
                         .get_export("memory")
                         .and_then(|e| e.into_memory())

@@ -1,6 +1,6 @@
 //! Lua 5.4 scripting host backed by `mlua`.
 
-use crate::{Event, ParamOverrideRegistry};
+use crate::{Event, ModCapability, ParamOverrideRegistry};
 use ds2_core::DerivedStats;
 use mlua::{Function, HookTriggers, Lua, StdLib, Table, Value, chunk::ChunkMode};
 use std::cell::RefCell;
@@ -10,7 +10,13 @@ use crate::ModError;
 /// Sandboxed Lua 5.4 VM exposing core `ds2` engine helpers to mod scripts.
 #[derive(Clone)]
 pub struct LuaModHost {
-    lua: RefCell<Lua>,
+    vm: RefCell<Vm>,
+}
+
+#[derive(Clone)]
+struct Vm {
+    lua: Lua,
+    params: ParamOverrideRegistry,
 }
 
 impl LuaModHost {
@@ -37,6 +43,39 @@ impl LuaModHost {
         ] {
             lua.globals().set(name, Value::Nil)?;
         }
+        // Guard both normal assignments and rawset, including during callbacks.
+        let policy = params.clone();
+        let checked_set =
+            lua.create_function(move |lua, (table, key, value): (Table, Value, Value)| {
+                if table == lua.globals()
+                    && !value.is_nil()
+                    && let Value::String(name) = &key
+                    && let Ok(name) = name.to_str()
+                {
+                    policy.check_hook(&name).map_err(mlua::Error::external)?;
+                }
+                table.raw_set(key, value)?;
+                Ok(table)
+            })?;
+        lua.globals().set("rawset", checked_set.clone())?;
+        let globals_meta = lua.create_table()?;
+        globals_meta.set("__newindex", checked_set)?;
+        lua.globals().set_metatable(Some(globals_meta))?;
+
+        // Lua's built-in output functions must respect the same policy as ds2.log.
+        if params.require(ModCapability::Log).is_err() {
+            for name in ["print", "warn"] {
+                let policy = params.clone();
+                lua.globals().set(
+                    name,
+                    lua.create_function(move |_, ()| {
+                        policy
+                            .require(ModCapability::Log)
+                            .map_err(mlua::Error::external)
+                    })?,
+                )?;
+            }
+        }
         let ds2: Table = lua.create_table()?;
 
         ds2.set(
@@ -55,34 +94,39 @@ impl LuaModHost {
         )?;
 
         lua.globals().set("ds2", ds2.clone())?;
+        let policy = params.clone();
         ds2.set(
             "log",
-            lua.create_function(|_, message: String| {
+            lua.create_function(move |_, message: String| {
+                policy
+                    .require(ModCapability::Log)
+                    .map_err(mlua::Error::external)?;
                 tracing::info!(target:"ds2_mod::lua","{message}");
                 Ok(())
             })?,
         )?;
+        let registry = params.clone();
         ds2.set(
             "override_param",
             lua.create_function(
                 move |_, (table, row, field, value): (String, i32, String, f64)| {
-                    params
+                    registry
                         .register(&table, row, &field, value)
                         .map_err(mlua::Error::external)
                 },
             )?,
         )?;
         Ok(Self {
-            lua: RefCell::new(lua),
+            vm: RefCell::new(Vm { lua, params }),
         })
     }
 
     pub(crate) fn select(&self, host: &Self) {
-        self.lua.replace(host.lua.borrow().clone());
+        self.vm.replace(host.vm.borrow().clone());
     }
 
     fn budget(&self) -> Result<Lua, ModError> {
-        let lua = self.lua.borrow().clone();
+        let lua = self.vm.borrow().lua.clone();
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(500_000),
             |_, _| Err(mlua::Error::runtime("instruction limit exceeded")),
@@ -95,6 +139,7 @@ impl LuaModHost {
         let Some(f) = lua.globals().raw_get::<Option<Function>>(event.name())? else {
             return Ok(None);
         };
+        self.vm.borrow().params.check_hook(event.name())?;
         match event {
             Event::Init => f.call::<()>(())?,
             Event::Tick(dt) => f.call::<()>(dt)?,
@@ -126,6 +171,7 @@ impl LuaModHost {
 
     /// Invokes a named global Lua function taking no arguments and returning `String`.
     pub fn call_hook_str(&self, fn_name: &str) -> Result<String, ModError> {
+        self.vm.borrow().params.check_hook(fn_name)?;
         let func: Function = self.budget()?.globals().get(fn_name)?;
         Ok(func.call(())?)
     }
