@@ -25,30 +25,20 @@ use crate::camera::{CameraInputState, CameraMode, FreeCamera, ThirdPersonCamera}
 use crate::map_loader::{LoadedMapScene, LoadedPlayerAssets};
 use ds2_formats::NsaAnimationClip;
 
-/// Pose and trajectory share one clock. Stretch attack clips to the profile duration.
+/// Pose and trajectory share one clock. Cancel windows never rescale authored time.
 fn action_sample<'a>(
-    assets: &'a LoadedPlayerAssets,
+    clips: &'a crate::map_loader::ResolvedPlayerClips,
     player: &PlayerCharacterController,
     state: ActionState,
 ) -> Option<(&'a str, f32, f32)> {
-    let clips = &assets.resolved_clips;
-    let mut tick = FIXED_DT_60HZ;
+    let tick = FIXED_DT_60HZ;
     let name = match state {
         ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fat => {
             clips.fat_roll.as_ref().or(clips.fast_roll.as_ref())
         }
         ActionState::Roll { .. } => clips.fast_roll.as_ref(),
         ActionState::Backstep { .. } => clips.backstep.as_ref(),
-        ActionState::Attack {
-            startup,
-            active,
-            recovery,
-            ..
-        } => {
-            let key = clips.attacks.get(&player.attack_kind)?;
-            tick = assets.clips.get(key)?.duration / (startup + active + recovery).max(1) as f32;
-            Some(key)
-        }
+        ActionState::Attack { .. } => clips.attacks.get(&player.attack_kind),
         _ => None,
     }?;
     let frame = state.current_frame();
@@ -57,7 +47,7 @@ fn action_sample<'a>(
 
 fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController) -> Option<Vec3> {
     let state = player.state_machine.state();
-    let (key, start, end) = action_sample(assets, player, state)?;
+    let (key, start, end) = action_sample(&assets.resolved_clips, player, state)?;
     let clip = assets.clips.get(key)?;
     let scale = if matches!(state, ActionState::Roll { .. })
         && player.equip_load.roll_tier == RollTier::Fast
@@ -70,7 +60,12 @@ fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController
 }
 
 fn trajectory_delta(clip: &NsaAnimationClip, start: f32, end: f32) -> Option<Vec3> {
-    if clip.root_motion.len() < 2 {
+    if clip.root_motion.len() < 2
+        || !clip.root_motion.iter().any(|p| {
+            let d = *p - clip.root_motion[0];
+            d.x.abs() + d.z.abs() > 1e-5
+        })
+    {
         return None;
     }
     let delta =
@@ -308,7 +303,7 @@ impl ViewerApp {
                         | ActionState::Backstep { .. }
                         | ActionState::Attack { .. }) => {
                             self.active_loop_clip = None;
-                            action_sample(assets, &self.player, state)
+                            action_sample(&assets.resolved_clips, &self.player, state)
                                 .map(|(key, t, _)| (Some(key), t, false))
                                 .unwrap_or((assets.resolved_clips.idle.as_deref(), 0., false))
                         }
@@ -680,4 +675,80 @@ fn trajectory_preserves_signed_motion_and_stationary_ticks() {
     assert_eq!(trajectory_delta(&clip, dt, 2. * dt), Some(Vec3::ZERO));
     clip.root_motion.clear();
     assert_eq!(trajectory_delta(&clip, 0., dt), None);
+}
+
+#[test]
+fn dagger_combos_use_distinct_roles_and_sample_authored_seconds() {
+    use crate::map_loader::ResolvedPlayerClips;
+    use ds2_core::AttackKind::{Heavy, Light};
+    let clips = ResolvedPlayerClips {
+        attacks: [
+            (Light(0), "R1_1"),
+            (Light(1), "R1_2"),
+            (Heavy(0), "R2_1"),
+            (Heavy(1), "R2_2"),
+        ]
+        .map(|(kind, name)| (kind, name.to_owned()))
+        .into(),
+        ..Default::default()
+    };
+    let world = CollisionWorld::new();
+    for (heavy, roles) in [
+        (false, &["R1_1", "R1_2", "R1_1"][..]),
+        (true, &["R2_1", "R2_2"][..]),
+    ] {
+        let mut player = PlayerCharacterController::new(
+            Vec3::ZERO,
+            100.,
+            compute_equip_load_state(12, 22., &[], 0.),
+        );
+        let press = LocomotionInput {
+            attack_pressed: !heavy,
+            heavy_attack_pressed: heavy,
+            ..Default::default()
+        };
+        player.step_frame(&world, &press);
+        for (index, &role) in roles.iter().enumerate() {
+            let next = index + 1 < roles.len();
+            let until = if next {
+                player
+                    .moveset
+                    .step(player.attack_kind)
+                    .unwrap()
+                    .combo_cancel_frame
+            } else {
+                31
+            };
+            assert_eq!(
+                player
+                    .moveset
+                    .step(player.attack_kind)
+                    .unwrap()
+                    .duration_frames,
+                if heavy { 120 } else { 90 }
+            );
+            for tick in 0..until {
+                let (key, t, _) = action_sample(&clips, &player, player.playback_state).unwrap();
+                assert_eq!(key, role);
+                assert!((t - tick as f32 / 60.).abs() < 1e-6);
+                if tick == 30 {
+                    let clip = NsaAnimationClip::from_synthetic_tracks(
+                        role,
+                        1.5,
+                        30.,
+                        0,
+                        vec![],
+                        (0..=45).map(|i| Vec3::NEG_Z * i as f32).collect(),
+                    );
+                    assert!((clip.sample_root_motion(t).z + 15.).abs() < 1e-5);
+                }
+                let input = if next && tick + 4 == until {
+                    press
+                } else {
+                    Default::default()
+                };
+                player.step_frame(&world, &input);
+            }
+        }
+    }
 }

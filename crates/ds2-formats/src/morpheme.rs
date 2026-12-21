@@ -1227,6 +1227,72 @@ mod tests {
     }
 
     #[test]
+    fn forearm_delta_preserves_part_axes_and_unmapped_twist() {
+        let mut rig = MorphemeRig::from_bone_names(vec!["R_Forearm".into()]);
+        rig.parent_indices = vec![-1];
+        rig.bind_locals = vec![LocalPose::at(Vec3::Y)];
+        let quarter = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let q = morpheme_to_flver_quat(quarter.inverse());
+        assert!((q * Vec3::Y).abs_diff_eq(Vec3::Z, 1e-5));
+        let clip = NsaAnimationClip::from_synthetic_tracks(
+            "roll",
+            1.,
+            30.,
+            1,
+            vec![NsaBoneTrack {
+                bone_index: 0,
+                rotations: vec![Quat::IDENTITY, -q],
+                translations: vec![],
+            }],
+            vec![],
+        );
+        assert!(
+            clip.sample_bone_local(0, 0.5)
+                .unwrap()
+                .1
+                .dot(Quat::from_rotation_x(std::f32::consts::FRAC_PI_4))
+                .abs()
+                > 0.99999
+        );
+        for angle in [-0.7, 1.1] {
+            let mut part = test_master();
+            part.bones = vec![
+                test_bone("R_Forearm", -1, Vec3::Y),
+                test_bone("R_ForeTwist", 0, Vec3::Y),
+                test_bone("Cuff", 1, Vec3::Z),
+            ];
+            part.bones[0].rotation.x = angle;
+            let bind = part.compute_bind_pose_matrices();
+            let slots = rig.palette_indices(&part);
+            assert_eq!(slots, [Some(0); 3]);
+            let deltas = rig
+                .deltas(&rig.bind_locals, &rig.inverse_bind().unwrap())
+                .unwrap();
+            for slot in slots {
+                assert_eq!(deltas[slot.unwrap()], Mat4::IDENTITY);
+            }
+            for t in [0., 1.] {
+                let world = evaluate_morpheme_clip_on_flver(&part, &rig, None, &clip, t, false);
+                for (w, b) in world.into_iter().zip(&bind) {
+                    let skin = w * b.inverse();
+                    assert!((skin.determinant() - 1.).abs() < 1e-5);
+                    if t == 0. {
+                        assert!(skin.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+                    } else {
+                        assert!(w.abs_diff_eq(
+                            Mat4::from_translation(Vec3::Y)
+                                * Mat4::from_quat(quarter)
+                                * Mat4::from_translation(-Vec3::Y)
+                                * *b,
+                            1e-5
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn different_part_pivots_preserve_bind_and_inherit_parent_rotation() {
         let master = test_master();
         let mut part = test_master();

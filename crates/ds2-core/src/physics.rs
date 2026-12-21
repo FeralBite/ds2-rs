@@ -349,6 +349,7 @@ pub struct ActionClipFrames {
     pub attack: Option<u32>,
     pub heavy_attack: Option<u32>,
     pub jump: Option<u32>,
+    pub landing: Option<u32>,
 }
 
 fn turn_towards(yaw: f32, target: f32, turn_rate: f32) -> f32 {
@@ -359,6 +360,7 @@ fn turn_towards(yaw: f32, target: f32, turn_rate: f32) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LocomotionTuning {
     pub walk: f32,
     pub jog: f32,
@@ -370,6 +372,7 @@ pub struct LocomotionTuning {
     pub sprint_turn_rate: f32,
     pub pivot_angle: f32,
     pub pivot_frames: u32,
+    pub landing_distance: f32,
     pub jump_speed: f32,
     pub gravity: f32,
 }
@@ -386,6 +389,7 @@ impl Default for LocomotionTuning {
             sprint_turn_rate: 6.,
             pivot_angle: 120_f32.to_radians(),
             pivot_frames: 12,
+            landing_distance: 2.2,
             jump_speed: 4.2,
             gravity: GRAVITY_Y,
         }
@@ -697,6 +701,7 @@ impl PlayerCharacterController {
         sample: impl FnOnce(&Self) -> Option<Vec3>,
     ) {
         let tune = self.tuning;
+        let landing_ticks = self.clip_frames.landing.unwrap_or(44).max(2);
         let dt = FIXED_DT_60HZ;
         let stick = apply_sotfs_analog_deadzone(input.move_stick);
         let stick_mag = stick.length().min(1.0);
@@ -850,9 +855,17 @@ impl PlayerCharacterController {
                     }
                 }
             }
-            ActionState::Jump { landed_at, .. } => {
+            ActionState::Jump {
+                frame, landed_at, ..
+            } => {
                 self.gait = LocomotionGait::Jump;
-                if landed_at.is_none() {
+                if let Some(start) = landed_at {
+                    // Sum a linearly decaying impulse over the ticks after touchdown.
+                    let ticks = landing_ticks;
+                    let remaining = ticks.saturating_sub(frame - start) as f32;
+                    let fraction = 2. * remaining / (ticks as f32 * (ticks - 1) as f32);
+                    horiz_vel = self.action_direction * (tune.landing_distance * fraction / dt);
+                } else {
                     horiz_vel = self.action_direction * tune.sprint;
                 }
             }
@@ -974,7 +987,7 @@ impl PlayerCharacterController {
         }
 
         if self.grounded && self.vertical_velocity <= 0.0 {
-            self.state_machine.land_jump();
+            self.state_machine.land_jump(landing_ticks);
         }
         if let ActionState::Jump {
             frame, landed_at, ..
@@ -1330,6 +1343,7 @@ mod tests {
             assert_eq!(player.jump_phase, JumpPhase::Takeoff);
             let mut falling = false;
             let mut landing = None;
+            let mut touchdown = None;
             for frame in 1..100 {
                 player.step_frame(
                     &world,
@@ -1345,12 +1359,13 @@ mod tests {
                     falling = true;
                 }
                 if player.grounded {
+                    touchdown.get_or_insert(player.position.z);
                     assert_eq!(player.jump_phase, JumpPhase::Land);
                     assert_eq!(player.phase_frame, frame - *landing.get_or_insert(frame));
                     if player.state_machine.state() == ActionState::Idle {
                         assert_eq!(
                             frame + 1,
-                            (landing.unwrap() + 16)
+                            (landing.unwrap() + 44)
                                 .max(player.clip_frames.jump.unwrap_or_default())
                         );
                         break;
@@ -1359,6 +1374,12 @@ mod tests {
                 }
             }
             assert!(falling && landing.is_some());
+            assert!(
+                (player.position.z - touchdown.unwrap() - player.tuning.landing_distance).abs()
+                    < 0.01
+            );
+            player.step_frame(&world, &Default::default());
+            assert_eq!(player.gait, LocomotionGait::Idle);
             assert!(player.position.z > start.z + 3.);
             assert_eq!(player.state_machine.state(), ActionState::Idle);
         }

@@ -21,6 +21,7 @@ struct MaterialUniform {
 
 struct BonePaletteUniform {
     bones: array<mat4x4<f32>, 128>,
+    rigid: array<mat2x4<f32>, 128>,
 };
 
 @group(0) @binding(0)
@@ -70,6 +71,10 @@ struct VertexOutput {
     @location(2) color: vec4<f32>,
 };
 
+fn rotate_by(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
 @vertex
 fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
     let model = mat4x4<f32>(
@@ -84,31 +89,51 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
         inst.normal_col2.xyz,
     );
 
-    let wsum = vert.bone_weights.x + vert.bone_weights.y + vert.bone_weights.z + vert.bone_weights.w;
-    var skin: mat4x4<f32>;
-    if (wsum > 0.00001) {
-        let i0 = min(vert.bone_indices.x, 127u);
-        let i1 = min(vert.bone_indices.y, 127u);
-        let i2 = min(vert.bone_indices.z, 127u);
-        let i3 = min(vert.bone_indices.w, 127u);
-        let inv_w = 1.0 / wsum;
-        skin = bone_palette.bones[i0] * (vert.bone_weights.x * inv_w)
-             + bone_palette.bones[i1] * (vert.bone_weights.y * inv_w)
-             + bone_palette.bones[i2] * (vert.bone_weights.z * inv_w)
-             + bone_palette.bones[i3] * (vert.bone_weights.w * inv_w);
-    } else {
-        skin = mat4x4<f32>(
-            vec4<f32>(1.0, 0.0, 0.0, 0.0),
-            vec4<f32>(0.0, 1.0, 0.0, 0.0),
-            vec4<f32>(0.0, 0.0, 1.0, 0.0),
-            vec4<f32>(0.0, 0.0, 0.0, 1.0),
-        );
+    var skinned_pos = vec4<f32>(vert.position, 1.0);
+    var skinned_normal = vert.normal;
+    let weights = vert.bone_weights;
+    let ids = min(vert.bone_indices, vec4<u32>(127u));
+    let total = dot(weights, vec4<f32>(1.0));
+    if (weights.x == 1.0 && total == 1.0) {
+        // Static geometry and single-bone vertices need no blending.
+        let skin = bone_palette.bones[ids.x];
+        skinned_pos = skin * skinned_pos;
+        skinned_normal = (skin * vec4<f32>(vert.normal, 0.0)).xyz;
+    } else if (total > 0.00001) {
+        // Align quaternion hemispheres with the strongest influence before blending.
+        var major = 0u;
+        for (var i = 1u; i < 4u; i++) {
+            if (weights[i] > weights[major]) { major = i; }
+        }
+        let anchor = bone_palette.rigid[ids[major]][0];
+        var real = vec4<f32>(0.0);
+        var dual = vec4<f32>(0.0);
+        var rigid_pose = true;
+        for (var i = 0u; i < 4u; i++) {
+            if (weights[i] > 0.0) {
+                let dq = bone_palette.rigid[ids[i]];
+                rigid_pose = rigid_pose && dot(dq[0], dq[0]) > 0.5;
+                let w = select(weights[i], -weights[i], dot(anchor, dq[0]) < 0.0);
+                real += dq[0] * w;
+                dual += dq[1] * w;
+            }
+        }
+        if (rigid_pose) {
+            let inv_len = inverseSqrt(dot(real, real));
+            let q = real * inv_len;
+            let d = dual * inv_len;
+            // Vector part of 2*d*conjugate(q). The parallel component cancels.
+            let offset = 2.0 * (q.w*d.xyz - d.w*q.xyz + cross(q.xyz, d.xyz));
+            skinned_pos = vec4<f32>(rotate_by(q, vert.position) + offset, 1.0);
+            skinned_normal = rotate_by(q, vert.normal);
+        } else {
+            let w = weights / total;
+            let skin = bone_palette.bones[ids.x] * w.x + bone_palette.bones[ids.y] * w.y
+                     + bone_palette.bones[ids.z] * w.z + bone_palette.bones[ids.w] * w.w;
+            skinned_pos = skin * skinned_pos;
+            skinned_normal = (skin * vec4<f32>(vert.normal, 0.0)).xyz;
+        }
     }
-
-    let skinned_pos = skin * vec4<f32>(vert.position, 1.0);
-    let skin_rot = mat3x3<f32>(skin[0].xyz, skin[1].xyz, skin[2].xyz);
-    let skinned_normal = skin_rot * vert.normal;
-
     let world_pos = model * skinned_pos;
     var out: VertexOutput;
     out.clip_position = camera.view_proj * world_pos;
