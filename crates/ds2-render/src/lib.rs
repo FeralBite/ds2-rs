@@ -8,9 +8,9 @@ use thiserror::Error;
 use tracing::info;
 
 pub use pipeline::{
-    AttachedItemInput, BonePaletteUniform, DEFAULT_ALPHA_CUTOFF, GpuScene, GpuTexture, GpuVertex,
-    InstanceTransform, LightingUniform, MAX_SKIN_BONES, SceneModelInput, ScenePipeline,
-    SkinnedMeshInput, compose_attached_weapon_matrix, upload_dds_texture,
+    AttachedItemInput, BonePaletteUniform, DEFAULT_ALPHA_CUTOFF, DebugAabbInput, GpuScene,
+    GpuTexture, GpuVertex, InstanceTransform, LightingUniform, MAX_SKIN_BONES, SceneModelInput,
+    ScenePipeline, SkinnedMeshInput, compose_attached_weapon_matrix, upload_dds_texture,
 };
 
 /// Depth buffer format used by all windowed and offscreen `ds2-render` passes.
@@ -655,6 +655,16 @@ mod tests {
         let proj =
             glam::camera::lh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
         let cam = CameraUniform::from_matrix(proj * view, Vec3::new(10.0, 1.0, -8.0));
+        scene.set_debug_aabbs(
+            &renderer,
+            &[DebugAabbInput {
+                min: Vec3::new(-1.0, 0.0, -1.0),
+                max: Vec3::new(1.0, 2.0, 1.0),
+                color: [0.2, 0.9, 0.35, 1.0],
+            }],
+        );
+        scene.set_debug_wireframe_visible(true);
+        assert!(scene.debug_wireframe_visible());
         scene.render_to_views(&renderer, &color_view, &depth_view, &cam);
     }
 }
