@@ -84,7 +84,7 @@ Call `resolve_hit(&mut target, &packet)` exactly once per eligible attempt.
 Treat these as normalized records. The current MSB model type alone cannot
 establish an enemy part layout. Verify the SotFS part discriminator, offsets
 and any external placement or parameter joins per version. Never infer a
-think row from a model number or assume every map supplies an NVM.
+think row from a model number or assume every map supplies an NGP navigation mesh.
 
 | Enemy field | Meaning and validation |
 | --- | --- |
@@ -97,23 +97,34 @@ think row from a model number or assume every map supplies an NVM.
 Keep unresolved placements diagnostic-only. Reject invalid references before
 spawning. Give each instance its own HP, poise, timers, home transform and path.
 
-Normalize a supported `.nvm` into vertices `[f32; 3]` and triangles with
-`vertices: [u32; 3]`, `neighbors: [Option<u32>; 3]` and traversal flags.
-Neighbor i crosses edge (i, (i+1) mod 3) in local corner order. Translate
-source boundary sentinels to None. Check counts and ranges before allocation,
-reject nonfinite or degenerate faces, and require reciprocal links sharing the
-same edge. Block forbidden flags, steep faces and portals narrower than the
-actor diameter. Missing navigation leaves pursuit stationary.
+Load the map's SotFS `.ngp` (NGP) navigation mesh through the VFS. Decode
+walkable polygons and their connectivity into a graph for A*. Give each polygon
+a stable face ID, an ordered list of vertex indices and traversal flags. Resolve
+each permitted connection to a destination face and a portal on the shared edge.
+Preserve direction and boundary markers. Adjacent geometry alone does not grant
+passage.
+
+Check counts and ranges before allocation. Reject nonfinite vertices, degenerate
+polygons and dangling links. Block forbidden flags, steep faces and portals
+narrower than the actor diameter. Missing or invalid navigation leaves pursuit
+stationary.
 
 Project feet and goal to the nearest walkable faces within a bounded snap
 distance, breaking ties by face ID. Run A* with centroid distance for both
 edge cost and straight-line heuristic to the goal centroid. Order by (f, h,
 face ID), visit neighbors in ID order and retain the first equal-cost parent.
-Follow shared-edge midpoints then the projected goal through the controller.
+Follow portal midpoints then the projected goal through the controller.
 Replan on goal-face change, blocked path or profile timeout. On failure stop
 and retry after the configured delay. Never steer directly through walls.
 
 ## EnemyAiStateMachine
+
+SotFS `.esd` (ESD) state machines encode states, transition conditions and
+commands. When a verified ESD binding applies to an enemy, resolve its state
+and transition references and map supported conditions and commands to the
+clean-room `EnemyAiStateMachine` contract below. Diagnose unsupported records.
+The state names and tick rules here describe engine behavior and imply no
+fixed retail state IDs or one-to-one mapping between enemies and ESD files.
 
 Use integer tick timers and validated per-profile thresholds. Select the nearest
 living hostile inside sight range and view cone with unobstructed line of sight,
