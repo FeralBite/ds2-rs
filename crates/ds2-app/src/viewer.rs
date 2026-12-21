@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ds2_core::{
-    ActionState, ColliderKind, CollisionWorld, FIXED_DT_60HZ, LocomotionGait, LocomotionInput,
-    PlayerCharacterController, RollTier, compute_equip_load_state,
+    ActionState, ColliderKind, CollisionWorld, FIXED_DT_60HZ, JumpPhase, LocomotionGait,
+    LocomotionInput, PlayerCharacterController, RollTier, compute_equip_load_state,
 };
 use ds2_render::{
     AttachedItemInput, DebugAabbInput, GpuScene, Renderer, SkinnedMeshInput,
@@ -22,7 +22,62 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera::{CameraInputState, CameraMode, FreeCamera, ThirdPersonCamera};
-use crate::map_loader::LoadedMapScene;
+use crate::map_loader::{LoadedMapScene, LoadedPlayerAssets};
+use ds2_formats::NsaAnimationClip;
+
+/// Pose and trajectory share one clock. Stretch attack clips to the profile duration.
+fn action_sample<'a>(
+    assets: &'a LoadedPlayerAssets,
+    player: &PlayerCharacterController,
+    state: ActionState,
+) -> Option<(&'a str, f32, f32)> {
+    let clips = &assets.resolved_clips;
+    let mut tick = FIXED_DT_60HZ;
+    let name = match state {
+        ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fat => {
+            clips.fat_roll.as_ref().or(clips.fast_roll.as_ref())
+        }
+        ActionState::Roll { .. } => clips.fast_roll.as_ref(),
+        ActionState::Backstep { .. } => clips.backstep.as_ref(),
+        ActionState::Attack {
+            startup,
+            active,
+            recovery,
+            ..
+        } => {
+            let key = clips.attacks.get(&player.attack_kind)?;
+            tick = assets.clips.get(key)?.duration / (startup + active + recovery).max(1) as f32;
+            Some(key)
+        }
+        _ => None,
+    }?;
+    let frame = state.current_frame();
+    Some((name, frame as f32 * tick, (frame + 1) as f32 * tick))
+}
+
+fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController) -> Option<Vec3> {
+    let state = player.state_machine.state();
+    let (key, start, end) = action_sample(assets, player, state)?;
+    let clip = assets.clips.get(key)?;
+    let scale = if matches!(state, ActionState::Roll { .. })
+        && player.equip_load.roll_tier == RollTier::Fast
+    {
+        player.equip_load.roll_distance_multiplier.max(0.4)
+    } else {
+        1.
+    };
+    Some(trajectory_delta(clip, start, end)? * scale)
+}
+
+fn trajectory_delta(clip: &NsaAnimationClip, start: f32, end: f32) -> Option<Vec3> {
+    if clip.root_motion.len() < 2 {
+        return None;
+    }
+    let delta =
+        clip.sample_root_motion_mode(end, false) - clip.sample_root_motion_mode(start, false);
+    // Model bind forward is -Z. Gravity controls vertical travel.
+    Some(Vec3::new(-delta.x, 0., -delta.z))
+}
 
 const TARGET_FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
 const MAJULA_PLAYER_SPAWN: Vec3 = Vec3::new(-10.0, 6.6, -25.0);
@@ -213,49 +268,17 @@ impl ViewerApp {
                 }
                 while self.sim_accumulator >= FIXED_DT_60HZ {
                     let dodge_down = self.space_held || self.gamepad_east_held;
-                    let roll_root_motion_speed = if let ActionState::Roll { frame, .. } =
-                        self.player.state_machine.state()
-                        && let Some(assets) = &self.scene.player_assets
-                    {
-                        let is_fat = self.player.equip_load.roll_tier == RollTier::Fat;
-                        let roll_key = if is_fat {
-                            assets
-                                .resolved_clips
-                                .fat_roll
-                                .as_deref()
-                                .or(assets.resolved_clips.fast_roll.as_deref())
-                        } else {
-                            assets.resolved_clips.fast_roll.as_deref()
-                        };
-                        roll_key.and_then(|k| assets.clips.get(k)).and_then(|clip| {
-                            let t0 = frame as f32 * FIXED_DT_60HZ;
-                            let t1 = (frame + 1) as f32 * FIXED_DT_60HZ;
-                            let d0 = -clip.sample_root_motion_mode(t0, false).z;
-                            let d1 = -clip.sample_root_motion_mode(t1, false).z;
-                            let delta = d1 - d0;
-                            if delta > 0.0 {
-                                let scale = if is_fat {
-                                    1.0
-                                } else {
-                                    self.player.equip_load.roll_distance_multiplier.max(0.4)
-                                };
-                                Some((delta / FIXED_DT_60HZ) * scale)
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    };
-
                     let loc_input = LocomotionInput {
                         move_stick: move_vec,
                         camera_yaw: self.third_person_camera.yaw,
                         dodge_down,
-                        roll_root_motion_speed,
+
                         ..std::mem::take(&mut self.queued)
                     };
-                    self.player.step_frame(&self.collision_world, &loc_input);
+                    self.player
+                        .step_with_motion(&self.collision_world, &loc_input, |player| {
+                            action_motion(self.scene.player_assets.as_ref()?, player)
+                        });
                     self.sim_accumulator -= FIXED_DT_60HZ;
                 }
                 self.third_person_camera.update_from_player(
@@ -279,51 +302,43 @@ impl ViewerApp {
                     assets.evaluate_t_pose()
                 } else {
                     let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
-                        ActionState::Roll { frame, .. } => {
-                            let roll_clip = if self.player.equip_load.roll_tier == RollTier::Fat {
-                                assets
-                                    .resolved_clips
-                                    .fat_roll
-                                    .as_deref()
-                                    .or(assets.resolved_clips.fast_roll.as_deref())
-                            } else {
-                                assets.resolved_clips.fast_roll.as_deref()
-                            };
+                        state @ (ActionState::Roll { .. }
+                        | ActionState::Backstep { .. }
+                        | ActionState::Attack { .. }) => {
                             self.active_loop_clip = None;
-                            (roll_clip, frame as f32 * FIXED_DT_60HZ, false)
+                            action_sample(assets, &self.player, state)
+                                .map(|(key, t, _)| (Some(key), t, false))
+                                .unwrap_or((assets.resolved_clips.idle.as_deref(), 0., false))
                         }
-                        ActionState::Backstep { frame, .. } => {
-                            self.active_loop_clip = None;
-                            (
-                                assets.resolved_clips.backstep.as_deref(),
-                                frame as f32 * FIXED_DT_60HZ,
-                                false,
-                            )
-                        }
-                        ActionState::Jump { frame, .. } => {
+                        ActionState::Jump { .. } => {
                             self.active_loop_clip = None;
                             let clips = &assets.resolved_clips;
-                            (
-                                clips
-                                    .jump
-                                    .as_deref()
-                                    .or(clips.sprint.as_deref())
-                                    .or(clips.idle.as_deref()),
-                                frame as f32 * FIXED_DT_60HZ,
-                                false,
-                            )
-                        }
-                        ActionState::Attack { frame, .. } => {
-                            self.active_loop_clip = None;
-                            let clips = &assets.resolved_clips;
-                            let attack = if self.player.heavy_attack {
-                                &clips.heavy_attack
-                            } else {
-                                &clips.light_attack
+                            let key = match self.player.jump_phase {
+                                JumpPhase::Takeoff => clips.jump.as_ref().or(clips.sprint.as_ref()),
+                                JumpPhase::Fall => clips.fall.as_ref(),
+                                JumpPhase::Land => clips.landing.as_ref(),
                             };
                             (
-                                attack.as_deref().or(clips.idle.as_deref()),
-                                frame as f32 * FIXED_DT_60HZ,
+                                key.or(clips.idle.as_ref()).map(String::as_str),
+                                self.player.phase_frame as f32 * FIXED_DT_60HZ,
+                                self.player.jump_phase == JumpPhase::Fall,
+                            )
+                        }
+                        _ if matches!(
+                            self.player.gait,
+                            LocomotionGait::WalkTurn180 | LocomotionGait::JogTurn180
+                        ) =>
+                        {
+                            self.active_loop_clip = None;
+                            let clips = &assets.resolved_clips;
+                            let key = if self.player.gait == LocomotionGait::WalkTurn180 {
+                                &clips.walk_turn
+                            } else {
+                                &clips.jog_turn
+                            };
+                            (
+                                key.as_deref().or(clips.idle.as_deref()),
+                                self.player.pivot_frame.saturating_sub(1) as f32 * FIXED_DT_60HZ,
                                 false,
                             )
                         }
@@ -633,4 +648,25 @@ impl ApplicationHandler for ViewerApp {
             }
         }
     }
+}
+
+#[test]
+fn trajectory_preserves_signed_motion_and_stationary_ticks() {
+    let point = Vec3::new(0.25, 1., -0.75);
+    let dt = FIXED_DT_60HZ;
+    let mut clip = NsaAnimationClip::from_synthetic_tracks(
+        "step",
+        2. * dt,
+        60.,
+        0,
+        vec![],
+        vec![Vec3::ZERO, point, point],
+    );
+    assert_eq!(
+        trajectory_delta(&clip, 0., dt),
+        Some(Vec3::new(-0.25, 0., 0.75))
+    );
+    assert_eq!(trajectory_delta(&clip, dt, 2. * dt), Some(Vec3::ZERO));
+    clip.root_motion.clear();
+    assert_eq!(trajectory_delta(&clip, 0., dt), None);
 }

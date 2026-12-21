@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
-use ds2_core::CollisionWorld;
+use ds2_core::{AttackKind, CollisionWorld};
 use ds2_formats::{
     Bnd4Archive, Bxf4Archive, DUMMY_RIGHT_HAND_WEAPON, DdsImage, Flver2, HkxCollisionMesh,
     MorphemeBundle, MorphemeRig, MsbFile, NsaAnimationClip, TpfPackage,
@@ -61,9 +61,12 @@ pub struct ResolvedPlayerClips {
     pub fast_roll: Option<String>,
     pub fat_roll: Option<String>,
     pub backstep: Option<String>,
-    pub light_attack: Option<String>,
-    pub heavy_attack: Option<String>,
+    pub attacks: HashMap<AttackKind, String>,
     pub jump: Option<String>,
+    pub fall: Option<String>,
+    pub landing: Option<String>,
+    pub walk_turn: Option<String>,
+    pub jog_turn: Option<String>,
 }
 
 /// Decoded map model ready for GPU upload along with all `.msb` placement transforms.
@@ -304,9 +307,7 @@ impl LoadedPlayerAssets {
             fast_roll: frames(&clips.fast_roll),
             fat_roll: frames(&clips.fat_roll).or_else(|| frames(&clips.fast_roll)),
             backstep: frames(&clips.backstep),
-            attack: frames(&clips.light_attack),
-            heavy_attack: frames(&clips.heavy_attack),
-            jump: frames(&clips.jump),
+            ..Default::default()
         }
     }
 
@@ -627,9 +628,10 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             );
         } else {
             let fallback = match role {
-                "Jump" => "sprint or idle",
-                "LightAttack" | "HeavyAttack" => "idle",
-                _ => "bind pose",
+                "JumpTakeoff" => "sprint or idle",
+                "Idle" | "Walk" | "Jog" | "Sprint" | "Backstep" | "FastRoll" => "bind pose",
+                "FatRoll" => "fast roll or bind pose",
+                _ => "idle",
             };
             warn!(role, fallback, "no matching c0001 clip");
         }
@@ -641,12 +643,22 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let names = || assets.clips.keys().map(String::as_str);
     let light = find_attack_clip(names(), false);
     let heavy = find_attack_clip(names(), true);
-    if light.is_some() != heavy.is_some() {
-        warn!(
-            light,
-            heavy, "only one standard attack found, sharing clip for both attacks"
-        );
+    // Semantic clip prefixes let authored animation packs replace individual steps.
+    let mut attacks = HashMap::new();
+    for (kind, role, fallback) in [
+        (AttackKind::Light(0), "R1_1", light.or(heavy)),
+        (AttackKind::Light(1), "R1_2", light),
+        (AttackKind::Heavy(0), "R2_1", heavy.or(light)),
+        (AttackKind::Heavy(1), "R2_2", heavy),
+        (AttackKind::RollingAttack, "RollingAttack", light),
+        (AttackKind::BackstepAttack, "BackstepAttack", light),
+        (AttackKind::RunningAttack, "RunningAttack", light),
+    ] {
+        if let Some(name) = log_clip(role, assets.find_clip_by_prefixes(&[role]).or(fallback)) {
+            attacks.insert(kind, name);
+        }
     }
+    let named = |role: &str| assets.find_clip_by_prefixes(&[role]);
     assets.resolved_clips = ResolvedPlayerClips {
         idle: resolve_and_log("Idle", CLIP_ID_IDLE, &["a00_00_0000"]),
         walk: resolve_and_log("Walk", CLIP_ID_WALK, &["a00_03_0010", "a00_03_5010"]),
@@ -659,9 +671,15 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             CLIP_ID_BACKSTEP,
             &["a00_11_0031", "a00_11_0051"],
         ),
-        jump: log_clip("Jump", find_jump_clip(names())),
-        light_attack: log_clip("LightAttack", light.or(heavy)),
-        heavy_attack: log_clip("HeavyAttack", heavy.or(light)),
+        attacks,
+        jump: log_clip(
+            "JumpTakeoff",
+            named("JumpTakeoff").or_else(|| find_jump_clip(names())),
+        ),
+        fall: log_clip("FallLoop", named("FallLoop")),
+        landing: log_clip("RollLanding", named("RollLanding")),
+        walk_turn: log_clip("WalkTurn180", named("WalkTurn180")),
+        jog_turn: log_clip("JogTurn180", named("JogTurn180")),
     };
 
     Ok(assets)
