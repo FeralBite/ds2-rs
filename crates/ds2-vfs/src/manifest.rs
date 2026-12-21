@@ -212,7 +212,11 @@ pub(crate) fn validate_mod_folder_name(name: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn lookup_field<'a>(primary: &'a TomlTable, fallback: &'a TomlTable, key: &str) -> Option<&'a TomlValue> {
+fn lookup_field<'a>(
+    primary: &'a TomlTable,
+    fallback: &'a TomlTable,
+    key: &str,
+) -> Option<&'a TomlValue> {
     primary.get(key).or_else(|| fallback.get(key))
 }
 
@@ -309,17 +313,17 @@ fn parse_dependencies(
                                 detail: "dependency name must not be empty".to_owned(),
                             });
                         }
-                        let version_req = match tbl.get("version").or_else(|| tbl.get("version_req"))
-                        {
-                            Some(TomlValue::String(v)) => Some(v.trim().to_owned()),
-                            Some(_) => {
-                                return Err(VfsError::ManifestParse {
-                                    path: "<mod.toml>".to_owned(),
-                                    detail: "dependency version must be a string".to_owned(),
-                                });
-                            }
-                            None => None,
-                        };
+                        let version_req =
+                            match tbl.get("version").or_else(|| tbl.get("version_req")) {
+                                Some(TomlValue::String(v)) => Some(v.trim().to_owned()),
+                                Some(_) => {
+                                    return Err(VfsError::ManifestParse {
+                                        path: "<mod.toml>".to_owned(),
+                                        detail: "dependency version must be a string".to_owned(),
+                                    });
+                                }
+                                None => None,
+                            };
                         deps.push(ModDependency {
                             name: trimmed.to_owned(),
                             version_req,
@@ -328,7 +332,8 @@ fn parse_dependencies(
                     _ => {
                         return Err(VfsError::ManifestParse {
                             path: "<mod.toml>".to_owned(),
-                            detail: "'dependencies' array items must be strings or tables".to_owned(),
+                            detail: "'dependencies' array items must be strings or tables"
+                                .to_owned(),
                         });
                     }
                 }
@@ -349,7 +354,9 @@ fn parse_dependencies(
                     _ => {
                         return Err(VfsError::ManifestParse {
                             path: "<mod.toml>".to_owned(),
-                            detail: format!("dependency '{trimmed}' value must be a version string"),
+                            detail: format!(
+                                "dependency '{trimmed}' value must be a version string"
+                            ),
                         });
                     }
                 };
