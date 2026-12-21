@@ -55,6 +55,7 @@ struct ViewerApp {
     camera_mode: CameraMode,
     player: PlayerCharacterController,
     sim_accumulator: f32,
+    blender: crate::animation::PoseBlender,
     active_loop_clip: Option<String>,
     loop_anim_time_sec: f32,
     dodge_input: DodgeSprintInput,
@@ -101,6 +102,7 @@ impl ViewerApp {
             camera_mode: CameraMode::FreeCam,
             player,
             sim_accumulator: 0.0,
+            blender: Default::default(),
             active_loop_clip: None,
             loop_anim_time_sec: 0.0,
             dodge_input: DodgeSprintInput::default(),
@@ -333,7 +335,11 @@ impl ViewerApp {
                             (loop_clip, self.loop_anim_time_sec, true)
                         }
                     };
-                    assets.evaluate_pose_mode(clip_name, sample_time_sec, looping)
+                    let incoming = assets.sample_pose(clip_name, sample_time_sec, looping);
+                    let pose =
+                        self.blender
+                            .update(clip_name, sample_time_sec, looping, dt, incoming);
+                    assets.evaluate_rig_pose(pose)
                 };
                 let palette_refs: Vec<&[Mat4]> = palettes.iter().map(Vec::as_slice).collect();
                 let mut attached_worlds = Vec::new();

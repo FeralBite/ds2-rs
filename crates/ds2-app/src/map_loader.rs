@@ -8,8 +8,8 @@ use anyhow::Context;
 use ds2_core::CollisionWorld;
 use ds2_formats::{
     Bnd4Archive, Bxf4Archive, DUMMY_RIGHT_HAND_WEAPON, DdsImage, Flver2, HkxCollisionMesh,
-    MorphemeBundle, MorphemeRig, MsbFile, NsaAnimationClip, TpfPackage,
-    evaluate_morpheme_clip_on_flver, map_collision_archive_stem,
+    MorphemeBundle, MorphemeRig, MsbFile, NsaAnimationClip, TpfPackage, map_collision_archive_stem,
+    morpheme::{LocalTransform, SkinBinding},
 };
 use ds2_mod::ModEngine;
 use ds2_render::SceneModelInput;
@@ -130,6 +130,10 @@ impl LoadedMapScene {
 pub struct LoadedPlayerAssets {
     pub skeleton: Flver2,
     pub rig: Option<MorphemeRig>,
+    pub reconstructed_bind: bool,
+    rig_inverse_bind: Vec<Mat4>,
+    master_binding: Option<SkinBinding>,
+    part_bindings: Vec<SkinBinding>,
     pub anim_to_rig: Option<Vec<u16>>,
     pub parts: Vec<(String, Flver2)>,
     pub loaded_part_ids: Vec<(String, u32)>,
@@ -181,41 +185,30 @@ impl LoadedPlayerAssets {
         time_sec: f32,
         looping: bool,
     ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
-        let world_bones = if let Some(name) = clip_name
-            && let Some(clip) = self.clips.get(name)
-        {
-            if let Some(rig) = &self.rig {
-                evaluate_morpheme_clip_on_flver(
-                    &self.skeleton,
-                    rig,
-                    self.anim_to_rig.as_deref(),
-                    clip,
-                    time_sec,
-                    looping,
-                )
-            } else {
-                let fallback_rig = MorphemeRig::from_bone_names(
-                    self.skeleton.bones.iter().map(|b| b.name.clone()).collect(),
-                );
-                evaluate_morpheme_clip_on_flver(
-                    &self.skeleton,
-                    &fallback_rig,
-                    None,
-                    clip,
-                    time_sec,
-                    looping,
-                )
-            }
-        } else {
-            self.bind_pose.clone()
-        };
+        self.evaluate_rig_pose(&self.sample_pose(clip_name, time_sec, looping))
+    }
 
+    pub fn sample_pose(&self, name: Option<&str>, time: f32, looping: bool) -> Vec<LocalTransform> {
+        let Some(rig) = &self.rig else { return vec![] };
+        match name.and_then(|n| self.clips.get(n)) {
+            Some(clip) => rig.sample_pose(self.anim_to_rig.as_deref(), clip, time, looping),
+            None => rig.bind_pose.clone(),
+        }
+    }
+
+    pub fn evaluate_rig_pose(
+        &self,
+        pose: &[LocalTransform],
+    ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
+        let (Some(rig), Some(master)) = (&self.rig, &self.master_binding) else {
+            return self.evaluate_t_pose();
+        };
+        let deltas = rig.deltas(pose, &self.rig_inverse_bind);
+        let world_bones = master.world(&deltas, &self.bind_pose);
         let palettes = self
-            .parts
+            .part_bindings
             .iter()
-            .map(|(_name, part)| {
-                part.retarget_skinning_from_master(&self.skeleton.bones, &world_bones)
-            })
+            .map(|binding| binding.palette(&deltas))
             .collect();
         let right_socket = self
             .skeleton
@@ -390,7 +383,12 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
                 && let Ok(bundle) = MorphemeBundle::parse_simple_bundle(&raw)
             {
-                if let Some(first_rig) = bundle.rigs.first() {
+                if let Some(first_rig) = bundle.rigs.iter().find(|r| {
+                    r.bone_names.len() == r.parent_indices.len()
+                        && r.bone_names
+                            .first()
+                            .is_some_and(|name| name == "CharacterWorldSpaceTM")
+                }) {
                     info!(
                         nmb = entry_name,
                         rig_bones = first_rig.bone_names.len(),
@@ -399,7 +397,12 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     );
                     rig = Some(first_rig.clone());
                 }
-                anim_to_rig = bundle.anim_to_rig_maps.first().cloned();
+                anim_to_rig = bundle.anim_to_rig_maps.into_iter().find(|map| {
+                    rig.as_ref().is_some_and(|r| {
+                        map.len() + 1 == r.bone_names.len()
+                            && (1..r.bone_names.len()).all(|i| map.contains(&(i as u16)))
+                    })
+                });
             } else if lower.ends_with(".nsa")
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
             {
@@ -421,7 +424,24 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         }
     }
 
+    let reconstructed_bind = rig.as_ref().is_some_and(|r| r.bind_pose.is_empty());
+    if let Some(rig) = &mut rig {
+        if rig.bind_pose.is_empty() {
+            warn!("NMB bind streams unavailable, reconstructing rig locals from c0001.flv");
+        }
+        rig.complete_bind_pose(&skeleton);
+    }
     let mut assets = LoadedPlayerAssets {
+        reconstructed_bind,
+        rig_inverse_bind: rig
+            .as_ref()
+            .map(MorphemeRig::inverse_bind_world)
+            .unwrap_or_default(),
+        master_binding: rig.as_ref().map(|r| SkinBinding::new(r, &skeleton)),
+        part_bindings: rig
+            .iter()
+            .flat_map(|r| parts.iter().map(move |(_, part)| SkinBinding::new(r, part)))
+            .collect(),
         skeleton,
         rig,
         anim_to_rig,
@@ -797,6 +817,48 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires DS2_GAME_DIR"]
+    fn retail_rig_bind_matches_yzx_reference_and_roll_is_rigid() -> anyhow::Result<()> {
+        let root = crate::resolve_game_dir(std::env::var_os(crate::DS2_GAME_DIR_ENV))?;
+        let (vfs, _) = mount_vfs_with_mods(&root)?;
+        let assets = load_player_assets(&vfs)?;
+        let rig = assets.rig.as_ref().context("missing c0001 rig")?;
+        assert!(!assets.reconstructed_bind);
+        let bind = rig.world_pose(&rig.bind_pose);
+        assert_eq!(bind.len(), 59);
+        for name in ["L_Thigh", "L_Calf", "L_Foot", "L_UpperArm", "L_Forearm"] {
+            let r = rig
+                .bone_names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .context(name)?;
+            let f = assets
+                .skeleton
+                .bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(name))
+                .context(name)?;
+            assert!(
+                bind[r].abs_diff_eq(assets.bind_pose[f], 1e-3),
+                "{name} bind mismatch"
+            );
+        }
+        let name = assets
+            .resolved_clips
+            .fast_roll
+            .as_deref()
+            .context("missing FastRoll")?;
+        let (_, palettes, _) =
+            assets.evaluate_pose_mode(Some(name), assets.clips[name].duration * 0.5, false);
+        for palette in palettes {
+            for matrix in palette {
+                assert!((matrix.determinant() - 1.).abs() < 1e-3);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn derives_texture_archive_stem_from_map_id() {

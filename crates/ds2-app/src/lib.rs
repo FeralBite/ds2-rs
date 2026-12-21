@@ -1,5 +1,6 @@
 //! Library modules for `ds2-app`: CLI parsing, VFS map loader, free-cam controller, and viewer.
 
+pub mod animation;
 pub mod camera;
 pub mod map_loader;
 pub mod viewer;
@@ -33,6 +34,7 @@ pub const DEFAULT_MAP_ID: &str = "m10_04_00_00";
 pub struct CliArgs {
     pub map_id: String,
     pub headless: bool,
+    pub dump_rig_debug: bool,
     pub t_pose: bool,
     pub show_help: bool,
 }
@@ -42,13 +44,14 @@ impl Default for CliArgs {
         Self {
             map_id: DEFAULT_MAP_ID.to_owned(),
             headless: false,
+            dump_rig_debug: false,
             t_pose: false,
             show_help: false,
         }
     }
 }
 
-/// Parses `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, and `--help`/`-h`.
+/// Parses `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, `--dump-rig-debug`, and `--help`/`-h`.
 pub fn parse_cli_args<I, S>(args: I) -> anyhow::Result<CliArgs>
 where
     I: IntoIterator<Item = S>,
@@ -62,6 +65,8 @@ where
             parsed.show_help = true;
         } else if s == "--headless" {
             parsed.headless = true;
+        } else if s == "--dump-rig-debug" {
+            parsed.dump_rig_debug = true;
         } else if s == "--t-pose" {
             parsed.t_pose = true;
         } else if s == "--map" {
@@ -204,6 +209,7 @@ mod tests {
         let def = parse_cli_args::<[&str; 0], &str>([]).unwrap();
         assert_eq!(def.map_id, "m10_04_00_00");
         assert!(!def.headless);
+        assert!(parse_cli_args(["--dump-rig-debug"]).unwrap().dump_rig_debug);
 
         let custom = parse_cli_args(["--map", "m10_02_00_00", "--headless", "--t-pose"]).unwrap();
         assert_eq!(custom.map_id, "m10_02_00_00");

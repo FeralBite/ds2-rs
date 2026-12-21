@@ -7,8 +7,10 @@ use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::dcx::decompress_if_dcx;
-use crate::flver::{Flver2, FlverBone};
+use crate::flver::Flver2;
+mod pose;
 use crate::{BinaryCursor, FormatError};
+pub use pose::{LocalTransform, SkinBinding};
 
 /// Classification of a Morpheme binary bundle chunk used by Dark Souls II animation assets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +101,7 @@ pub struct MorphemeRig {
     pub character_root_bone_index: u32,
     pub bone_name_map_offset: u64,
     pub bind_pose_offset: u64,
+    pub bind_pose: Vec<LocalTransform>,
     pub parent_indices: Vec<i32>,
     pub bone_names: Vec<String>,
 }
@@ -121,19 +124,24 @@ impl MorphemeRig {
         channel_index: usize,
         clip_channel_count: u32,
     ) -> Option<&'a str> {
-        if let Some(map) = anim_to_rig {
-            let rig_idx = usize::from(*map.get(channel_index)?);
-            return self.bone_names.get(rig_idx).map(String::as_str);
+        self.bone_names
+            .get(self.channel_index(anim_to_rig, channel_index, clip_channel_count)?)
+            .map(String::as_str)
+    }
+
+    fn channel_index(&self, map: Option<&[u16]>, channel: usize, count: u32) -> Option<usize> {
+        if channel >= count as usize {
+            return None;
         }
-        if self
+        if let Some(map) = map {
+            return map.get(channel).copied().map(usize::from);
+        }
+        let skip_world = self
             .bone_names
             .first()
             .is_some_and(|n| n == "CharacterWorldSpaceTM")
-            && (clip_channel_count as usize) + 1 == self.bone_names.len()
-        {
-            return self.bone_names.get(channel_index + 1).map(String::as_str);
-        }
-        self.bone_names.get(channel_index).map(String::as_str)
+            && count as usize + 1 == self.bone_names.len();
+        Some(channel + usize::from(skip_world))
     }
 }
 
@@ -216,6 +224,11 @@ impl MorphemeBundle {
                     character_root_bone_index,
                     bone_name_map_offset,
                     bind_pose_offset,
+                    bind_pose: pose::read_bind_pose(
+                        p,
+                        bind_pose_offset as usize,
+                        parent_indices.len(),
+                    ),
                     parent_indices,
                     bone_names,
                 });
@@ -355,44 +368,13 @@ pub fn evaluate_morpheme_clip_on_flver(
     time_sec: f32,
     looping: bool,
 ) -> Vec<Mat4> {
-    let mut locals: Vec<Mat4> = flver.bones.iter().map(FlverBone::local_matrix).collect();
-    for track in &clip.tracks {
-        let Some(bone_name) =
-            rig.channel_bone_name(anim_to_rig, track.bone_index, clip.rig_bone_count)
-        else {
-            continue;
-        };
-        let Some(flver_idx) = flver
-            .bones
-            .iter()
-            .position(|b| b.name == bone_name)
-            .or_else(|| {
-                flver
-                    .bones
-                    .iter()
-                    .position(|b| b.name.eq_ignore_ascii_case(bone_name))
-            })
-        else {
-            continue;
-        };
-        let Some((pos, rot)) = clip.sample_bone_local_mode(track.bone_index, time_sec, looping)
-        else {
-            continue;
-        };
-        let bone = &flver.bones[flver_idx];
-        let final_pos = if track.translations.is_empty() {
-            bone.translation
-        } else {
-            pos
-        };
-        let final_rot = if track.rotations.is_empty() {
-            bone.local_rotation_quat()
-        } else {
-            rot
-        };
-        locals[flver_idx] = Mat4::from_scale_rotation_translation(bone.scale, final_rot, final_pos);
-    }
-    flver.compute_world_bones_from_local(&locals)
+    let mut rig = rig.clone();
+    rig.complete_bind_pose(flver);
+    let pose = rig.sample_pose(anim_to_rig, clip, time_sec, looping);
+    SkinBinding::new(&rig, flver).world(
+        &rig.deltas(&pose, &rig.inverse_bind_world()),
+        &flver.compute_bind_pose_matrices(),
+    )
 }
 
 /// Decoded local translation/rotation track for a single bone in `FLVER` LH Y-Up space.
@@ -841,7 +823,7 @@ fn sample_quat_track(samples: &[Quat], duration: f32, time_sec: f32) -> Quat {
     let i0 = (u.floor() as usize).min(samples.len() - 1);
     let i1 = (i0 + 1).min(samples.len() - 1);
     let frac = u - i0 as f32;
-    samples[i0].normalize().slerp(samples[i1].normalize(), frac)
+    pose::shortest_slerp(samples[i0].normalize(), samples[i1].normalize(), frac)
 }
 
 fn read_u16_le(data: &[u8], off: usize) -> u16 {
@@ -903,6 +885,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn bind_streams_match_yzx_world_including_handedness() {
+        let mut bytes = vec![0; 32];
+        let q =
+            Quat::from_rotation_z(-0.7) * Quat::from_rotation_y(0.3) * Quat::from_rotation_x(-0.2);
+        for v in [
+            [0.; 4],
+            [0.3, -0.2, 0.6, 0.],
+            [-0.7, 0.4, 0.1, 0.],
+            [0.; 4],
+            Quat::IDENTITY.to_array(),
+            q.to_array(),
+            Quat::IDENTITY.to_array(),
+        ] {
+            for x in v {
+                bytes.extend(x.to_le_bytes());
+            }
+        }
+        let rig = MorphemeRig {
+            parent_indices: vec![-1, 0, 1],
+            bind_pose: pose::read_bind_pose(&bytes, 16, 3),
+            ..Default::default()
+        };
+        let world = rig.world_pose(&rig.bind_pose);
+        let expected = Mat4::from_rotation_translation(
+            Quat::from_euler(glam::EulerRot::YZX, 0.7, -0.3, 0.2),
+            Vec3::new(0.3, 0.6, -0.2),
+        );
+        assert!(world[1].abs_diff_eq(expected, 1e-5));
+        assert!(
+            world[2]
+                .w_axis
+                .truncate()
+                .abs_diff_eq(expected.transform_point3(Vec3::new(-0.7, 0.1, 0.4)), 1e-5)
+        );
+        bytes.pop();
+        assert!(pose::read_bind_pose(&bytes, 16, 3).is_empty());
     }
 
     #[test]
@@ -1069,8 +1090,116 @@ mod tests {
         let (_, b2_q) = clip.sample_bone_local(2, 0.5).unwrap();
         assert!((b2_q.w.abs() - 1.0).abs() < 1e-4);
 
+        // Exercise noncommuting mean and residual rotations, including
+        // a nonzero range minimum and the padded second frame stride.
+        write_f32(&mut buf, rot_qsets_ptr + 4, -0.125);
+        write_f32(&mut buf, rot_qsets_ptr + 16, 0.001);
+        buf[sec0_ptr + 0x50] = 192;
+        buf[sec0_ptr + 0x4a..sec0_ptr + 0x4c].copy_from_slice(&375u16.to_le_bytes());
+        write_f32(&mut buf, static_sec_ptr + 0x2c, 0.25);
+        buf[static_sec_ptr + 0x50..static_sec_ptr + 0x52].copy_from_slice(&2u16.to_le_bytes());
+        let rotated = NsaAnimationClip::parse("rotated", &buf).unwrap();
+        let mean = Quat::from_rotation_x(-4.0 * 0.5_f32.atan());
+        let residual = Quat::from_rotation_z(-4.0 * 0.25_f32.atan());
+        assert!(
+            rotated
+                .sample_bone_local(4, 0.)
+                .unwrap()
+                .1
+                .abs_diff_eq(mean, 1e-5)
+        );
+        assert!(
+            rotated
+                .sample_bone_local(2, 1.)
+                .unwrap()
+                .1
+                .abs_diff_eq(mean * residual, 1e-5)
+        );
+
         let rm_end = clip.sample_root_motion(1.0);
         assert!((rm_end - Vec3::new(0.0, 0.0, 3.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn subset_preserves_lengths_across_two_right_angle_bends() {
+        use crate::flver::{FlverBone, FlverHeader};
+        let bone = |name: &str, parent_index, translation| FlverBone {
+            name: name.into(),
+            parent_index,
+            translation,
+            rotation: Vec3::ZERO,
+            scale: Vec3::ONE,
+            child_index: -1,
+            next_sibling_index: -1,
+            prev_sibling_index: -1,
+        };
+        let part = Flver2 {
+            header: FlverHeader {
+                big_endian: false,
+                version: 0x20010,
+                data_offset: 0,
+                data_size: 0,
+                dummy_count: 0,
+                material_count: 0,
+                bone_count: 4,
+                mesh_count: 0,
+                vertex_buffer_count: 0,
+                bounding_min: Vec3::NEG_ONE,
+                bounding_max: Vec3::ONE,
+            },
+            unicode: true,
+            dummies: vec![],
+            materials: vec![],
+            meshes: vec![],
+            bones: vec![
+                bone("thigh", -1, Vec3::ZERO),
+                bone("calf", 0, Vec3::NEG_Y),
+                bone("foot", 1, Vec3::NEG_Y),
+                bone("strap", 1, Vec3::Z),
+            ],
+        };
+        let mut rig = MorphemeRig::from_bone_names(
+            ["thigh", "helper", "calf", "foot"].map(String::from).into(),
+        );
+        rig.parent_indices = vec![-1, 0, 1, 2];
+        rig.bind_pose = [0., -0.4, -0.6, -1.]
+            .map(|y| LocalTransform {
+                translation: Vec3::Y * y,
+                rotation: Quat::IDENTITY,
+            })
+            .into();
+        let bend = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let clip = NsaAnimationClip::from_synthetic_tracks(
+            "bend",
+            1.,
+            60.,
+            4,
+            [0, 2]
+                .map(|bone_index| NsaBoneTrack {
+                    bone_index,
+                    rotations: vec![bend],
+                    translations: vec![],
+                })
+                .into(),
+            vec![],
+        );
+        let pose = rig.sample_pose(Some(&[2, 3, 0, 1]), &clip, 0., false);
+        let palette =
+            SkinBinding::new(&rig, &part).palette(&rig.deltas(&pose, &rig.inverse_bind_world()));
+        let points: Vec<_> = palette
+            .iter()
+            .zip(part.compute_bind_pose_matrices())
+            .map(|(m, b)| {
+                assert!((m.determinant() - 1.).abs() < 1e-5);
+                (*m * b).w_axis.truncate()
+            })
+            .collect();
+        assert!(points[1].abs_diff_eq(Vec3::X, 1e-5));
+        assert!(points[2].abs_diff_eq(Vec3::X + Vec3::Y, 1e-5));
+        assert!(points[3].abs_diff_eq(Vec3::X + Vec3::Z, 1e-5));
+        for pair in points[..3].windows(2) {
+            assert!((pair[0].distance(pair[1]) - 1.).abs() < 1e-5);
+        }
     }
 
     #[test]

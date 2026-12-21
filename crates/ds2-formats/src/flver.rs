@@ -1250,24 +1250,20 @@ fn unpack_vertex_buffer(
                     | FlverLayoutType::Byte4E,
                 ) => {
                     let b = read_bytes4(v_slice, off)?;
-                    dst.bone_weights = [
-                        f32::from(b[0]) / 255.0,
-                        f32::from(b[1]) / 255.0,
-                        f32::from(b[2]) / 255.0,
-                        f32::from(b[3]) / 255.0,
-                    ];
+                    // Byte4A is signed normalized. Byte4C and the other
+                    // unsigned layouts can use the high bit for a dominant weight.
+                    dst.bone_weights = if member.data_type == FlverLayoutType::Byte4A {
+                        b.map(|v| (f32::from(v as i8) / 127.0).max(0.0))
+                    } else {
+                        b.map(|v| f32::from(v) / 255.0)
+                    };
                 }
                 (
                     FlverLayoutSemantic::BoneWeights,
                     FlverLayoutType::Short4toFloat4A | FlverLayoutType::Short4toFloat4B,
                 ) => {
                     let s = read_i16x4(v_slice, off)?;
-                    dst.bone_weights = [
-                        f32::from(s[0]) / 32767.0,
-                        f32::from(s[1]) / 32767.0,
-                        f32::from(s[2]) / 32767.0,
-                        f32::from(s[3]) / 32767.0,
-                    ];
+                    dst.bone_weights = s.map(|v| (f32::from(v) / 32767.0).max(0.0));
                 }
                 _ => {}
             }
@@ -1488,6 +1484,44 @@ fn emit_strip(run: &[u32], vertex_count: u32, out: &mut Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_and_unsigned_bone_weights() {
+        let decode = |data_type, data: &[u8]| {
+            let vb = RawVertexBuffer {
+                layout_index: 0,
+                vertex_size: data.len(),
+                vertex_count: 1,
+                buffer_size: data.len(),
+                buffer_offset: 0,
+            };
+            let member = FlverLayoutMember {
+                unk00: 0,
+                struct_offset: 0,
+                data_type,
+                semantic: FlverLayoutSemantic::BoneWeights,
+                semantic_index: 0,
+            };
+            let mut vertices = vec![];
+            unpack_vertex_buffer(data, 0, 0x20010, &vb, &[member], &mut vertices).unwrap();
+            vertices[0].bone_weights
+        };
+        assert_eq!(
+            decode(FlverLayoutType::Byte4A, &[127, 255, 128, 0]),
+            [1., 0., 0., 0.]
+        );
+        assert_eq!(
+            decode(FlverLayoutType::Byte4C, &[192, 63, 0, 0]),
+            [192. / 255., 63. / 255., 0., 0.]
+        );
+        assert_eq!(
+            decode(
+                FlverLayoutType::Short4toFloat4A,
+                &[255, 127, 0, 128, 0, 0, 0, 0]
+            ),
+            [1., 0., 0., 0.]
+        );
+    }
 
     #[test]
     fn packed_uvs_preserve_signed_tiling_and_primary_channel() {
