@@ -1,6 +1,6 @@
 //! `mod.toml` manifest and `mods/load_order.toml` configuration parsers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,22 @@ pub struct ModDependency {
     pub version_req: Option<String>,
 }
 
+/// Host operations a mod may request in its manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ModCapability {
+    Log,
+    TickHook,
+    MapHook,
+    DamageHook,
+    ParamWrite,
+}
+
+impl ModCapability {
+    pub fn defaults() -> BTreeSet<Self> {
+        BTreeSet::from([Self::Log])
+    }
+}
+
 /// Declarative `mod.toml` manifest for a `ds2-rs` mod folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModManifest {
@@ -24,6 +40,8 @@ pub struct ModManifest {
     pub author: String,
     #[serde(default)]
     pub dependencies: Vec<ModDependency>,
+    #[serde(default = "ModCapability::defaults")]
+    pub capabilities: BTreeSet<ModCapability>,
     pub script_entry_point: Option<String>,
 }
 
@@ -59,6 +77,7 @@ impl ModManifest {
             version,
             author,
             dependencies,
+            capabilities: parse_capabilities(lookup_field(section, &root, "capabilities"))?,
             script_entry_point,
         })
     }
@@ -447,6 +466,32 @@ fn parse_dependencies(
     Ok(deps)
 }
 
+fn parse_capabilities(value: Option<&TomlValue>) -> Result<BTreeSet<ModCapability>, VfsError> {
+    let Some(value) = value else {
+        return Ok(ModCapability::defaults());
+    };
+    let invalid = || VfsError::ManifestParse {
+        path: "<mod.toml>".into(),
+        detail: "'capabilities' must be an array of strings".into(),
+    };
+    let TomlValue::Array(items) = value else {
+        return Err(invalid());
+    };
+    items
+        .iter()
+        .map(|item| {
+            let TomlValue::String(name) = item else {
+                return Err(invalid());
+            };
+            let key = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+            ModCapability::deserialize(key).map_err(|err| VfsError::ManifestParse {
+                path: "<mod.toml>".into(),
+                detail: format!("invalid capability: {err}"),
+            })
+        })
+        .collect()
+}
+
 fn parse_script_entry_point(
     primary: &TomlTable,
     fallback: &TomlTable,
@@ -562,5 +607,31 @@ mod tests {
             LoadOrder::from_toml_str(unsafe_name),
             Err(VfsError::InvalidModName(_))
         ));
+    }
+
+    #[test]
+    fn manifest_capabilities_distinguish_absent_empty_and_invalid() {
+        let parse = |extra: &str| {
+            ModManifest::from_toml_str(&format!(
+                "[mod]\nname = \"Test\"\nversion = \"1\"\nauthor = \"Me\"\n{extra}"
+            ))
+        };
+        assert_eq!(
+            parse("").unwrap().capabilities,
+            BTreeSet::from([ModCapability::Log])
+        );
+        assert!(parse("capabilities = []").unwrap().capabilities.is_empty());
+        assert_eq!(
+            parse(r#"capabilities = ["ParamWrite"]"#)
+                .unwrap()
+                .capabilities,
+            BTreeSet::from([ModCapability::ParamWrite])
+        );
+        for invalid in [r#"["Typo"]"#, r#""Log""#, "[true]"] {
+            assert!(matches!(
+                parse(&format!("capabilities = {invalid}")),
+                Err(VfsError::ManifestParse { .. })
+            ));
+        }
     }
 }

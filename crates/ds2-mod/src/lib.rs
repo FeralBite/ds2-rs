@@ -11,6 +11,7 @@ pub mod wasm;
 use ds2_vfs::{VfsError, VirtualFileSystem};
 use thiserror::Error;
 
+pub use ds2_vfs::manifest::ModCapability;
 pub use ds2_vfs::{LoadOrder, LoadedMod, ModDependency, ModManifest};
 pub use lua::LuaModHost;
 pub use wasm::WasmModHost;
@@ -18,6 +19,11 @@ pub use wasm::WasmModHost;
 /// Errors emitted by the Lua or WASM modding hosts.
 #[derive(Debug, Error)]
 pub enum ModError {
+    #[error("{owner} lacks permission {capability:?}")]
+    PermissionDenied {
+        owner: String,
+        capability: ModCapability,
+    },
     #[error("{owner} failed in {hook}: {source}")]
     Hook {
         owner: String,
@@ -32,10 +38,10 @@ pub enum ModError {
     InvalidMap,
 
     #[error("Lua runtime error: {0}")]
-    Lua(#[from] mlua::Error),
+    Lua(#[source] mlua::Error),
 
     #[error("WASM runtime error: {0}")]
-    Wasm(#[from] wasmi::Error),
+    Wasm(#[source] wasmi::Error),
 
     #[error("VFS error loading mod asset: {0}")]
     Vfs(#[from] VfsError),
@@ -45,6 +51,39 @@ pub enum ModError {
 
     #[error("unsupported script entry point extension '{0}'")]
     UnsupportedEntryPoint(String),
+}
+
+// Keep permission failures matchable across both guest callback boundaries.
+impl From<mlua::Error> for ModError {
+    fn from(error: mlua::Error) -> Self {
+        error
+            .downcast_ref::<Self>()
+            .and_then(Self::denial)
+            .unwrap_or(Self::Lua(error))
+    }
+}
+
+impl wasmi::errors::HostError for ModError {}
+
+impl From<wasmi::Error> for ModError {
+    fn from(error: wasmi::Error) -> Self {
+        error
+            .downcast_ref::<Self>()
+            .and_then(Self::denial)
+            .unwrap_or(Self::Wasm(error))
+    }
+}
+
+impl ModError {
+    fn denial(&self) -> Option<Self> {
+        match self {
+            Self::PermissionDenied { owner, capability } => Some(Self::PermissionDenied {
+                owner: owner.clone(),
+                capability: *capability,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Combined modding engine exposing both Lua scripting and sandboxed WASM execution.
@@ -81,13 +120,29 @@ impl ModEngine {
         let Some(entry_point) = manifest.script_entry_point.as_deref() else {
             return Ok(false);
         };
-        self.load_script(&manifest.name, entry_point, &vfs.read(entry_point)?)?;
+        self.load_script_with_capabilities(
+            &manifest.name,
+            entry_point,
+            &vfs.read(entry_point)?,
+            manifest.capabilities.iter().copied(),
+        )?;
         Ok(true)
     }
 
     /// Initialize a fresh instance before replacing the named mod in place.
     pub fn load_script(&self, name: &str, path: &str, bytes: &[u8]) -> Result<(), ModError> {
-        let params = ParamOverrideRegistry::default();
+        self.load_script_with_capabilities(name, path, bytes, ModCapability::defaults())
+    }
+
+    /// Load an in-memory script with exactly the supplied permissions.
+    pub fn load_script_with_capabilities(
+        &self,
+        name: &str,
+        path: &str,
+        bytes: &[u8],
+        capabilities: impl IntoIterator<Item = ModCapability>,
+    ) -> Result<(), ModError> {
+        let params = ParamOverrideRegistry::new(name, capabilities);
         let script = match path.rsplit_once('.').map(|(_, ext)| ext) {
             Some("lua") => {
                 let lua = LuaModHost::with_params(params.clone())?;

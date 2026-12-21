@@ -1,4 +1,21 @@
-use crate::{LuaModHost, ModError, ParamOverrideRegistry, wasm::WasmScript};
+use crate::{LuaModHost, ModCapability, ModError, ParamOverrideRegistry, wasm::WasmScript};
+
+pub(crate) const RESTRICTED_HOOKS: [(&str, ModCapability); 3] = [
+    ("on_tick", ModCapability::TickHook),
+    ("on_map_load", ModCapability::MapHook),
+    ("on_damage_calc", ModCapability::DamageHook),
+];
+
+impl ParamOverrideRegistry {
+    pub(crate) fn check_hook(&self, name: &str) -> Result<(), ModError> {
+        for (hook, capability) in RESTRICTED_HOOKS {
+            if hook == name {
+                return self.require(capability);
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event<'a> {
@@ -43,10 +60,13 @@ impl ActiveMod {
                 Ok(result)
             }
         })
-        .map_err(|source| ModError::Hook {
-            owner: self.name.clone(),
-            hook: event.name(),
-            source: Box::new(source),
+        .map_err(|source| match source {
+            ModError::PermissionDenied { .. } => source,
+            _ => ModError::Hook {
+                owner: self.name.clone(),
+                hook: event.name(),
+                source: Box::new(source),
+            },
         })
     }
 }

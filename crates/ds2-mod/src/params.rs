@@ -1,19 +1,49 @@
 //! Numeric PARAM patches owned by one mod.
-use crate::ModError;
+use crate::{ModCapability, ModError};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
 type Fields = HashMap<(String, i32, String), f64>;
 
 /// A shared handle to one mod's in-memory overrides. Clones see the same writes.
-#[derive(Clone, Default)]
-pub struct ParamOverrideRegistry(Arc<Mutex<Fields>>);
+#[derive(Clone, Debug)]
+pub struct ParamOverrideRegistry {
+    fields: Arc<Mutex<Fields>>,
+    owner: Arc<str>,
+    capabilities: BTreeSet<ModCapability>,
+}
+
+impl Default for ParamOverrideRegistry {
+    fn default() -> Self {
+        Self::new("standalone", ModCapability::defaults())
+    }
+}
 
 impl ParamOverrideRegistry {
+    pub fn new(owner: &str, capabilities: impl IntoIterator<Item = ModCapability>) -> Self {
+        Self {
+            fields: Arc::default(),
+            owner: owner.into(),
+            capabilities: capabilities.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn require(&self, capability: ModCapability) -> Result<(), ModError> {
+        if self.capabilities.contains(&capability) {
+            Ok(())
+        } else {
+            Err(ModError::PermissionDenied {
+                owner: self.owner.to_string(),
+                capability,
+            })
+        }
+    }
+
     pub fn register(&self, table: &str, row: i32, field: &str, value: f64) -> Result<(), ModError> {
-        let mut fields = self.0.lock().map_err(|_| ModError::InvalidOverride)?;
+        self.require(ModCapability::ParamWrite)?;
+        let mut fields = self.fields.lock().map_err(|_| ModError::InvalidOverride)?;
         Self::insert(&mut fields, table, row, field, value)
     }
 
@@ -41,7 +71,7 @@ impl ParamOverrideRegistry {
     }
 
     pub fn get(&self, table: &str, row: i32, field: &str) -> Option<f64> {
-        self.0
+        self.fields
             .lock()
             .ok()?
             .get(&(table.to_owned(), row, field.to_owned()))
@@ -53,11 +83,12 @@ impl ParamOverrideRegistry {
         &self,
         entries: impl IntoIterator<Item = (&'a str, i32, &'a str, f64)>,
     ) -> Result<(), ModError> {
+        self.require(ModCapability::ParamWrite)?;
         let mut next = Fields::new();
         for (table, row, field, value) in entries {
             Self::insert(&mut next, table, row, field, value)?;
         }
-        *self.0.lock().map_err(|_| ModError::InvalidOverride)? = next;
+        *self.fields.lock().map_err(|_| ModError::InvalidOverride)? = next;
         Ok(())
     }
 }
