@@ -748,13 +748,14 @@ struct GpuSubmesh {
     index_count: u32,
     material_bg_idx: usize,
     blended: bool,
+    center: glam::Vec3,
     cull_backfaces: bool,
 }
 
 struct GpuModel {
     submeshes: Vec<GpuSubmesh>,
     instance_buffer: wgpu::Buffer,
-    instance_count: u32,
+    transforms: Vec<Mat4>,
 }
 
 struct GpuSkinnedPart {
@@ -862,7 +863,7 @@ impl GpuScene {
             models.push(GpuModel {
                 submeshes,
                 instance_buffer,
-                instance_count: inst_data.len() as u32,
+                transforms: input.instances.to_vec(),
             });
         }
 
@@ -1138,7 +1139,7 @@ impl GpuScene {
             for blended in [false, true] {
                 let mut draw = |subs: &[GpuSubmesh],
                                 instances: &wgpu::Buffer,
-                                count: u32,
+                                range: std::ops::Range<u32>,
                                 bones: &wgpu::BindGroup| {
                     for sub in subs.iter().filter(|s| s.blended == blended) {
                         let pipe = match (blended, sub.cull_backfaces) {
@@ -1160,29 +1161,47 @@ impl GpuScene {
                             sub.index_buffer.slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
-                        pass.draw_indexed(0..sub.index_count, 0, 0..count);
+                        pass.draw_indexed(0..sub.index_count, 0, range.clone());
                     }
                 };
                 let identity = &self.pipeline.identity_bone_bind_group;
-                for model in &self.models {
-                    draw(
-                        &model.submeshes,
-                        &model.instance_buffer,
-                        model.instance_count,
-                        identity,
-                    );
+                if blended {
+                    let view_proj = Mat4::from_cols_array_2d(&camera.view_proj);
+                    let mut draws = Vec::new();
+                    for model in &self.models {
+                        for sub in model.submeshes.iter().filter(|s| s.blended) {
+                            for (i, transform) in model.transforms.iter().enumerate() {
+                                let center = transform.transform_point3(sub.center);
+                                let depth = (view_proj * center.extend(1.)).z;
+                                draws.push((depth, sub, &model.instance_buffer, i as u32));
+                            }
+                        }
+                    }
+                    draws.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    for (_, sub, buffer, i) in draws {
+                        draw(std::slice::from_ref(sub), buffer, i..i + 1, identity);
+                    }
+                } else {
+                    for model in &self.models {
+                        draw(
+                            &model.submeshes,
+                            &model.instance_buffer,
+                            0..model.transforms.len() as u32,
+                            identity,
+                        );
+                    }
                 }
                 if let Some(actor) = &self.player_actor {
                     for part in &actor.parts {
                         draw(
                             &part.submeshes,
                             &actor.instance_buffer,
-                            1,
+                            0..1,
                             &part.bone_bind_group,
                         );
                     }
                     for item in &actor.attached_items {
-                        draw(&item.submeshes, &item.instance_buffer, 1, identity);
+                        draw(&item.submeshes, &item.instance_buffer, 0..1, identity);
                     }
                 }
             }
@@ -1358,6 +1377,12 @@ fn upload_flver_submeshes(
                 index_count: indices.len() as u32,
                 material_bg_idx,
                 blended: mode == AlphaMode::Blend,
+                center: if mode == AlphaMode::Blend {
+                    mesh.vertices.iter().map(|v| v.position).sum::<glam::Vec3>()
+                        / mesh.vertices.len() as f32
+                } else {
+                    glam::Vec3::ZERO
+                },
                 cull_backfaces,
             });
         }
@@ -1430,16 +1455,20 @@ fn alpha_mode(mat: Option<&FlverMaterial>) -> AlphaMode {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let name = mat.name.to_ascii_lowercase();
-    if [&file, &name].iter().any(|s| {
-        s.contains("cloud")
-            || s.contains("skybox")
-            || s.contains("_trans")
-            || s.contains("alpha_blend")
-            || s.contains("translucent")
-            || s.contains("alphablend")
-            || s.contains("_alp_blend")
-            || s.contains("transparent")
-    }) {
+    // Majula m0990 clouds (kumo_04_d) and m1620 fog use generic material
+    // names. Keep the distinct NoLit[D]_Alp_1bit horizon silhouettes cut out.
+    if file == "nolit[d]_alp.mtd"
+        || [&file, &name].iter().any(|s| {
+            s.contains("cloud")
+                || s.contains("skybox")
+                || s.contains("_trans")
+                || s.contains("alpha_blend")
+                || s.contains("translucent")
+                || s.contains("alphablend")
+                || s.contains("_alp_blend")
+                || s.contains("transparent")
+        })
+    {
         AlphaMode::Blend
     } else if mat.uses_alpha_cutout() {
         AlphaMode::Cutout
@@ -1564,7 +1593,14 @@ impl<'a> TextureIndex<'a> {
     }
 
     fn resolve(&mut self, label: &str, stem: String) -> Option<&mut TextureSource<'a>> {
-        let part = if self.player { armor_part(label) } else { None };
+        // This Common texture is shared across armor scopes, including AM hands.
+        let part = if self.player && stem == "bd_1001_m_1_d" {
+            Some("bd")
+        } else if self.player {
+            armor_part(label)
+        } else {
+            None
+        };
         self.entries.get_mut(&(part, stem))?.as_mut()
     }
 
@@ -1660,6 +1696,37 @@ mod tests {
             assert!(map.resolve("prop", miss.into()).is_none());
         }
         assert!(map.resolve("prop", "candle_d".into()).is_some());
+    }
+
+    #[test]
+    fn majula_clouds_blend_but_horizon_stays_masked() {
+        let mut map = crate::tests::synthetic_map();
+        let mat = &mut map.materials[0];
+        mat.name = "Material #7".into();
+        mat.mtd_path = r"common\NoLit[D]_Alp.mtd".into();
+        mat.textures[0].path = "kumo_04_d.tga".into();
+        assert_eq!(alpha_mode(Some(mat)), AlphaMode::Blend);
+        mat.mtd_path = "NoLit[D]_Alp_1bit.mtd".into();
+        assert_eq!(alpha_mode(Some(mat)), AlphaMode::Cutout);
+    }
+
+    #[test]
+    fn manchette_resolves_common_body_skin_only() {
+        let sources = HashMap::from([
+            ("bd_1001_m_1_d".into(), synthetic_bc1_dds_4x4()),
+            ("bd_1100_m_1_d".into(), synthetic_bc1_dds_4x4()),
+        ]);
+        let mut index = TextureIndex::new(&sources, true);
+        assert!(
+            index
+                .resolve("AM_1100_M.flv", "bd_1001_m_1_d".into())
+                .is_some()
+        );
+        assert!(
+            index
+                .resolve("AM_1100_M.flv", "bd_1100_m_1_d".into())
+                .is_none()
+        );
     }
 
     #[test]

@@ -373,7 +373,12 @@ pub struct LocomotionTuning {
     pub pivot_angle: f32,
     pub pivot_frames: u32,
     pub landing_distance: f32,
+    /// Upward takeoff velocity in m/s and airborne acceleration in m/s².
     pub jump_speed: f32,
+    pub jump_gravity: f32,
+    pub jump_sprint_multiplier: f32,
+    /// Recovery at 60 Hz. None follows the animation length.
+    pub landing_recovery_frames: Option<u32>,
     pub gravity: f32,
 }
 impl Default for LocomotionTuning {
@@ -389,8 +394,11 @@ impl Default for LocomotionTuning {
             sprint_turn_rate: 6.,
             pivot_angle: 120_f32.to_radians(),
             pivot_frames: 12,
-            landing_distance: 2.2,
-            jump_speed: 4.2,
+            landing_distance: 1.8,
+            jump_speed: 4.6,
+            jump_gravity: -17.0,
+            jump_sprint_multiplier: 1.,
+            landing_recovery_frames: Some(36),
             gravity: GRAVITY_Y,
         }
     }
@@ -701,7 +709,11 @@ impl PlayerCharacterController {
         sample: impl FnOnce(&Self) -> Option<Vec3>,
     ) {
         let tune = self.tuning;
-        let landing_ticks = self.clip_frames.landing.unwrap_or(44).max(2);
+        let landing_ticks = tune
+            .landing_recovery_frames
+            .or(self.clip_frames.landing)
+            .unwrap_or(44)
+            .max(2);
         let dt = FIXED_DT_60HZ;
         let stick = apply_sotfs_analog_deadzone(input.move_stick);
         let stick_mag = stick.length().min(1.0);
@@ -866,7 +878,7 @@ impl PlayerCharacterController {
                     let fraction = 2. * remaining / (ticks as f32 * (ticks - 1) as f32);
                     horiz_vel = self.action_direction * (tune.landing_distance * fraction / dt);
                 } else {
-                    horiz_vel = self.action_direction * tune.sprint;
+                    horiz_vel = self.action_direction * tune.sprint * tune.jump_sprint_multiplier;
                 }
             }
             ActionState::Backstep {
@@ -933,10 +945,21 @@ impl PlayerCharacterController {
         }
 
         // Gravity
-        if self.grounded && self.vertical_velocity < 0.0 {
+        if self.grounded && self.vertical_velocity <= 0.0 {
             self.vertical_velocity = -1.5;
         } else {
-            self.vertical_velocity += tune.gravity * dt;
+            let gravity = if matches!(
+                self.state_machine.state(),
+                ActionState::Jump {
+                    landed_at: None,
+                    ..
+                }
+            ) {
+                tune.jump_gravity
+            } else {
+                tune.gravity
+            };
+            self.vertical_velocity += gravity * dt;
         }
 
         if matches!(
@@ -982,7 +1005,7 @@ impl PlayerCharacterController {
             moved.translation.z,
         );
         self.grounded = moved.grounded;
-        if self.grounded && self.vertical_velocity < 0.0 {
+        if self.grounded && self.vertical_velocity <= 0.0 {
             self.vertical_velocity = 0.0;
         }
 
@@ -1356,6 +1379,39 @@ mod tests {
     }
 
     #[test]
+    fn running_jump_arc_and_landing_carry() {
+        let (world, mut player) = grounded_player();
+        let start = player.position;
+        player.start_jump().unwrap();
+        let mut apex = 0_f32;
+        let mut ticks = 0;
+        while ticks < 60 {
+            player.step_frame(&world, &Default::default());
+            ticks += 1;
+            apex = apex.max(player.position.y - start.y);
+            if player.jump_phase == JumpPhase::Land {
+                break;
+            }
+        }
+        assert!((0.57..0.60).contains(&apex), "{apex}");
+        assert!((30..=32).contains(&ticks), "{ticks}");
+        let touchdown = player.position.z;
+        assert!((touchdown - start.z - ticks as f32 * 0.1).abs() < 0.01);
+        let mut previous = 0.101;
+        for tick in 1..36 {
+            let z = player.position.z;
+            player.step_frame(&world, &Default::default());
+            let delta = player.position.z - z;
+            if tick == 1 {
+                assert!((delta - 0.1).abs() < 0.001);
+            }
+            assert!(delta > 0. && delta < previous, "{tick} {delta} {previous}");
+            previous = delta;
+        }
+        assert!((player.position.z - touchdown - 1.8).abs() < 0.01);
+    }
+
+    #[test]
     fn hold_threshold_and_running_jump_by_click_or_retap() {
         for retap in [false, true] {
             let (world, mut player) = grounded_player();
@@ -1409,7 +1465,7 @@ mod tests {
                     if player.state_machine.state() == ActionState::Idle {
                         assert_eq!(
                             frame + 1,
-                            (landing.unwrap() + 44)
+                            (landing.unwrap() + 36)
                                 .max(player.clip_frames.jump.unwrap_or_default())
                         );
                         break;

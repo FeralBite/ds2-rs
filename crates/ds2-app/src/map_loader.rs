@@ -94,6 +94,53 @@ pub struct LoadedMapScene {
     pub player_assets: Option<LoadedPlayerAssets>,
 }
 
+// Majula's large instanced boulders have only partial coverage in the baked
+// area meshes. Use their actual surface, never a bounding box or a texture-wide
+// heuristic (the same diffuse is used for rubble and distant sea stacks).
+fn boulder_collision(
+    map: &str,
+    model: &str,
+    meshes: &[ds2_formats::FlverMesh],
+) -> Option<HkxCollisionMesh> {
+    if (map, model) != ("m10_04_00_00", "m0100") {
+        return None;
+    }
+    let mut collision = HkxCollisionMesh::default();
+    for mesh in meshes {
+        let triangles: Vec<_> = mesh
+            .face_sets
+            .iter()
+            .filter(|fs| fs.is_base_lod())
+            .flat_map(|fs| fs.indices.as_chunks::<3>().0)
+            .copied()
+            .collect();
+        if !triangles.is_empty() {
+            collision.trimeshes.push(ds2_formats::HkxTriMesh {
+                vertices: mesh.vertices.iter().map(|v| v.position).collect(),
+                triangles,
+            });
+        }
+    }
+    (!collision.trimeshes.is_empty()).then_some(collision)
+}
+
+fn ensure_skin_diffuse(textures: &mut HashMap<String, DdsImage>) {
+    textures
+        .entry("bd_1001_m_1_d".into())
+        .or_insert_with(|| DdsImage {
+            width: 1,
+            height: 1,
+            array_layers: 1,
+            format: ds2_formats::DdsPixelFormat::Rgba8Unorm { srgb: true },
+            mips: vec![ds2_formats::DdsMipLevel {
+                level: 0,
+                width: 1,
+                height: 1,
+                data: vec![195, 146, 117, 255],
+            }],
+        });
+}
+
 impl LoadedMapScene {
     /// Borrows model inputs for [`ds2_render::GpuScene::upload`].
     pub fn as_scene_inputs(&self) -> Vec<SceneModelInput<'_>> {
@@ -113,6 +160,15 @@ impl LoadedMapScene {
         let mut world = CollisionWorld::new();
         for (mesh, xform) in &self.collision_meshes {
             world.add_hkx_collision(mesh, *xform);
+        }
+        for model in &self.models {
+            if let Some(mesh) =
+                boulder_collision(&self.map_id, &model.model_name, &model.flver.meshes)
+            {
+                for &transform in &model.instances {
+                    world.add_hkx_collision(&mesh, transform);
+                }
+            }
         }
         world.step();
         let stats = world.stats();
@@ -653,6 +709,21 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         }
     }
 
+    // Human[Skin][AO_0] on the Imported Manchettes uses a shared body
+    // diffuse. Allow a loose common TPF override before using a neutral skin tone.
+    if let Ok(bytes) =
+        vfs.read_decompressed(&VfsPath::parse("model/parts/common/bd_1001_m_1_d.tpf")?)
+        && let Ok(pkg) = TpfPackage::parse(&bytes)
+        && let Some(entry) = pkg
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("bd_1001_m_1_d"))
+        && let Ok(dds) = entry.parse_dds()
+    {
+        textures.insert("bd_1001_m_1_d".into(), dds);
+    }
+    ensure_skin_diffuse(&mut textures);
+
     let mut rig = None;
     let mut anim_to_rig = None;
     let mut clips = HashMap::new();
@@ -1115,6 +1186,64 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skin_fallback_preserves_loaded_diffuse() {
+        let mut textures = HashMap::new();
+        ensure_skin_diffuse(&mut textures);
+        let key = "bd_1001_m_1_d";
+        assert_eq!(textures[key].mips[0].data, [195, 146, 117, 255]);
+        textures.get_mut(key).unwrap().mips[0].data[0] = 99;
+        ensure_skin_diffuse(&mut textures);
+        assert_eq!(textures[key].mips[0].data[0], 99);
+    }
+
+    #[test]
+    fn majula_boulders_use_transformed_base_faces_only() {
+        use ds2_formats::{FlverFaceSet, FlverMesh, FlverVertex};
+        use glam::Vec3;
+        let face = FlverFaceSet {
+            flags: 0,
+            triangle_strip: false,
+            cull_backfaces: true,
+            indices: vec![0, 1, 2],
+        };
+        let meshes = [FlverMesh {
+            is_dynamic: false,
+            material_index: 0,
+            default_bone_index: -1,
+            bone_indices: vec![],
+            vertices: [Vec3::ZERO, Vec3::Z, Vec3::X]
+                .map(|position| FlverVertex {
+                    position,
+                    ..Default::default()
+                })
+                .to_vec(),
+            face_sets: vec![
+                FlverFaceSet {
+                    flags: 0x0100_0000,
+                    ..face.clone()
+                },
+                face,
+            ],
+        }];
+        let map = "m10_04_00_00";
+        for other in ["m0090", "m0060", "m0110"] {
+            assert!(boulder_collision(map, other, &meshes).is_none());
+        }
+        assert!(boulder_collision("m10_01_00_00", "m0100", &meshes).is_none());
+        let collision = boulder_collision(map, "m0100", &meshes).unwrap();
+        let mut world = CollisionWorld::new();
+        world.add_hkx_collision(&collision, Mat4::from_translation(Vec3::Y));
+        world.step();
+        assert_eq!(world.stats().triangle_count, 1);
+        assert_eq!(world.debug_aabbs()[0].min, Vec3::Y);
+        assert!(
+            world
+                .cast_ray_normal(Vec3::new(0.2, 2., 0.2), -Vec3::Y, 2.)
+                .is_some()
+        );
+    }
 
     #[test]
     fn player_map_skips_partial_duplicate_and_world_channels() {
