@@ -127,3 +127,109 @@ fn packed_blend_rotates_about_translated_pivot() {
     let point = gpu_point(&p, pivot + Vec3::X, [0, 1, 0, 0], [0.5, 0.5, 0., 0.]);
     assert!(point.abs_diff_eq(pivot + (Vec3::X + Vec3::Y).normalize(), 1e-5));
 }
+
+#[test]
+#[ignore = "requires local DS2_GAME_DIR retail armor and animations"]
+fn audit_arm_edges() {
+    let dir = crate::resolve_game_dir(std::env::var_os("DS2_GAME_DIR")).unwrap();
+    let (vfs, _) = crate::mount_vfs_with_mods(&dir).unwrap();
+    let assets = super::load_player_assets(&vfs).unwrap();
+    let rig = assets.rig.as_ref().unwrap();
+    for stem in ["bd_1100_m", "am_1100_m"] {
+        let (pi, (_, part)) = assets
+            .parts
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.contains(stem))
+            .unwrap();
+        if stem == "am_1100_m" {
+            // The elbow is split across two materials with distinct local palettes.
+            let seam = |mesh: usize, vertex: usize| {
+                let mesh = &part.meshes[mesh];
+                let v = &mesh.vertices[vertex];
+                let (ids, weights) = mesh.resolve_vertex_skinning(v);
+                let mut influences = ids.into_iter().zip(weights).collect::<Vec<_>>();
+                influences.sort_by_key(|&(id, _)| id);
+                (v.position, influences)
+            };
+            let (p, a) = seam(1, 7);
+            let (q, b) = seam(2, 13);
+            assert!(p.abs_diff_eq(q, 1e-4));
+            for ((i, x), (j, y)) in a.into_iter().zip(b) {
+                assert_eq!(i, j);
+                assert!((x - y).abs() < 1e-6);
+            }
+        }
+        let slots = rig.palette_indices(part);
+        let rest = part.compute_bind_pose_matrices();
+        for id in [46, 389] {
+            let key = &assets.clips_by_id[&id];
+            let mut worst = vec![(0f32, 0, 0, 0.); part.meshes.len()];
+            for frame in 0..=(assets.clips[key].duration * 60.).ceil() as usize {
+                let time = frame as f32 / 60.;
+                let (_, palettes, _) = assets.evaluate_pose_mode(Some(key), time, id == 46);
+                let packed = BonePaletteUniform::from_matrices(&palettes[pi]);
+                for (m, mesh) in part.meshes.iter().enumerate() {
+                    let points: Vec<_> = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let (ids, w) = mesh.resolve_vertex_skinning(v);
+                            let ids = ids.map(usize::from);
+                            assert!(
+                                ids.iter()
+                                    .all(|&i| i < rest.len() && i < packed.bones.len())
+                            );
+                            gpu_point(&packed, v.position, ids, w)
+                        })
+                        .collect();
+                    for tri in mesh
+                        .face_sets
+                        .iter()
+                        .flat_map(|f| f.indices.as_chunks::<3>().0)
+                    {
+                        for j in 0..3 {
+                            let a = tri[j] as usize;
+                            let b = tri[(j + 1) % 3] as usize;
+                            let stretch = points[a].distance(points[b])
+                                - mesh.vertices[a]
+                                    .position
+                                    .distance(mesh.vertices[b].position);
+                            if stretch > worst[m].0 {
+                                worst[m] = (stretch, a, b, time);
+                            }
+                        }
+                    }
+                }
+            }
+            for (m, (stretch, a, b, time)) in worst.into_iter().enumerate() {
+                println!("{stem} {id} mesh {m} t={time} stretch={stretch} edge {a}-{b}");
+                let mesh = &part.meshes[m];
+                let (_, palettes, _) = assets.evaluate_pose_mode(Some(key), time, id == 46);
+                for vi in [a, b].into_iter().chain((m == 9).then_some(53)) {
+                    let v = mesh.vertices[vi];
+                    println!("vertex {vi} {:?}", v.position);
+                    let (ids, w) = mesh.resolve_vertex_skinning(&v);
+                    for (i, w) in ids
+                        .map(usize::from)
+                        .into_iter()
+                        .zip(w)
+                        .filter(|(_, w)| *w > 0.)
+                    {
+                        let mut parent = i;
+                        let mut chain = vec![];
+                        while let Some(bone) = part.bones.get(parent) {
+                            chain.push(format!("{}({:?})", bone.name, slots[parent]));
+                            parent = bone.parent_index as usize;
+                        }
+                        println!(
+                            "{w} {} world {:?}",
+                            chain.join("/"),
+                            (palettes[pi][i] * rest[i]).to_cols_array()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

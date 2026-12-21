@@ -5,6 +5,7 @@ use ds2_formats::morpheme::LocalPose;
 pub struct BlendDurations {
     pub locomotion: f32,
     pub action: f32,
+    pub combo: f32,
     pub recovery: f32,
 }
 
@@ -13,16 +14,25 @@ impl Default for BlendDurations {
         Self {
             locomotion: 0.15,
             action: 0.08,
-            recovery: 0.14,
+            combo: 0.15,
+            recovery: 0.16,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoseKind {
+    #[default]
+    Loop,
+    Action,
+    Attack,
 }
 
 #[derive(Default)]
 pub struct PoseBlender {
     pub durations: BlendDurations,
     clip: Option<String>,
-    looping: bool,
+    kind: PoseKind,
     sample_time: f32,
     elapsed: f32,
     duration: f32,
@@ -35,20 +45,22 @@ impl PoseBlender {
     pub fn update(
         &mut self,
         clip: Option<&str>,
-        looping: bool,
+        kind: PoseKind,
         sample_time: f32,
         dt: f32,
         mut target: Vec<LocalPose>,
     ) -> &[LocalPose] {
         let changed = self.clip.as_deref() != clip
-            || self.looping != looping
-            || (!looping && sample_time < self.sample_time);
+            || self.kind != kind
+            || (kind != PoseKind::Loop && sample_time < self.sample_time);
         if changed || self.current.len() != target.len() {
             self.duration = if self.current.len() != target.len() {
                 0.
-            } else if !looping {
+            } else if kind == PoseKind::Attack && self.kind == PoseKind::Attack {
+                self.durations.combo
+            } else if kind != PoseKind::Loop {
                 self.durations.action
-            } else if !self.looping {
+            } else if self.kind != PoseKind::Loop {
                 self.durations.recovery
             } else {
                 self.durations.locomotion
@@ -56,13 +68,14 @@ impl PoseBlender {
             self.outgoing = std::mem::take(&mut self.current);
             self.elapsed = 0.;
             self.clip = clip.map(str::to_owned);
-            self.looping = looping;
+            self.kind = kind;
         } else {
             self.elapsed += dt.max(0.);
         }
         self.sample_time = sample_time;
         if self.elapsed < self.duration {
             let t = self.elapsed / self.duration;
+            let t = t * t * (3. - 2. * t);
             for (bone, from) in target.iter_mut().zip(&self.outgoing) {
                 *bone = if t == 0. { *from } else { from.blend(*bone, t) };
             }
@@ -89,18 +102,56 @@ mod tests {
             translation: Vec3::X,
             rotation: -q,
         };
-        b.update(Some("idle"), true, 0., 0., vec![start]);
-        assert_eq!(b.update(Some("walk"), true, 0., 0.02, vec![end])[0], start);
-        let mid = b.update(Some("walk"), true, 0.075, 0.075, vec![end])[0];
-        assert!(mid.rotation.abs_diff_eq(q, 1e-6));
-        assert_eq!(mid.translation, Vec3::X * 0.5);
-        assert_eq!(b.update(Some("roll"), false, 0., 0.02, vec![start])[0], mid);
-        let roll = b.update(Some("roll"), false, 0.04, 0.04, vec![start])[0];
-        assert_eq!(roll.translation, Vec3::X * 0.25);
-        assert_eq!(b.update(Some("idle"), true, 0., 0.02, vec![start])[0], roll);
+        b.update(Some("idle"), PoseKind::Loop, 0., 0., vec![start]);
         assert_eq!(
-            b.update(Some("idle"), true, 0.14, 0.14, vec![start])[0],
+            b.update(Some("walk"), PoseKind::Loop, 0., 0.02, vec![end])[0],
             start
         );
+        let mid = b.update(Some("walk"), PoseKind::Loop, 0.075, 0.075, vec![end])[0];
+        assert!(mid.rotation.abs_diff_eq(q, 1e-6));
+        assert_eq!(mid.translation, Vec3::X * 0.5);
+        assert_eq!(
+            b.update(Some("roll"), PoseKind::Action, 0., 0.02, vec![start])[0],
+            mid
+        );
+        let roll = b.update(Some("roll"), PoseKind::Action, 0.04, 0.04, vec![start])[0];
+        assert_eq!(roll.translation, Vec3::X * 0.25);
+        assert_eq!(
+            b.update(Some("idle"), PoseKind::Loop, 0., 0.02, vec![start])[0],
+            roll
+        );
+        assert_eq!(
+            b.update(Some("idle"), PoseKind::Loop, 0.16, 0.16, vec![start])[0],
+            start
+        );
+    }
+
+    #[test]
+    fn interrupted_combo_starts_from_the_displayed_pose() {
+        for (first, second, recovery) in [("R1_1", "R1_2", "Jog"), ("R2_1", "R2_2", "Idle")] {
+            let mut b = PoseBlender::default();
+            let at = |x| vec![LocalPose::at(Vec3::X * x)];
+            b.update(Some(first), PoseKind::Attack, 0.4, 0., at(0.));
+            assert_eq!(
+                b.update(Some(second), PoseKind::Attack, 0., 0.02, at(1.))[0],
+                at(0.)[0]
+            );
+            let mid = b.update(Some(second), PoseKind::Attack, 0.0375, 0.0375, at(1.))[0];
+            assert_eq!(mid.translation.x, 0.15625);
+            assert_eq!(
+                b.update(Some(first), PoseKind::Attack, 0., 0.02, at(2.))[0],
+                mid
+            );
+            let end = b.update(Some(first), PoseKind::Attack, 0.15, 0.15, at(2.))[0];
+            assert_eq!(end, at(2.)[0]);
+            assert_eq!(
+                b.update(Some(recovery), PoseKind::Loop, 0., 0.02, at(0.))[0],
+                end
+            );
+            assert_eq!(
+                b.update(Some(recovery), PoseKind::Loop, 0.08, 0.08, at(0.))[0],
+                at(1.)[0]
+            );
+        }
     }
 }

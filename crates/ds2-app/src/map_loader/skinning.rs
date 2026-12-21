@@ -10,10 +10,147 @@ pub(super) struct PartSkin {
 #[derive(Debug, Clone)]
 struct Twist {
     slot: usize,
-    driver: usize,
+    proximal: usize,
+    upper_arm: bool,
     distal: usize,
     pivot: Vec3,
     axis: Vec3,
+}
+
+/// Without the cloth simulation, the Imported cape's limb influences drag
+/// the fabric across the back during swings. Distribute torso motion from the
+/// upper spine to the hem so adjacent rows cannot follow opposing limbs.
+pub(super) fn bind_imported_cape(part: &mut Flver2) {
+    for i in 0..part.meshes.len() {
+        let mesh = &part.meshes[i];
+        if !part.materials.get(mesh.material_index).is_some_and(|m| {
+            m.name
+                .eq_ignore_ascii_case("BD_1100_M_2_Twoside_cloth_cape")
+        }) {
+            continue;
+        }
+        let find = |name| part.bones.iter().position(|b| b.matches_name(name));
+        let (Some(spine), Some(pelvis)) = (find("Spine1"), find("Pelvis")) else {
+            continue;
+        };
+        let top = part.compute_bind_pose_matrices()[spine].w_axis.y;
+        let hem = mesh
+            .vertices
+            .iter()
+            .map(|v| v.position.y)
+            .fold(top, f32::min);
+        if top <= hem {
+            continue;
+        }
+        let attachments: Vec<_> = part
+            .meshes
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .flat_map(|(_, m)| m.vertices.iter().map(|v| v.position))
+            .collect();
+        let mesh = &mut part.meshes[i];
+        let local = |global| {
+            mesh.bone_indices
+                .iter()
+                .position(|&i| i == global)
+                .and_then(|i| u16::try_from(i).ok())
+        };
+        let (Some(upper), Some(lower)) = (local(spine as i32), local(pelvis as i32)) else {
+            continue;
+        };
+        // Keep shared shoulder seams pinned. Diffuse their weights across
+        // adjacent triangles to avoid a hard boundary with the free fabric.
+        // UV splits duplicate vertices. Give both copies the same neighborhood.
+        let keys: Vec<_> = mesh
+            .vertices
+            .iter()
+            .map(|v| (v.position * 10000.).round().as_ivec3())
+            .collect();
+        let mut neighbors = std::collections::HashMap::new();
+        for face in &mesh.face_sets {
+            for &[a, b, c] in face.indices.as_chunks::<3>().0 {
+                for (x, y) in [(a, b), (b, c), (c, a)] {
+                    if let (Some(&a), Some(&b)) = (keys.get(x as usize), keys.get(y as usize)) {
+                        neighbors.entry(a).or_insert_with(Vec::new).push(y as usize);
+                        neighbors.entry(b).or_insert_with(Vec::new).push(x as usize);
+                    }
+                }
+            }
+        }
+        let mut free = Vec::new();
+        for (j, v) in mesh.vertices.iter_mut().enumerate() {
+            if attachments.iter().any(|p| p.abs_diff_eq(v.position, 1e-5)) {
+                continue;
+            }
+            let t = ((v.position.y - hem) / (top - hem)).clamp(0., 1.);
+            v.bone_indices = [upper, lower, 0, 0];
+            v.bone_weights = [t, 1. - t, 0., 0.];
+            if t > 0. && neighbors.contains_key(&keys[j]) {
+                free.push(j);
+            }
+        }
+        for _ in 0..12 {
+            let previous = mesh.vertices.clone();
+            for &j in &free {
+                let mut weights = std::collections::BTreeMap::new();
+                for &k in &neighbors[&keys[j]] {
+                    let v = previous[k];
+                    for (id, w) in v.bone_indices.into_iter().zip(v.bone_weights) {
+                        if w > 0. {
+                            *weights.entry(id).or_insert(0f32) += w;
+                        }
+                    }
+                }
+                let mut weights: Vec<_> = weights.into_iter().collect();
+                weights.sort_by(|a, b| b.1.total_cmp(&a.1));
+                weights.truncate(4);
+                let sum: f32 = weights.iter().map(|(_, w)| w).sum();
+                if sum > 0. {
+                    let v = &mut mesh.vertices[j];
+                    v.bone_weights = [0.; 4];
+                    for (k, (id, w)) in weights.into_iter().enumerate() {
+                        v.bone_indices[k] = id;
+                        v.bone_weights[k] = w / sum;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Coincident vertices on the Imported manchette's elbow use different
+/// weights across material boundaries. Match by global bone, since each
+/// submesh has its own compact palette.
+pub(super) fn weld_manchette_weights(part: &mut Flver2) {
+    let mut seams = std::collections::HashMap::new();
+    for mesh in &mut part.meshes {
+        if !part
+            .materials
+            .get(mesh.material_index)
+            .is_some_and(|m| m.name.to_ascii_lowercase().starts_with("am_1100_m"))
+        {
+            continue;
+        }
+        for i in 0..mesh.vertices.len() {
+            let v = &mesh.vertices[i];
+            let (ids, weights) = mesh.resolve_vertex_skinning(v);
+            let mut order = [0, 1, 2, 3];
+            order.sort_by_key(|&j| ids[j]);
+            let key = (
+                (v.position * 10000.).round().as_ivec3(),
+                order.map(|j| ids[j]),
+            );
+            let shared = seams
+                .entry(key)
+                .or_insert_with(|| order.map(|j| weights[j]));
+            if *shared != order.map(|j| weights[j]) {
+                for (j, w) in order.into_iter().zip(*shared) {
+                    mesh.vertices[i].bone_weights[j] = w;
+                }
+            }
+        }
+    }
 }
 
 impl PartSkin {
@@ -25,23 +162,32 @@ impl PartSkin {
             .iter()
             .enumerate()
             .filter_map(|(slot, b)| {
-                let end = match b.name.as_str() {
-                    "L_ForeTwist" => "L_Hand",
-                    "R_ForeTwist" => "R_Hand",
-                    "LUpArmTwist" => "L_Forearm",
-                    "RUpArmTwist" => "R_Forearm",
+                let (start, end, clavicle) = match b.name.as_str() {
+                    "L_ForeTwist" => ("L_Forearm", "L_Hand", None),
+                    "R_ForeTwist" => ("R_Forearm", "R_Hand", None),
+                    "LUpArmTwist" => ("L_UpperArm", "L_Forearm", Some("L_Clavicle")),
+                    "RUpArmTwist" => ("R_UpperArm", "R_Forearm", Some("R_Clavicle")),
                     _ => return None,
                 };
                 if rig.bone_names.iter().any(|n| b.matches_name(n)) {
                     return None;
                 }
-                let child = part.bones.iter().position(|bone| bone.matches_name(end))?;
-                let pivot = rest[slot].w_axis.truncate();
-                let axis = (rest[child].w_axis.truncate() - pivot).try_normalize()?;
+                // Helpers are siblings of their driven bones. Ancestor fallback
+                // would leave the sleeve behind when the shoulder or elbow bends.
+                let position = |name| {
+                    part.bones
+                        .iter()
+                        .position(|b| b.matches_name(name))
+                        .map(|i| rest[i].w_axis.truncate())
+                };
+                let driver = |name| rig.bone_names.iter().position(|n| n == name);
+                let pivot = position(start)?;
+                let axis = (position(end)? - pivot).try_normalize()?;
                 Some(Twist {
                     slot,
-                    driver: slots[slot]?,
-                    distal: slots[child]?,
+                    proximal: driver(clavicle.unwrap_or(start))?,
+                    distal: driver(if clavicle.is_some() { start } else { end })?,
+                    upper_arm: clavicle.is_some(),
                     pivot,
                     axis,
                 })
@@ -57,10 +203,12 @@ impl PartSkin {
             .map(|s| s.map_or(Mat4::IDENTITY, |i| delta[i]))
             .collect();
         for t in &self.twists {
-            let base = delta[t.driver];
-            // Relative rotation in bind space. Project away wrist/elbow flexion
+            let base = delta[if t.upper_arm { t.distal } else { t.proximal }];
+            result[t.slot] = base;
+            // Relative rotation in bind space. Project away wrist/shoulder flexion
             // before sharing half the axial rotation with the helper.
-            let relative = Quat::from_mat4(&base).inverse() * Quat::from_mat4(&delta[t.distal]);
+            let relative =
+                Quat::from_mat4(&delta[t.proximal]).inverse() * Quat::from_mat4(&delta[t.distal]);
             let axial = relative.xyz().dot(t.axis);
             if axial * axial + relative.w * relative.w < 1e-8 {
                 continue;
@@ -71,7 +219,7 @@ impl PartSkin {
             } else {
                 half
             };
-            let q = Quat::from_axis_angle(t.axis, angle);
+            let q = Quat::from_axis_angle(t.axis, if t.upper_arm { -angle } else { angle });
             result[t.slot] = base * Mat4::from_rotation_translation(q, t.pivot - q * t.pivot);
         }
         result
@@ -85,7 +233,8 @@ fn twist_shares_roll_without_bending_the_segment() {
         slots: vec![Some(0)],
         twists: vec![Twist {
             slot: 0,
-            driver: 0,
+            proximal: 0,
+            upper_arm: false,
             distal: 1,
             pivot,
             axis: Vec3::X,
@@ -102,4 +251,141 @@ fn twist_shares_roll_without_bending_the_segment() {
         (base * Mat4::from_rotation_x(0.5)).transform_vector3(Vec3::Y),
         1e-5
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ds2_formats::{FlverBone, FlverHeader, FlverMaterial, FlverMesh};
+    fn test_bone(name: &str, parent_index: i16, translation: Vec3) -> FlverBone {
+        FlverBone {
+            name: name.to_owned(),
+            parent_index,
+            child_index: -1,
+            next_sibling_index: -1,
+            prev_sibling_index: -1,
+            translation,
+            rotation: Vec3::ZERO,
+            scale: Vec3::ONE,
+        }
+    }
+    fn arm_part() -> Flver2 {
+        Flver2 {
+            header: FlverHeader {
+                big_endian: false,
+                version: 0x20010,
+                data_offset: 0,
+                data_size: 0,
+                dummy_count: 0,
+                material_count: 0,
+                bone_count: 9,
+                mesh_count: 0,
+                vertex_buffer_count: 0,
+                bounding_min: Vec3::NEG_ONE,
+                bounding_max: Vec3::ONE,
+            },
+            unicode: true,
+            dummies: vec![],
+            materials: vec![],
+            bones: vec![
+                test_bone("R_Clavicle", -1, Vec3::ZERO),
+                test_bone("R_UpperArm", 0, Vec3::Y),
+                test_bone("R_Forearm", 1, Vec3::X),
+                test_bone("R_Hand", 2, Vec3::X),
+                test_bone("RUpArmTwist", 0, Vec3::Y),
+                test_bone("R_ForeTwist", 1, Vec3::X),
+                test_bone("Pelvis", -1, Vec3::ZERO),
+                test_bone("L_Thigh", 6, Vec3::NEG_Y),
+                test_bone("Spine1", 6, Vec3::Y),
+            ],
+            meshes: vec![],
+        }
+    }
+
+    #[test]
+    fn sibling_helpers_follow_full_swing_and_half_roll() {
+        let part = arm_part();
+        let rig =
+            MorphemeRig::from_bone_names(part.bones[..4].iter().map(|b| b.name.clone()).collect());
+        let skin = PartSkin::new(&part, &rig);
+        assert_eq!(&skin.slots[4..6], &[Some(0), Some(1)]);
+        let clavicle = Mat4::from_rotation_y(0.7);
+        let swing = clavicle * Mat4::from_rotation_z(1.2);
+        let upper = swing * Mat4::from_rotation_x(-1.);
+        let fore = upper * Mat4::from_rotation_z(-1.4);
+        let hand = fore * Mat4::from_rotation_x(0.8);
+        let palette = skin.palette(&[clavicle, upper, fore, hand]);
+        for (slot, base, pivot, expected) in [
+            (4, upper, Vec3::Y, swing * Mat4::from_rotation_x(-0.5)),
+            (
+                5,
+                fore,
+                Vec3::Y + Vec3::X,
+                fore * Mat4::from_rotation_x(0.4),
+            ),
+        ] {
+            let helper = palette[slot];
+            for p in [pivot, pivot + Vec3::X] {
+                assert!(
+                    helper
+                        .transform_point3(p)
+                        .abs_diff_eq(base.transform_point3(p), 1e-5)
+                );
+            }
+            assert!(
+                helper
+                    .transform_vector3(Vec3::Y)
+                    .abs_diff_eq(expected.transform_vector3(Vec3::Y), 1e-5)
+            );
+        }
+    }
+
+    #[test]
+    fn cape_anchors_do_not_change_sleeve_slots() {
+        let mut part = arm_part();
+        for name in [
+            "BD_1100_M_2_Twoside_cloth_cape",
+            "BD_1100_M_1_Twoside_cloth_sode",
+        ] {
+            part.meshes.push(FlverMesh {
+                is_dynamic: true,
+                material_index: part.materials.len(),
+                default_bone_index: -1,
+                bone_indices: vec![4, 5, 6, 7, 8],
+                vertices: [0., 0.5, 1.]
+                    .map(|y| ds2_formats::FlverVertex {
+                        position: Vec3::Y * y
+                            + if part.meshes.is_empty() || y == 1. {
+                                Vec3::ZERO
+                            } else {
+                                Vec3::X
+                            },
+                        bone_weights: [1., 0., 0., 0.],
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                face_sets: vec![ds2_formats::FlverFaceSet {
+                    flags: 0,
+                    triangle_strip: false,
+                    cull_backfaces: false,
+                    indices: vec![0, 1, 2],
+                }],
+            });
+            part.materials.push(FlverMaterial {
+                name: name.into(),
+                mtd_path: String::new(),
+                flags: 0,
+                textures: vec![],
+            });
+        }
+        bind_imported_cape(&mut part);
+        let cape = &part.meshes[0];
+        assert_eq!(
+            cape.resolve_vertex_skinning(&cape.vertices[1]).0,
+            [4, 6, 0, 0]
+        );
+        assert_eq!(cape.vertices[2], part.meshes[1].vertices[2]);
+        assert_eq!(cape.vertices[1].bone_weights, [0.5, 0.5, 0., 0.]);
+        assert_eq!(part.meshes[1].bone_indices, [4, 5, 6, 7, 8]);
+    }
 }
