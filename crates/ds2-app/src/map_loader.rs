@@ -8,8 +8,8 @@ use anyhow::Context;
 use ds2_core::{AttackKind, CollisionWorld};
 use ds2_formats::{
     Bnd4Archive, Bxf4Archive, DUMMY_RIGHT_HAND_WEAPON, DdsImage, Flver2, HkxCollisionMesh,
-    MorphemeBundle, MorphemeRig, MsbFile, NsaAnimationClip, TpfPackage,
-    evaluate_morpheme_clip_on_flver, map_collision_archive_stem,
+    MorphemeBundle, MorphemeRig, MsbFile, NsaAnimationClip, TpfPackage, map_collision_archive_stem,
+    morpheme::LocalPose,
 };
 use ds2_mod::ModEngine;
 use ds2_render::SceneModelInput;
@@ -145,6 +145,8 @@ pub struct LoadedPlayerAssets {
     pub resolved_clips: ResolvedPlayerClips,
     pub bind_pose: Vec<Mat4>,
     pub inverse_bind: Vec<Mat4>,
+    rig_inverse_bind: Vec<Mat4>,
+    skeleton_slots: Vec<Option<usize>>,
     part_palette_indices: Vec<Vec<Option<usize>>>,
 }
 
@@ -196,6 +198,121 @@ fn write_player_clips(
             out,
             "clip_id={id} clip_name={name} duration_sec={duration:.6}"
         )?;
+    }
+    Ok(())
+}
+
+// The c0001 clips cover every channel except CharacterWorldSpaceTM. Ignore
+// unrelated or partial maps rather than silently assigning a limb twice.
+fn player_channel_map(bundle: &MorphemeBundle) -> Option<&[u16]> {
+    let rig = bundle.rigs.first()?;
+    let n = rig.bone_names.len();
+    let first = usize::from(rig.bone_names.first()? == "CharacterWorldSpaceTM");
+    bundle
+        .anim_to_rig_maps
+        .iter()
+        .find(|map| {
+            if map.len() != n - first {
+                return false;
+            }
+            let mut used = vec![false; n];
+            map.iter().all(|&r| {
+                let r = usize::from(r);
+                r >= first && r < n && !std::mem::replace(&mut used[r], true)
+            })
+        })
+        .map(Vec::as_slice)
+}
+
+/// Headless bind-space and animated-world comparison, without loading Majula or textures.
+pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
+    let bytes = vfs.read_decompressed(&VfsPath::parse(PLAYER_ANIBND)?)?;
+    let animations = Bnd4Archive::parse(&bytes)?;
+    let mut bundle = None;
+    let mut roll = None;
+    for entry in animations.entries() {
+        let file = entry
+            .name
+            .as_deref()
+            .or(entry.virtual_path.as_deref())
+            .unwrap_or_default()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if file == "c0001.nmb" {
+            bundle = Some(MorphemeBundle::parse_simple_bundle(
+                &animations.entry_bytes(entry.index)?,
+            )?);
+        } else if file.ends_with(".nsa")
+            && (entry.id == Some(CLIP_ID_FAST_ROLL)
+                || (roll.is_none() && file.starts_with("a00_12_0021")))
+        {
+            roll = Some(NsaAnimationClip::parse(
+                file,
+                &animations.entry_bytes(entry.index)?,
+            )?);
+        }
+    }
+    let bundle = bundle.context("missing c0001.nmb")?;
+    let rig = bundle.rigs.first().context("missing AnimRigDef")?;
+    let clip = roll.context("missing FastRoll")?;
+    let time = clip.duration * 0.5;
+    let pose = rig.sample_pose(player_channel_map(&bundle), &clip, time, false);
+    let bind = rig
+        .world(&rig.bind_locals)
+        .context("invalid AnimRigDef bind pose")?;
+    let animated = rig.world(&pose).context("invalid FastRoll pose")?;
+    println!(
+        "c0001 ({} bones) FastRoll {time:.3}s, FLVER Y-up metres, world quaternion xyzw",
+        bind.len()
+    );
+    for (index, names) in [
+        (3, &["L_Thigh", "L_Calf", "L_Foot"][..]),
+        (2, &["L_UpperArm", "L_Forearm"][..]),
+    ] {
+        let path = IMPORTED_SET_PARTS[index].2;
+        let bytes = vfs.read_decompressed(&VfsPath::parse(path)?)?;
+        let bnd = Bnd4Archive::parse(&bytes)?;
+        let entry = bnd
+            .entries()
+            .iter()
+            .find(|e| {
+                e.name
+                    .as_deref()
+                    .or(e.virtual_path.as_deref())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".flv"))
+            })
+            .with_context(|| format!("missing FLVER in {path}"))?;
+        let part = Flver2::parse(&bnd.entry_bytes(entry.index)?)?;
+        let rest = part.compute_bind_pose_matrices();
+        println!("{path} ({} bones)", rest.len());
+        for name in names {
+            let Some(f) = part.bones.iter().position(|b| b.matches_name(name)) else {
+                println!("{name} missing from FLVER");
+                continue;
+            };
+            let Some(r) = rig
+                .bone_names
+                .iter()
+                .position(|n| part.bones[f].matches_name(n))
+            else {
+                println!("{name} missing from AnimRigDef");
+                continue;
+            };
+            let delta = animated[r] * bind[r].inverse();
+            let (_, q, p) = animated[r].to_scale_rotation_translation();
+            let a = bind[r].w_axis.truncate();
+            let b = rest[f].w_axis.truncate();
+            println!(
+                "{name} bind rig {a:.4} part {b:.4} error {:.5}",
+                a.distance(b)
+            );
+            println!(
+                "  roll rig {p:.4} q {q:.4} part {:.4}",
+                delta.transform_point3(b)
+            );
+        }
     }
     Ok(())
 }
@@ -349,32 +466,30 @@ impl LoadedPlayerAssets {
         time_sec: f32,
         looping: bool,
     ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
-        let world_bones = if let Some(clip) = clip_name.and_then(|name| self.clips.get(name))
-            && let Some(rig) = &self.rig
-        {
-            evaluate_morpheme_clip_on_flver(
-                &self.skeleton,
-                rig,
-                self.anim_to_rig.as_deref(),
-                clip,
-                time_sec,
-                looping,
-            )
-        } else {
-            self.bind_pose.clone()
-        };
+        self.skin_pose(&self.sample_pose(clip_name, time_sec, looping))
+    }
 
-        let master_palette: Vec<_> = world_bones
+    pub fn sample_pose(&self, name: Option<&str>, seconds: f32, looping: bool) -> Vec<LocalPose> {
+        let Some(rig) = &self.rig else { return vec![] };
+        let Some(clip) = name.and_then(|n| self.clips.get(n)) else {
+            return rig.bind_locals.clone();
+        };
+        rig.sample_pose(self.anim_to_rig.as_deref(), clip, seconds, looping)
+    }
+
+    pub fn skin_pose(&self, pose: &[LocalPose]) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
+        let Some(delta) = self
+            .rig
+            .as_ref()
+            .and_then(|rig| rig.deltas(pose, &self.rig_inverse_bind))
+        else {
+            return self.evaluate_t_pose();
+        };
+        let world_bones: Vec<_> = self
+            .skeleton_slots
             .iter()
             .zip(&self.bind_pose)
-            .zip(&self.inverse_bind)
-            .map(|((&world, &bind), &inverse)| {
-                if world == bind {
-                    Mat4::IDENTITY
-                } else {
-                    world * inverse
-                }
-            })
+            .map(|(slot, &bind)| slot.map_or(bind, |i| delta[i] * bind))
             .collect();
         let palettes = self
             .part_palette_indices
@@ -382,7 +497,7 @@ impl LoadedPlayerAssets {
             .map(|slots| {
                 slots
                     .iter()
-                    .map(|slot| slot.map_or(Mat4::IDENTITY, |i| master_palette[i]))
+                    .map(|slot| slot.map_or(Mat4::IDENTITY, |i| delta[i]))
                     .collect()
             })
             .collect();
@@ -430,7 +545,6 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let skeleton = Flver2::parse(&chr_bnd.entry_bytes(flv_entry.index)?)
         .context("failed to parse c0001.flv")?;
     let bind_pose = skeleton.compute_bind_pose_matrices();
-    let inverse_bind = skeleton.compute_inverse_bind_pose_matrices();
 
     let mut textures = HashMap::new();
     let mut parts = Vec::new();
@@ -568,7 +682,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     );
                     rig = Some(first_rig.clone());
                 }
-                anim_to_rig = bundle.anim_to_rig_maps.first().cloned();
+                anim_to_rig = player_channel_map(&bundle).map(<[u16]>::to_vec);
             } else if lower.ends_with(".nsa")
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
             {
@@ -590,14 +704,22 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         }
     }
 
-    if rig.is_none() {
-        warn!("missing c0001 rig, retaining FLVER bind pose");
+    let rig_inverse_bind = rig
+        .as_ref()
+        .and_then(MorphemeRig::inverse_bind)
+        .unwrap_or_default();
+    if rig_inverse_bind.is_empty() {
+        warn!("missing or invalid c0001 rig bind pose, retaining FLVER bind pose");
     }
-    let part_palette_indices = parts
-        .iter()
-        .map(|(_, part)| part.master_palette_indices(&skeleton.bones))
-        .collect();
+    let slots = |part: &Flver2| {
+        rig.as_ref()
+            .map(|r| r.palette_indices(part))
+            .unwrap_or_default()
+    };
+    let skeleton_slots = slots(&skeleton);
+    let part_palette_indices = parts.iter().map(|(_, part)| slots(part)).collect();
     let mut assets = LoadedPlayerAssets {
+        skeleton_slots,
         part_palette_indices,
         skeleton,
         rig,
@@ -609,8 +731,9 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         clips,
         clips_by_id,
         resolved_clips: ResolvedPlayerClips::default(),
+        inverse_bind: bind_pose.iter().map(Mat4::inverse).collect(),
         bind_pose,
-        inverse_bind,
+        rig_inverse_bind,
     };
 
     let log_clip = |role: &str, found: Option<&str>| {
@@ -1000,6 +1123,20 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_map_skips_partial_duplicate_and_world_channels() {
+        let bundle = MorphemeBundle {
+            rigs: vec![MorphemeRig::from_bone_names(vec![
+                "CharacterWorldSpaceTM".into(),
+                "Root".into(),
+                "Hand".into(),
+            ])],
+            anim_to_rig_maps: vec![vec![1], vec![2, 2], vec![0, 1], vec![1, 3], vec![2, 1]],
+            ..Default::default()
+        };
+        assert_eq!(player_channel_map(&bundle), Some([2, 1].as_slice()));
+    }
 
     #[test]
     fn listing_reads_rig_and_only_matching_headers_from_vfs() {
