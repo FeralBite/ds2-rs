@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dcx::decompress_if_dcx;
 use crate::dds::DdsImage;
+use crate::flver::normalized_texture_stem;
 use crate::{BinaryCursor, FormatError};
 
 /// Parsed header of a `TPF` texture package (`.tpf`).
@@ -125,11 +126,15 @@ impl TpfPackage {
         Ok(Self { header, entries })
     }
 
-    /// Finds an entry by case-insensitive stem match.
+    /// Finds a unique entry using the same path and stem rules as FLVER slots.
     pub fn find_entry(&self, stem: &str) -> Option<&TpfTextureEntry> {
-        self.entries
+        let stem = normalized_texture_stem(stem)?;
+        let mut matches = self
+            .entries
             .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(stem))
+            .filter(|entry| normalized_texture_stem(&entry.name).as_ref() == Some(&stem));
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
     }
 }
 
@@ -184,7 +189,7 @@ mod tests {
         tpf.extend_from_slice(&dds);
 
         let wrapped = encode_dcx_dflt(&tpf);
-        let pkg = TpfPackage::parse(&wrapped).unwrap();
+        let mut pkg = TpfPackage::parse(&wrapped).unwrap();
         assert_eq!(pkg.entries.len(), 1);
         let entry = pkg.find_entry("M10_04_ROCK_02_D").unwrap();
         let parsed_dds = entry.parse_dds().unwrap();
@@ -195,5 +200,14 @@ mod tests {
             DdsPixelFormat::Bc1RgbaUnorm { srgb: false }
         );
         assert_eq!(parsed_dds.mips[0].data, bc1_payload);
+
+        pkg.entries[0].name = r"props\Shelf.01_D.DDS".into();
+        assert!(pkg.find_entry("shelf.01_d").is_some());
+        assert!(pkg.find_entry("props/SHELF.01_d.tga").is_some());
+        assert!(pkg.find_entry("shelf").is_none());
+        let mut duplicate = pkg.entries[0].clone();
+        duplicate.name = "shelf.01_d".into();
+        pkg.entries.push(duplicate);
+        assert!(pkg.find_entry("shelf.01_d").is_none());
     }
 }
