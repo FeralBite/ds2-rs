@@ -514,6 +514,14 @@ impl Flver2 {
     /// Parses a `FLVER2` (or `.flv.dcx` / `.flver.dcx`) container, unpacking all vertices,
     /// triangulating all face sets, and resolving material texture slots.
     pub fn parse(bytes: &[u8]) -> Result<Self, FormatError> {
+        Self::parse_with_layouts(bytes, |_| {})
+    }
+
+    /// Inspect each buffer layout while parsing, without retaining metadata on loaded models.
+    pub fn parse_with_layouts(
+        bytes: &[u8],
+        mut inspect: impl FnMut(&[FlverLayoutMember]),
+    ) -> Result<Self, FormatError> {
         let data = decompress_if_dcx(bytes)?;
         let header = FlverHeader::parse(&data)?;
         if !(0x20000..0x30000).contains(&header.version) {
@@ -754,6 +762,7 @@ impl Flver2 {
                     semantic_index,
                 });
             }
+            inspect(&members);
             layouts.push(members);
         }
 

@@ -653,9 +653,9 @@ impl PlayerCharacterController {
         self.spend_stamina(step.stamina_cost)?;
         self.state_machine.transition(next)?;
         self.state_machine.set_windows(CancelFrames {
-            combo: step.combo_cancel_frame,
-            dodge: step.roll_cancel_frame,
-            movement: step.move_cancel_frame,
+            combo: step.combo_cancel_frame.max(startup + active),
+            dodge: step.roll_cancel_frame.max(startup + active),
+            movement: step.move_cancel_frame.max(startup + active),
         });
         self.attack_kind = kind;
         self.attack_step = step;
@@ -1080,6 +1080,50 @@ mod tests {
     }
 
     #[test]
+    fn dagger_active_taps_wait_for_the_requested_window() {
+        for heavy in [false, true] {
+            for cmd in [Command::Light, Command::Heavy, Command::Roll] {
+                let (world, mut p) = grounded_player();
+                p.start_attack(heavy).unwrap();
+                let step = p.attack_step;
+                let cancel = if cmd == Command::Roll {
+                    step.roll_cancel_frame
+                } else {
+                    step.combo_cancel_frame
+                };
+                let tap = step.startup + step.active - 1;
+                assert!(cancel > tap);
+                for frame in 0..=cancel {
+                    p.step_frame(
+                        &world,
+                        &LocomotionInput {
+                            attack_pressed: frame == tap && cmd == Command::Light,
+                            heavy_attack_pressed: frame == tap && cmd == Command::Heavy,
+                            roll_pressed: frame == tap && cmd == Command::Roll,
+                            ..Default::default()
+                        },
+                    );
+                    if frame < cancel {
+                        assert!(matches!(p.playback_state, ActionState::Attack { .. }));
+                        assert_eq!(p.playback_state.current_frame(), frame);
+                    }
+                }
+                assert_eq!(p.playback_state.current_frame(), 0);
+                match cmd {
+                    Command::Roll => assert_eq!(p.gait, LocomotionGait::Roll),
+                    Command::Light => {
+                        assert_eq!(p.attack_kind, AttackKind::Light(usize::from(!heavy)))
+                    }
+                    Command::Heavy => {
+                        assert_eq!(p.attack_kind, AttackKind::Heavy(usize::from(heavy)))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn buffer_lasts_sixteen_ticks_including_press() {
         for lead in [15, 16] {
             let (world, mut p) = grounded_player();
@@ -1405,7 +1449,7 @@ mod tests {
         );
         assert!(heavy.stamina < light.stamina);
         assert!(heavy.heavy_attack && !light.heavy_attack);
-        for _ in 1..12 {
+        for _ in 1..light.attack_step.startup {
             light.step_frame(&world, &LocomotionInput::default());
             heavy.step_frame(&world, &LocomotionInput::default());
         }

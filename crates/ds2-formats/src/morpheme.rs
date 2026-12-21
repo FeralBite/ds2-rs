@@ -1227,6 +1227,26 @@ mod tests {
     }
 
     #[test]
+    fn calf_helpers_follow_the_same_side_calf_despite_thigh_parent() {
+        let rig = MorphemeRig::from_bone_names(
+            ["R_Calf", "L_Thigh", "R_Thigh", "L_Calf"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let mut part = test_master();
+        part.bones = vec![
+            test_bone("L_Thigh", -1, Vec3::ZERO),
+            test_bone("R_Thigh", -1, Vec3::ZERO),
+            test_bone("LCalfTwist", 0, Vec3::NEG_Y),
+            test_bone("RCalfTwist", 1, Vec3::NEG_Y),
+        ];
+        assert_eq!(
+            rig.palette_indices(&part),
+            [Some(1), Some(2), Some(3), Some(0)]
+        );
+    }
+
+    #[test]
     fn forearm_delta_preserves_part_axes_and_unmapped_twist() {
         let mut rig = MorphemeRig::from_bone_names(vec!["R_Forearm".into()]);
         rig.parent_indices = vec![-1];
