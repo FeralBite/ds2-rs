@@ -12,7 +12,7 @@ impl Default for BlendDurations {
     fn default() -> Self {
         Self {
             locomotion: 0.15,
-            action: 0.08,
+            action: 0.10,
             recovery: 0.14,
         }
     }
@@ -21,6 +21,7 @@ impl Default for BlendDurations {
 #[derive(Default)]
 pub struct PoseBlender {
     pub durations: BlendDurations,
+    action_nonce: u64,
     clip: Option<String>,
     looping: bool,
     sample_time: f32,
@@ -38,13 +39,33 @@ impl PoseBlender {
         looping: bool,
         sample_time: f32,
         dt: f32,
-        mut target: Vec<LocalPose>,
+        target: Vec<LocalPose>,
     ) -> &[LocalPose] {
-        let changed = self.clip.as_deref() != clip
+        self.evaluate(self.action_nonce, clip, looping, sample_time, dt, || target)
+    }
+
+    pub fn evaluate(
+        &mut self,
+        action_nonce: u64,
+        clip: Option<&str>,
+        looping: bool,
+        sample_time: f32,
+        dt: f32,
+        sample: impl FnOnce() -> Vec<LocalPose>,
+    ) -> &[LocalPose] {
+        let changed = self.action_nonce != action_nonce
+            || self.clip.as_deref() != clip
             || self.looping != looping
             || (!looping && sample_time < self.sample_time);
+        // Capture the last displayed pose, including any interrupted fade,
+        // before sampling the incoming action's first frame.
+        if changed {
+            self.outgoing = std::mem::take(&mut self.current);
+        }
+        let mut target = sample();
         if changed || self.current.len() != target.len() {
-            self.duration = if self.current.len() != target.len() {
+            self.action_nonce = action_nonce;
+            self.duration = if !changed || self.outgoing.len() != target.len() {
                 0.
             } else if !looping {
                 self.durations.action
@@ -53,7 +74,6 @@ impl PoseBlender {
             } else {
                 self.durations.locomotion
             };
-            self.outgoing = std::mem::take(&mut self.current);
             self.elapsed = 0.;
             self.clip = clip.map(str::to_owned);
             self.looping = looping;
@@ -63,6 +83,8 @@ impl PoseBlender {
         self.sample_time = sample_time;
         if self.elapsed < self.duration {
             let t = self.elapsed / self.duration;
+            // Ease the blend weight in and out without slowing either clip.
+            let t = t * t * (3. - 2. * t);
             for (bone, from) in target.iter_mut().zip(&self.outgoing) {
                 *bone = if t == 0. { *from } else { from.blend(*bone, t) };
             }
@@ -76,6 +98,27 @@ impl PoseBlender {
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn chained_swings_start_at_the_displayed_pose_even_with_shared_clips() {
+        for second in ["R1_2", "R1_1"] {
+            let mut b = PoseBlender::default();
+            let mut frame = |nonce, clip, time, dt, x| {
+                b.evaluate(nonce, Some(clip), false, time, dt, || {
+                    vec![LocalPose::at(Vec3::X * x)]
+                })[0]
+                    .translation
+                    .x
+            };
+            assert_eq!(frame(1, "R1_1", 0.6, 0., 4.), 4.);
+            assert_eq!(frame(2, second, 0., 0.016, 8.), 4.);
+            assert_eq!(frame(2, second, 0.05, 0.05, 8.), 6.);
+            // Same key and clock can recur when rendering skips simulation ticks.
+            assert_eq!(frame(3, "R1_1", 0.05, 0.016, 0.), 6.);
+            assert_eq!(frame(3, "R1_1", 0.10, 0.05, 0.), 3.);
+            assert_eq!(frame(3, "R1_1", 0.15, 0.05, 0.), 0.);
+        }
+    }
 
     #[test]
     fn opposite_sign_and_interrupted_fades_remain_continuous() {
@@ -95,7 +138,7 @@ mod tests {
         assert!(mid.rotation.abs_diff_eq(q, 1e-6));
         assert_eq!(mid.translation, Vec3::X * 0.5);
         assert_eq!(b.update(Some("roll"), false, 0., 0.02, vec![start])[0], mid);
-        let roll = b.update(Some("roll"), false, 0.04, 0.04, vec![start])[0];
+        let roll = b.update(Some("roll"), false, 0.05, 0.05, vec![start])[0];
         assert_eq!(roll.translation, Vec3::X * 0.25);
         assert_eq!(b.update(Some("idle"), true, 0., 0.02, vec![start])[0], roll);
         assert_eq!(

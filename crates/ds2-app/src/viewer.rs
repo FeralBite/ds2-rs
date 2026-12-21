@@ -358,13 +358,13 @@ impl ViewerApp {
                             (loop_clip, self.loop_anim_time_sec, true)
                         }
                     };
-                    let target = assets.sample_pose(clip_name, sample_time_sec, looping);
-                    let pose = self.blender.update(
+                    let pose = self.blender.evaluate(
+                        self.player.action_nonce,
                         clip_name,
                         looping,
                         sample_time_sec,
                         dt.clamp(0., 0.1),
-                        target,
+                        || assets.sample_pose(clip_name, sample_time_sec, looping),
                     );
                     assets.skin_pose(pose)
                 };

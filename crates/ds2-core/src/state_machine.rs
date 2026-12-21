@@ -114,6 +114,8 @@ pub(crate) struct CancelFrames {
 pub struct CharacterStateMachine {
     state: ActionState,
     #[serde(default)]
+    pub(crate) action_nonce: u64,
+    #[serde(default)]
     pending: Option<(Command, u32)>,
     #[serde(default)]
     windows: Option<CancelFrames>,
@@ -131,6 +133,7 @@ impl CharacterStateMachine {
     pub fn new() -> Self {
         Self {
             state: ActionState::Idle,
+            action_nonce: 0,
             pending: None,
             windows: None,
             cancel_start_override: None,
@@ -186,6 +189,11 @@ impl CharacterStateMachine {
         let forced = matches!(next, ActionState::Dead | ActionState::Stagger { .. });
         if !forced && !self.can_enter(next) {
             return Err(StateTransitionError::ActionLocked);
+        }
+        // Movement requests are repeated every tick. Each accepted timed
+        // action is a new instance, even for an identical combo step.
+        if self.state != next || !matches!(next, ActionState::Idle | ActionState::Locomotion) {
+            self.action_nonce += 1;
         }
         self.state = next;
         self.windows = None;
@@ -243,7 +251,8 @@ impl CharacterStateMachine {
         self.pending = self
             .pending
             .and_then(|(cmd, left)| (left > 1).then(|| (cmd, left - 1)));
-        self.state = match self.state {
+        let previous = self.state;
+        self.state = match previous {
             ActionState::Idle => ActionState::Idle,
             ActionState::Jump {
                 frame,
@@ -332,6 +341,9 @@ impl CharacterStateMachine {
             }
             ActionState::Dead => ActionState::Dead,
         };
+        if self.state == ActionState::Idle && previous != ActionState::Idle {
+            self.action_nonce += 1;
+        }
     }
 
     /// Returns `true` when the character currently has roll or backstep invulnerability frames.

@@ -1,6 +1,9 @@
 //! VFS map scene loader combining `.msb` placements, `.tpfbhd`/`.tpfbdt` textures, and
 //! `.mapbhd`/`.mapbdt` `FLVER2` models.
 
+mod audit;
+mod skinning;
+use skinning::PartBinding;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -147,7 +150,7 @@ pub struct LoadedPlayerAssets {
     pub inverse_bind: Vec<Mat4>,
     rig_inverse_bind: Vec<Mat4>,
     skeleton_slots: Vec<Option<usize>>,
-    part_palette_indices: Vec<Vec<Option<usize>>>,
+    part_bindings: Vec<PartBinding>,
 }
 
 const PLAYER_ANIBND: &str = "morpheme4/chr/c0001.anibnd.dcx";
@@ -230,6 +233,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     let animations = Bnd4Archive::parse(&bytes)?;
     let mut bundle = None;
     let mut roll = None;
+    let mut clips = Vec::new();
     for entry in animations.entries() {
         let file = entry
             .name
@@ -245,6 +249,13 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                 &animations.entry_bytes(entry.index)?,
             )?);
         } else if file.ends_with(".nsa")
+            && let Some(id @ (CLIP_ID_JOG | 389)) = entry.id
+        {
+            clips.push((
+                id,
+                NsaAnimationClip::parse(file, &animations.entry_bytes(entry.index)?)?,
+            ));
+        } else if file.ends_with(".nsa")
             && (entry.id == Some(CLIP_ID_FAST_ROLL)
                 || (roll.is_none() && file.starts_with("a00_12_0021")))
         {
@@ -256,18 +267,20 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     }
     let bundle = bundle.context("missing c0001.nmb")?;
     let rig = bundle.rigs.first().context("missing AnimRigDef")?;
+    anyhow::ensure!(clips.len() == 2, "missing Jog or R1_1");
     let clip = roll.context("missing FastRoll")?;
     let time = clip.duration * 0.5;
     let pose = rig.sample_pose(player_channel_map(&bundle), &clip, time, false);
     let bind = rig
         .world(&rig.bind_locals)
         .context("invalid AnimRigDef bind pose")?;
-    let animated = rig.world(&pose).context("invalid FastRoll pose")?;
+
     println!(
         "c0001 ({} bones) FastRoll {time:.3}s, FLVER Y-up metres, world quaternion xyzw",
         bind.len()
     );
     for (index, names) in [
+        (1, &[][..]),
         (3, &["L_Thigh", "L_Calf", "L_Foot"][..]),
         (
             2,
@@ -293,10 +306,21 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                     .is_some_and(|n| n.to_ascii_lowercase().ends_with(".flv"))
             })
             .with_context(|| format!("missing FLVER in {path}"))?;
-        let part = Flver2::parse(&bnd.entry_bytes(entry.index)?)?;
+        let mut part = Flver2::parse(&bnd.entry_bytes(entry.index)?)?;
+        if index == 1 {
+            skinning::taper_sleeves(&mut part);
+        }
         let rest = part.compute_bind_pose_matrices();
         println!("{path} ({} bones)", rest.len());
-        let slots = rig.palette_indices(&part);
+        let binding = PartBinding::new(rig, &part);
+        let slots = &binding.slots;
+        if index == 1 || index == 2 {
+            audit::report(&part, &binding, rig, player_channel_map(&bundle), &clips)?;
+        }
+        let palette = binding.palette(
+            &rig.deltas(&pose, &rig.inverse_bind().context("invalid rig")?)
+                .context("invalid FastRoll")?,
+        );
         if index == 2 {
             let mut min_det = 1f32;
             let forearm: Vec<_> = part
@@ -305,10 +329,6 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                 .map(|b| b.name.to_lowercase().contains("fore"))
                 .collect();
             let mut forearm_det = 1f32;
-            let palette: Vec<_> = slots
-                .iter()
-                .map(|s| s.map_or(Mat4::IDENTITY, |r| animated[r] * bind[r].inverse()))
-                .collect();
             let (mut min, mut max, mut invalid) = (1f32, 0f32, 0);
             for mesh in &part.meshes {
                 for v in &mesh.vertices {
@@ -342,7 +362,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                 "mesh.bone_indices remap invalid={invalid} weights min={min} max={max} linear_blend_min_det={min_det} forearm_linear_min_det={forearm_det}"
             );
         }
-        let mut remaining = if index == 2 { 38 } else { 3 };
+        let mut remaining = if index == 2 { 24 } else { 3 };
         for (f, bone) in part.bones.iter().enumerate() {
             let direct = rig.bone_names.iter().position(|n| bone.matches_name(n));
             if !names.iter().any(|n| bone.matches_name(n))
@@ -354,7 +374,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                 break;
             }
             remaining -= 1;
-            let skin = slots[f].map_or(Mat4::IDENTITY, |r| animated[r] * bind[r].inverse());
+            let skin = palette[f];
             let bind_skin = slots[f].map_or(Mat4::IDENTITY, |r| bind[r] * bind[r].inverse());
             let err = (bind_skin * rest[f] * rest[f].inverse() - Mat4::IDENTITY)
                 .to_cols_array()
@@ -511,14 +531,9 @@ impl LoadedPlayerAssets {
             .map(|(slot, &bind)| slot.map_or(bind, |i| delta[i] * bind))
             .collect();
         let palettes = self
-            .part_palette_indices
+            .part_bindings
             .iter()
-            .map(|slots| {
-                slots
-                    .iter()
-                    .map(|slot| slot.map_or(Mat4::IDENTITY, |i| delta[i]))
-                    .collect()
-            })
+            .map(|binding| binding.palette(&delta))
             .collect();
         let right_socket = self
             .skeleton
@@ -591,7 +606,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 let lower = entry_name.to_ascii_lowercase();
                 if lower.ends_with(".flv") || lower.ends_with(".flver") {
                     if let Ok(raw) = bnd.entry_bytes(entry.index)
-                        && let Ok(flver) = Flver2::parse(&raw)
+                        && let Ok(mut flver) = Flver2::parse(&raw)
                     {
                         info!(
                             set = "Imported Set",
@@ -603,6 +618,9 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                             meshes = flver.meshes.len(),
                             "loaded player part"
                         );
+                        if part_id == IMPORTED_SET_PARTS[1].1 {
+                            skinning::taper_sleeves(&mut flver);
+                        }
                         parts.push((entry_name.to_owned(), flver));
                         loaded_part_ids.push((label.to_owned(), part_id));
                     }
@@ -723,6 +741,16 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         }
     }
 
+    if let Some(hood) = loaded_part_ids
+        .iter()
+        .position(|(_, id)| *id == IMPORTED_SET_PARTS[0].1)
+        && let Some(tunic) = loaded_part_ids
+            .iter()
+            .position(|(_, id)| *id == IMPORTED_SET_PARTS[1].1)
+        && let Ok([(_, hood), (_, tunic)]) = parts.get_disjoint_mut([hood, tunic])
+    {
+        skinning::match_collar(hood, tunic);
+    }
     let rig_inverse_bind = rig
         .as_ref()
         .and_then(MorphemeRig::inverse_bind)
@@ -736,10 +764,13 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             .unwrap_or_default()
     };
     let skeleton_slots = slots(&skeleton);
-    let part_palette_indices = parts.iter().map(|(_, part)| slots(part)).collect();
+    let part_bindings = rig
+        .iter()
+        .flat_map(|r| parts.iter().map(move |(_, part)| PartBinding::new(r, part)))
+        .collect();
     let mut assets = LoadedPlayerAssets {
         skeleton_slots,
-        part_palette_indices,
+        part_bindings,
         skeleton,
         rig,
         anim_to_rig,

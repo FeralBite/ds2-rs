@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
              USAGE:\n  ds2-app [--map <map_id>] [--headless] [--t-pose]\n\n\
              OPTIONS:\n  --map <map_id>   Map ID to load (default: m10_04_00_00, Majula)\n  \
              --list-clips [substring]  List c0001 clip IDs, names and durations and exit\n  \
-             --dump-rig-debug Compare rig and part bind poses and FastRoll midpoint, then exit\n  \
+             --dump-rig-debug Audit Jog and R1_1 skinning and compare FastRoll bind transforms\n  \
              --headless       Load scene, render one offscreen validation frame, and exit\n  \
              --t-pose         Render player with identity skin matrices (bind-pose check)\n  \
              -h, --help       Print this help message"

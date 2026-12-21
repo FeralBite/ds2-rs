@@ -464,6 +464,8 @@ pub struct PlayerCharacterController {
     pub clip_frames: ActionClipFrames,
     /// State simulated this tick, before advancing the action clock.
     pub playback_state: ActionState,
+    /// Transition serial latched with playback_state before tick_frame.
+    pub action_nonce: u64,
     /// Latched on a successful attack transition for the entire clip.
     pub heavy_attack: bool,
     pub moveset: MovesetSpec,
@@ -510,6 +512,7 @@ impl PlayerCharacterController {
             capsule_half_height: CAPSULE_HALF_HEIGHT,
             clip_frames: ActionClipFrames::default(),
             playback_state: ActionState::Idle,
+            action_nonce: 0,
             heavy_attack: false,
             dodge: DodgeSprintInput::default(),
             sprint_retap_frames: 0,
@@ -1008,6 +1011,7 @@ impl PlayerCharacterController {
             self.jump_phase = phase;
         }
         self.playback_state = self.state_machine.state();
+        self.action_nonce = self.state_machine.action_nonce;
         self.state_machine.tick_frame();
     }
 }
@@ -1060,6 +1064,7 @@ mod tests {
                 vec![AttackKind::Light(1), AttackKind::Light(0)]
             };
             for kind in steps {
+                let nonce = player.action_nonce;
                 let cancel = player.attack_step.combo_cancel_frame;
                 for frame in 1..=cancel {
                     let input = if frame == cancel - 3 {
@@ -1069,6 +1074,7 @@ mod tests {
                     };
                     player.step_frame(&world, &input);
                     assert_eq!(player.playback_state.current_frame(), frame % cancel);
+                    assert_eq!(player.action_nonce, nonce + u64::from(frame == cancel));
                 }
                 assert_eq!(player.attack_kind, kind);
             }
