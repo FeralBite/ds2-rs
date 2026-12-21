@@ -34,15 +34,24 @@ pub struct MovesetSpec {
 
 impl Default for MovesetSpec {
     fn default() -> Self {
-        Self::straight_sword_1h()
+        Self::dagger_1h()
     }
 }
 
 impl MovesetSpec {
+    /// Temporary starter profile until WeaponParam supplies per-weapon windows.
+    pub fn dagger_1h() -> Self {
+        Self::one_handed(90, 120, 120)
+    }
+
     pub fn straight_sword_1h() -> Self {
+        Self::one_handed(34, 54, 34)
+    }
+
+    fn one_handed(light_frames: u32, heavy_frames: u32, dash_frames: u32) -> Self {
         let light = AttackStepSpec {
             stamina_cost: crate::DEFAULT_ATTACK_STAMINA_COST,
-            duration_frames: 34,
+            duration_frames: light_frames,
             startup: 12,
             active: 6,
             windup_turn_frames: 8,
@@ -53,7 +62,7 @@ impl MovesetSpec {
         };
         let heavy = AttackStepSpec {
             stamina_cost: 36.,
-            duration_frames: 54,
+            duration_frames: heavy_frames,
             startup: 22,
             active: 8,
             windup_turn_frames: 15,
@@ -87,11 +96,13 @@ impl MovesetSpec {
                 ..light
             },
             backstep_attack: AttackStepSpec {
+                duration_frames: dash_frames,
                 stamina_cost: 27.,
                 fallback_distance: 1.35,
                 ..light
             },
             running_attack: AttackStepSpec {
+                duration_frames: dash_frames,
                 stamina_cost: 30.,
                 fallback_distance: 1.65,
                 ..light

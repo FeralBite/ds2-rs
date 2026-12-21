@@ -545,6 +545,31 @@ mod tests {
     }
 
     #[test]
+    fn dual_quaternion_palette_preserves_radius_at_a_twisted_joint() {
+        let pivot = Vec3::Y;
+        let twist = Mat4::from_translation(pivot)
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            * Mat4::from_translation(-pivot);
+        let palette = BonePaletteUniform::from_matrices(&[
+            Mat4::IDENTITY,
+            twist,
+            Mat4::from_scale(Vec3::splat(2.)),
+        ]);
+        assert_eq!(palette.rigid[2], [[0.; 4]; 2]);
+        let blend = |i: usize| {
+            glam::Vec4::from_array(palette.rigid[0][i])
+                + glam::Vec4::from_array(palette.rigid[1][i])
+        };
+        let real = blend(0);
+        let q = glam::Quat::from_vec4(real.normalize());
+        let d = glam::Quat::from_vec4(blend(1) / real.length());
+        let offset = (d * q.conjugate()).xyz() * 2.;
+        assert!((q * pivot + offset).abs_diff_eq(pivot, 1e-5));
+        let radius = q * (pivot + Vec3::Y) + offset - pivot;
+        assert!(radius.abs_diff_eq((Vec3::Y + Vec3::Z).normalize(), 1e-5));
+    }
+
+    #[test]
     fn validates_skeletal_skinning_palette_and_weapon_socket_render_pass() {
         let palette = BonePaletteUniform::from_matrices(&[
             Mat4::IDENTITY,
@@ -552,7 +577,7 @@ mod tests {
         ]);
         assert_eq!(
             std::mem::size_of::<BonePaletteUniform>(),
-            MAX_SKIN_BONES * 64
+            MAX_SKIN_BONES * 96
         );
         assert_eq!(palette.bones[1][3][1], 2.0);
 

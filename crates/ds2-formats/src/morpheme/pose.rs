@@ -170,6 +170,11 @@ impl MorphemeRig {
             return None;
         }
         let mut world = self.world(locals)?;
+        // Avoid inverse roundoff on the exact reference pose, including inherited slots.
+        if locals == self.bind_locals {
+            world.fill(Mat4::IDENTITY);
+            return Some(world);
+        }
         for (m, inv) in world.iter_mut().zip(inverse) {
             *m *= *inv;
         }

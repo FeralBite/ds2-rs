@@ -226,12 +226,15 @@ impl CharacterStateMachine {
     }
 
     /// Record the first capsule touchdown. Falling off a ledge extends the jump lock.
-    pub(crate) fn land_jump(&mut self) {
+    pub(crate) fn land_jump(&mut self, landing_frames: u32) {
         if let ActionState::Jump {
-            frame, landed_at, ..
+            frame,
+            landed_at,
+            clip_frames,
         } = &mut self.state
         {
-            landed_at.get_or_insert(*frame);
+            let start = *landed_at.get_or_insert(*frame);
+            *clip_frames = (*clip_frames).max(start.saturating_add(landing_frames));
         }
     }
 
@@ -247,12 +250,8 @@ impl CharacterStateMachine {
                 clip_frames,
                 landed_at,
             } => {
-                const LANDING_RECOVERY: u32 = 15;
                 let next = frame.saturating_add(1);
-                if next >= clip_frames
-                    && landed_at
-                        .is_some_and(|landing| next > landing.saturating_add(LANDING_RECOVERY))
-                {
+                if next >= clip_frames && landed_at.is_some() {
                     self.cancel_start_override = None;
                     ActionState::Idle
                 } else {

@@ -77,7 +77,7 @@ impl DebugLineVertex {
 /// Default alpha-cutout threshold for `_alp` / `_edge` materials.
 pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
 
-/// Maximum number of bones uploaded per GPU skeletal skinning palette (`8192` bytes).
+/// Maximum number of bones uploaded per GPU skeletal skinning palette (`12288` bytes).
 pub const MAX_SKIN_BONES: usize = 128;
 
 /// Uniform buffer storing up to [`MAX_SKIN_BONES`] skinning matrices (`@group(2) @binding(0)`).
@@ -85,6 +85,8 @@ pub const MAX_SKIN_BONES: usize = 128;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct BonePaletteUniform {
     pub bones: [[[f32; 4]; 4]; MAX_SKIN_BONES],
+    // Real and dual xyzw. A zero real part selects matrix skinning for scaled poses.
+    pub rigid: [[[f32; 4]; 2]; MAX_SKIN_BONES],
 }
 
 impl Default for BonePaletteUniform {
@@ -98,6 +100,7 @@ impl BonePaletteUniform {
     pub fn identity() -> Self {
         Self {
             bones: [Mat4::IDENTITY.to_cols_array_2d(); MAX_SKIN_BONES],
+            rigid: [[[0., 0., 0., 1.], [0.; 4]]; MAX_SKIN_BONES],
         }
     }
 
@@ -105,8 +108,18 @@ impl BonePaletteUniform {
     /// slots with identity matrices.
     pub fn from_matrices(matrices: &[Mat4]) -> Self {
         let mut out = Self::identity();
-        for (dst, src) in out.bones.iter_mut().zip(matrices.iter()) {
-            *dst = src.to_cols_array_2d();
+        for (i, src) in matrices.iter().take(MAX_SKIN_BONES).enumerate() {
+            out.bones[i] = src.to_cols_array_2d();
+            let basis = Mat3::from_mat4(*src);
+            if basis.determinant() <= 0.
+                || !(basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 1e-4)
+            {
+                out.rigid[i] = [[0.; 4]; 2];
+                continue;
+            }
+            let q = glam::Quat::from_mat3(&basis).normalize();
+            let t = glam::Quat::from_vec4(src.w_axis.truncate().extend(0.));
+            out.rigid[i] = [q.to_array(), ((t * q) * 0.5).to_array()];
         }
         out
     }

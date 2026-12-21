@@ -269,7 +269,16 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     );
     for (index, names) in [
         (3, &["L_Thigh", "L_Calf", "L_Foot"][..]),
-        (2, &["L_UpperArm", "L_Forearm"][..]),
+        (
+            2,
+            &[
+                "L_UpperArm",
+                "L_Forearm",
+                "R_UpperArm",
+                "R_Forearm",
+                "R_Hand",
+            ][..],
+        ),
     ] {
         let path = IMPORTED_SET_PARTS[index].2;
         let bytes = vfs.read_decompressed(&VfsPath::parse(path)?)?;
@@ -287,127 +296,136 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
         let part = Flver2::parse(&bnd.entry_bytes(entry.index)?)?;
         let rest = part.compute_bind_pose_matrices();
         println!("{path} ({} bones)", rest.len());
-        for name in names {
-            let Some(f) = part.bones.iter().position(|b| b.matches_name(name)) else {
-                println!("{name} missing from FLVER");
-                continue;
-            };
-            let Some(r) = rig
-                .bone_names
+        let slots = rig.palette_indices(&part);
+        if index == 2 {
+            let mut min_det = 1f32;
+            let forearm: Vec<_> = part
+                .bones
                 .iter()
-                .position(|n| part.bones[f].matches_name(n))
-            else {
-                println!("{name} missing from AnimRigDef");
-                continue;
-            };
-            let delta = animated[r] * bind[r].inverse();
-            let (_, q, p) = animated[r].to_scale_rotation_translation();
-            let a = bind[r].w_axis.truncate();
-            let b = rest[f].w_axis.truncate();
+                .map(|b| b.name.to_lowercase().contains("fore"))
+                .collect();
+            let mut forearm_det = 1f32;
+            let palette: Vec<_> = slots
+                .iter()
+                .map(|s| s.map_or(Mat4::IDENTITY, |r| animated[r] * bind[r].inverse()))
+                .collect();
+            let (mut min, mut max, mut invalid) = (1f32, 0f32, 0);
+            for mesh in &part.meshes {
+                for v in &mesh.vertices {
+                    let (ids, w) = mesh.resolve_vertex_skinning(v);
+                    let mut blend = Mat4::ZERO;
+                    let mut on_arm = false;
+                    for (i, weight) in ids.into_iter().zip(w) {
+                        if let Some(m) = palette.get(i as usize) {
+                            blend += *m * weight;
+                            on_arm |= weight > 0. && forearm[i as usize];
+                        }
+                    }
+                    let det = blend.determinant();
+                    min_det = min_det.min(det);
+                    if on_arm {
+                        forearm_det = forearm_det.min(det);
+                    }
+                    if v.bone_weights.iter().any(|&w| !w.is_finite() || w < 0.) {
+                        invalid += 1;
+                    }
+                    min = w.into_iter().fold(min, f32::min);
+                    max = w.into_iter().fold(max, f32::max);
+                    if ids.iter().any(|&i| usize::from(i) >= rest.len())
+                        || (w.iter().sum::<f32>() - 1.).abs() > 1e-5
+                    {
+                        invalid += 1;
+                    }
+                }
+            }
             println!(
-                "{name} bind rig {a:.4} part {b:.4} error {:.5}",
-                a.distance(b)
+                "mesh.bone_indices remap invalid={invalid} weights min={min} max={max} linear_blend_min_det={min_det} forearm_linear_min_det={forearm_det}"
+            );
+        }
+        let mut remaining = if index == 2 { 38 } else { 3 };
+        for (f, bone) in part.bones.iter().enumerate() {
+            let direct = rig.bone_names.iter().position(|n| bone.matches_name(n));
+            if !names.iter().any(|n| bone.matches_name(n))
+                && !(index == 2 && (direct.is_none() || bone.name.to_lowercase().contains("twist")))
+            {
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            let skin = slots[f].map_or(Mat4::IDENTITY, |r| animated[r] * bind[r].inverse());
+            let bind_skin = slots[f].map_or(Mat4::IDENTITY, |r| bind[r] * bind[r].inverse());
+            let err = (bind_skin * rest[f] * rest[f].inverse() - Mat4::IDENTITY)
+                .to_cols_array()
+                .into_iter()
+                .map(f32::abs)
+                .fold(0., f32::max);
+            let detail = direct.map_or_else(
+                || format!("inherited={:?} bind_q_dot=n/a", slots[f]),
+                |r| {
+                    let (_, q, p) = bind[r].to_scale_rotation_translation();
+                    let (_, qf, pf) = rest[f].to_scale_rotation_translation();
+                    format!(
+                        "pos_err={:.5} bind_q_dot={:.5} roll={:.4}",
+                        p.distance(pf),
+                        q.dot(qf).abs(),
+                        skin.transform_point3(pf)
+                    )
+                },
             );
             println!(
-                "  roll rig {p:.4} q {q:.4} part {:.4}",
-                delta.transform_point3(b)
+                "{} {detail} skin_det={:.5} max_bind_err={err:.2e}",
+                bone.name,
+                skin.determinant()
             );
         }
     }
     Ok(())
 }
 
-// Prefer explicit weapon and attack names over unverified numeric IDs.
-fn find_attack_clip<'a>(names: impl Iterator<Item = &'a str>, heavy: bool) -> Option<&'a str> {
-    names
-        .filter_map(|key| {
-            let mut label = key;
-            if let Some((group, rest)) = key.split_once('_')
-                && group.len() == 3
-                && group.starts_with(['a', 'A'])
-            {
-                label = rest;
-                while let Some((digits, suffix)) = label.split_once('_')
-                    && digits.bytes().all(|b| b.is_ascii_digit())
-                {
-                    label = suffix;
-                }
-            }
-            let name: String = label
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-            if key.to_ascii_lowercase().starts_with("a20_01_0022")
-                || has(&[
-                    "fist",
-                    "caestus",
-                    "cestus",
-                    "claw",
-                    "knuckle",
-                    "jump",
-                    "roll",
-                    "dash",
-                    "running",
-                    "sprint",
-                    "backstep",
-                    "guard",
-                    "parry",
-                    "riposte",
-                    "critical",
-                    "backstab",
-                    "dual",
-                    "twohand",
-                    "2h",
-                    "left",
-                    "greatsword",
-                ])
-            {
-                return None;
-            }
-            let strong = has(&["heavy", "strong", "r2", "powerattack", "poweratk"]);
-            let light = has(&["light", "weak", "normal", "r1"]);
-            if strong != heavy || !has(&["attack", "atk", "r1", "r2"]) {
-                return None;
-            }
-            let weapon = if has(&["straightsword", "longsword", "shortsword"]) {
-                0
-            } else if has(&["unarmed", "barehand"]) {
-                1
-            } else if has(&["onehand", "1h", "sword"]) {
-                2
-            } else if key.to_ascii_lowercase().starts_with("a00_") {
-                3
-            } else {
-                return None;
-            };
-            Some((weapon, !strong && !light, key))
-        })
-        .min()
-        .map(|(_, _, key)| key)
-}
+const DAGGER_CLIPS: [(AttackKind, &str, &str, i32); 7] = [
+    (AttackKind::Light(0), "R1_1", "a21_01_0010_", 389),
+    (AttackKind::Light(1), "R1_2", "a21_01_0020_", 377),
+    (AttackKind::Heavy(0), "R2_1", "a21_01_0030_", 407),
+    (AttackKind::Heavy(1), "R2_2", "a21_01_0031_", 243),
+    (
+        AttackKind::RunningAttack,
+        "RunningAttack",
+        "a21_01_0210_",
+        500,
+    ),
+    (
+        AttackKind::BackstepAttack,
+        "BackstepAttack",
+        "a21_01_0210_",
+        500,
+    ),
+    (
+        AttackKind::RollingAttack,
+        "RollingAttack",
+        "a21_01_0220_",
+        484,
+    ),
+];
 
-// No verified jump ID. Prefer a running jump and break ties by archive name.
-fn find_jump_clip<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    names
-        .filter_map(|key| {
-            let name = key.to_ascii_lowercase();
-            if !name.starts_with("a00_")
-                || !name.contains("jump")
-                || [
-                    "attack", "atk", "land", "fist", "damage", "fall", "back", "end",
-                ]
-                .iter()
-                .any(|word| name.contains(word))
-            {
-                return None;
-            }
-            let running = name.contains("run") || name.contains("dash");
-            Some((!running, key))
+fn resolve_role<'a>(
+    clips: &'a HashMap<String, NsaAnimationClip>,
+    prefix: &str,
+    id: i32,
+    attack: bool,
+) -> Option<&'a str> {
+    clips
+        .iter()
+        .filter(|(name, c)| {
+            !attack || (c.duration >= 0.1 && !name.contains("_41_") && !name.contains("_43_"))
+        })
+        .filter_map(|(name, c)| {
+            let exact = name.starts_with(prefix);
+            (exact || c.clip_id == Some(id)).then_some((!exact, name.as_str()))
         })
         .min()
-        .map(|(_, key)| key)
+        .map(|(_, name)| name)
 }
 
 impl LoadedPlayerAssets {
@@ -424,6 +442,7 @@ impl LoadedPlayerAssets {
             fast_roll: frames(&clips.fast_roll),
             fat_roll: frames(&clips.fat_roll).or_else(|| frames(&clips.fast_roll)),
             backstep: frames(&clips.backstep),
+            landing: frames(&clips.landing),
             ..Default::default()
         }
     }
@@ -763,25 +782,13 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let resolve_and_log = |role: &str, id: i32, prefixes: &[&str]| {
         log_clip(role, assets.find_clip_by_id_or_prefixes(id, prefixes))
     };
-    let names = || assets.clips.keys().map(String::as_str);
-    let light = find_attack_clip(names(), false);
-    let heavy = find_attack_clip(names(), true);
-    // Semantic clip prefixes let authored animation packs replace individual steps.
     let mut attacks = HashMap::new();
-    for (kind, role, fallback) in [
-        (AttackKind::Light(0), "R1_1", light.or(heavy)),
-        (AttackKind::Light(1), "R1_2", light),
-        (AttackKind::Heavy(0), "R2_1", heavy.or(light)),
-        (AttackKind::Heavy(1), "R2_2", heavy),
-        (AttackKind::RollingAttack, "RollingAttack", light),
-        (AttackKind::BackstepAttack, "BackstepAttack", light),
-        (AttackKind::RunningAttack, "RunningAttack", light),
-    ] {
-        if let Some(name) = log_clip(role, assets.find_clip_by_prefixes(&[role]).or(fallback)) {
+    for (kind, role, prefix, id) in DAGGER_CLIPS {
+        if let Some(name) = log_clip(role, resolve_role(&assets.clips, prefix, id, true)) {
             attacks.insert(kind, name);
         }
     }
-    let named = |role: &str| assets.find_clip_by_prefixes(&[role]);
+    let named = |role, prefix, id| log_clip(role, resolve_role(&assets.clips, prefix, id, false));
     assets.resolved_clips = ResolvedPlayerClips {
         idle: resolve_and_log("Idle", CLIP_ID_IDLE, &["a00_00_0000"]),
         walk: resolve_and_log("Walk", CLIP_ID_WALK, &["a00_03_0010", "a00_03_5010"]),
@@ -795,14 +802,11 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             &["a00_11_0031", "a00_11_0051"],
         ),
         attacks,
-        jump: log_clip(
-            "JumpTakeoff",
-            named("JumpTakeoff").or_else(|| find_jump_clip(names())),
-        ),
-        fall: log_clip("FallLoop", named("FallLoop")),
-        landing: log_clip("RollLanding", named("RollLanding")),
-        walk_turn: log_clip("WalkTurn180", named("WalkTurn180")),
-        jog_turn: log_clip("JogTurn180", named("JogTurn180")),
+        jump: named("JumpTakeoff", "a00_13_0020_", 947),
+        fall: named("FallLoop", "a00_14_0010_", 637),
+        landing: named("RollLanding", "a00_14_0020_", 620),
+        walk_turn: named("WalkTurn180", "a00_03_0071_", 40),
+        jog_turn: named("JogTurn180", "a00_04_0071_", 39),
     };
 
     Ok(assets)
@@ -1174,45 +1178,23 @@ mod tests {
     }
 
     #[test]
-    fn attacks_are_distinct_and_exclude_fist_and_special_moves() {
-        let excluded = [
-            "a20_01_0022_OneHandAttack",
-            "a00_Bone_Fist_R1",
-            "a00_Fist_HeavyAttack",
-            "a00_JumpAttack",
-            "a00_Caestus_R2",
-            "a03_01_0021_2H_StraightSword_Attack",
-        ];
-        for heavy in [false, true] {
-            assert_eq!(find_attack_clip(excluded.into_iter(), heavy), None);
+    fn dagger_roles_prefer_prefix_and_reject_stance_fallbacks() {
+        let mut clips = HashMap::new();
+        for (_, _, prefix, id) in DAGGER_CLIPS {
+            let clip = |duration| {
+                NsaAnimationClip::from_synthetic_tracks("test", duration, 30., 0, vec![], vec![])
+                    .with_clip_id(id)
+            };
+            clips.clear();
+            for (name, duration) in [("a21_41_pose", 2.), ("a21_43_pose", 2.), ("short", 0.033)] {
+                clips.insert(name.to_owned(), clip(duration));
+            }
+            assert_eq!(resolve_role(&clips, prefix, id, true), None);
+            clips.insert("fallback".into(), clip(2.));
+            assert_eq!(resolve_role(&clips, prefix, id, true), Some("fallback"));
+            clips.insert(prefix.into(), clip(1.5).with_clip_id(-1));
+            assert_eq!(resolve_role(&clips, prefix, id, true), Some(prefix));
         }
-        let names = [
-            "a00_Unarmed_Attack",
-            "a01_OneHand_R2",
-            "a10_Straight_Sword_LightAttack",
-            "a10_StraightSword_StrongAtk",
-        ];
-        assert_eq!(find_attack_clip(names.into_iter(), false), Some(names[2]));
-        assert_eq!(
-            find_attack_clip(names.into_iter().rev(), true),
-            Some(names[3])
-        );
-        assert_eq!(
-            find_attack_clip(names[..2].iter().copied(), false),
-            Some(names[0])
-        );
-    }
-
-    #[test]
-    fn jump_selection_prefers_running_and_skips_attacks_and_landing() {
-        let unrelated = ["a00_JumpAttack", "a00_JumpLand", "a00_Idle"];
-        assert_eq!(find_jump_clip(unrelated.into_iter()), None);
-        let jumps = ["a00_Jump", "a00_RunJump", "a00_DashJump"];
-        assert_eq!(find_jump_clip(jumps.into_iter()), Some("a00_DashJump"));
-        assert_eq!(
-            find_jump_clip(jumps.into_iter().rev()),
-            Some("a00_DashJump")
-        );
     }
 
     #[test]
