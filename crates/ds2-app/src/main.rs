@@ -22,6 +22,7 @@ fn main() -> anyhow::Result<()> {
              USAGE:\n  ds2-app [--map <map_id>] [--headless] [--t-pose]\n\n\
              OPTIONS:\n  --map <map_id>   Map ID to load (default: m10_04_00_00, Majula)\n  \
              --list-clips [substring]  List c0001 clip IDs, names and durations and exit\n  \
+             --dump-rig-debug Compare rig and part bind poses and FastRoll midpoint, then exit\n  \
              --headless       Load scene, render one offscreen validation frame, and exit\n  \
              --t-pose         Render player with identity skin matrices (bind-pose check)\n  \
              -h, --help       Print this help message"
@@ -30,11 +31,17 @@ fn main() -> anyhow::Result<()> {
     }
 
     let game_root = resolve_game_dir(std::env::var_os(DS2_GAME_DIR_ENV))?;
-    if let Some(filter) = &cli.list_clips {
+    if cli.dump_rig_debug || cli.list_clips.is_some() {
         let mut vfs = ds2_vfs::VirtualFileSystem::new();
         vfs.mount_game_dir(&game_root)?;
         vfs.mount_mods_dir(game_root.join("mods"))?;
-        return ds2_app::map_loader::list_player_clips(&vfs, filter);
+        if cli.dump_rig_debug {
+            return ds2_app::map_loader::dump_rig_debug(&vfs);
+        }
+        return ds2_app::map_loader::list_player_clips(
+            &vfs,
+            cli.list_clips.as_deref().unwrap_or_default(),
+        );
     }
     let (vfs, _mods) = mount_vfs_with_mods(&game_root)?;
     let scene = load_map_scene(&vfs, &cli.map_id)?;

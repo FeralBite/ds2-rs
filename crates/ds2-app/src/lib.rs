@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod map_loader;
+pub mod pose;
 pub mod viewer;
 
 use std::ffi::OsString;
@@ -34,6 +35,7 @@ pub struct CliArgs {
     pub map_id: String,
     pub headless: bool,
     pub t_pose: bool,
+    pub dump_rig_debug: bool,
     pub list_clips: Option<String>,
     pub show_help: bool,
 }
@@ -44,13 +46,14 @@ impl Default for CliArgs {
             map_id: DEFAULT_MAP_ID.to_owned(),
             headless: false,
             t_pose: false,
+            dump_rig_debug: false,
             list_clips: None,
             show_help: false,
         }
     }
 }
 
-/// Parses `--list-clips [substring]`, `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, and `--help`/`-h`.
+/// Parses `--dump-rig-debug`, `--list-clips [substring]`, `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, and `--help`/`-h`.
 pub fn parse_cli_args<I, S>(args: I) -> anyhow::Result<CliArgs>
 where
     I: IntoIterator<Item = S>,
@@ -66,6 +69,8 @@ where
             parsed.headless = true;
         } else if s == "--t-pose" {
             parsed.t_pose = true;
+        } else if s == "--dump-rig-debug" {
+            parsed.dump_rig_debug = true;
         } else if s == "--list-clips" {
             parsed.list_clips = Some(
                 iter.next_if(|v| !v.as_ref().starts_with('-'))
@@ -209,6 +214,7 @@ mod tests {
 
     #[test]
     fn list_clips_accepts_optional_filter_and_leaves_flags_alone() {
+        assert!(parse_cli_args(["--dump-rig-debug"]).unwrap().dump_rig_debug);
         let all = parse_cli_args(["--list-clips", "--headless"]).unwrap();
         assert!(all.headless);
         assert_eq!(all.list_clips.as_deref(), Some(""));

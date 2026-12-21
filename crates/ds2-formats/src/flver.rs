@@ -331,7 +331,7 @@ pub struct FlverBone {
 }
 
 impl FlverBone {
-    pub(crate) fn matches_name(&self, name: &str) -> bool {
+    pub fn matches_name(&self, name: &str) -> bool {
         fn key(s: &str) -> impl Iterator<Item = u8> + '_ {
             s.bytes()
                 .filter(|c| !c.is_ascii_whitespace() && !matches!(c, b'_' | b'-' | 0))
@@ -1037,11 +1037,15 @@ impl Flver2 {
     /// equals A * B^-1. Inheriting the parent palette preserves L exactly,
     /// including when the part omits ancestors or has a different bind pivot.
     pub fn master_palette_indices(&self, master_bones: &[FlverBone]) -> Vec<Option<usize>> {
-        let mapped: Vec<_> = self
-            .bones
-            .iter()
-            .map(|bone| master_bones.iter().position(|b| b.matches_name(&bone.name)))
-            .collect();
+        self.palette_indices(|bone| master_bones.iter().position(|b| b.matches_name(&bone.name)))
+    }
+
+    /// Resolve each slot directly against a rig, inheriting the nearest mapped ancestor.
+    pub fn palette_indices(
+        &self,
+        lookup: impl Fn(&FlverBone) -> Option<usize>,
+    ) -> Vec<Option<usize>> {
+        let mapped: Vec<_> = self.bones.iter().map(lookup).collect();
         (0..self.bones.len())
             .map(|mut i| {
                 // Bound the walk even for malformed cyclic hierarchies.

@@ -56,6 +56,7 @@ struct ViewerApp {
     player: PlayerCharacterController,
     sim_accumulator: f32,
     active_loop_clip: Option<String>,
+    blender: crate::pose::PoseBlender,
     loop_anim_time_sec: f32,
     queued: LocomotionInput,
     space_held: bool,
@@ -102,6 +103,7 @@ impl ViewerApp {
             player,
             sim_accumulator: 0.0,
             active_loop_clip: None,
+            blender: Default::default(),
             loop_anim_time_sec: 0.0,
             queued: LocomotionInput::default(),
             space_held: false,
@@ -346,7 +348,15 @@ impl ViewerApp {
                             (loop_clip, self.loop_anim_time_sec, true)
                         }
                     };
-                    assets.evaluate_pose_mode(clip_name, sample_time_sec, looping)
+                    let target = assets.sample_pose(clip_name, sample_time_sec, looping);
+                    let pose = self.blender.update(
+                        clip_name,
+                        looping,
+                        sample_time_sec,
+                        dt.clamp(0., 0.1),
+                        target,
+                    );
+                    assets.skin_pose(pose)
                 };
                 let palette_refs: Vec<&[Mat4]> = palettes.iter().map(Vec::as_slice).collect();
                 let mut attached_worlds = Vec::new();
@@ -553,6 +563,7 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::KeyT if pressed && !event.repeat => {
                             self.t_pose_enabled = !self.t_pose_enabled;
+                            self.blender = Default::default();
                             info!(
                                 t_pose = self.t_pose_enabled,
                                 "toggled T-pose bind-pose check"
