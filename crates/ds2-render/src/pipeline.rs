@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use ds2_formats::{
-    DdsImage, DdsPixelFormat, Flver2, FlverMaterial, flver::normalized_texture_stem,
+    DdsImage, DdsPixelFormat, Flver2, FlverMaterial, flver::normalized_diffuse_stem,
 };
 use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -1356,23 +1356,7 @@ fn get_or_create_material_bg(
     if let Some(&existing) = mat_bg_cache.get(&key) {
         return existing;
     }
-    let mat_uniform = MaterialUniform {
-        alpha_cutoff: if key.mode == AlphaMode::Cutout {
-            DEFAULT_ALPHA_CUTOFF
-        } else {
-            0.0
-        },
-        splat: key.secondary.is_some() as u32,
-        blended: (key.mode == AlphaMode::Blend) as u32,
-        _pad: 0,
-        scales: [
-            key.primary.scale.map(f32::from_bits),
-            key.secondary
-                .unwrap_or(key.primary)
-                .scale
-                .map(f32::from_bits),
-        ],
-    };
+    let mat_uniform = key.uniform();
     let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("ds2-material-uniform"),
         contents: bytemuck::bytes_of(&mat_uniform),
@@ -1458,10 +1442,32 @@ struct MaterialKey {
     mode: AlphaMode,
 }
 
+impl MaterialKey {
+    fn uniform(self) -> MaterialUniform {
+        MaterialUniform {
+            alpha_cutoff: if self.mode == AlphaMode::Cutout {
+                DEFAULT_ALPHA_CUTOFF
+            } else {
+                0.0
+            },
+            splat: self.secondary.is_some() as u32,
+            blended: (self.mode == AlphaMode::Blend) as u32,
+            _pad: 0,
+            scales: [
+                self.primary.scale.map(f32::from_bits),
+                self.secondary
+                    .unwrap_or(self.primary)
+                    .scale
+                    .map(f32::from_bits),
+            ],
+        }
+    }
+}
+
 fn armor_part(path: &str) -> Option<&'static str> {
     path.rsplit(['/', '\\']).find_map(|segment| {
         let prefix = segment.split(['_', '.']).next()?;
-        ["hd", "bd", "am", "lg"]
+        ["hd", "bd", "am", "lg", "fg"]
             .into_iter()
             .find(|p| prefix.eq_ignore_ascii_case(p))
     })
@@ -1482,10 +1488,14 @@ impl<'a> TextureIndex<'a> {
     fn new(textures: &'a HashMap<String, DdsImage>, player: bool) -> Self {
         let mut entries = HashMap::new();
         for (path, dds) in textures {
-            let Some(stem) = normalized_texture_stem(path) else {
+            let Some(stem) = normalized_diffuse_stem(path) else {
                 continue;
             };
-            let part = if player { armor_part(path) } else { None };
+            let part = if player {
+                armor_part(path.trim())
+            } else {
+                None
+            };
             entries
                 .entry((part, stem))
                 .and_modify(|e| *e = None)
@@ -1578,6 +1588,8 @@ mod tests {
             "hd_1010/cloth.dds",
             "BD_1010\\CLOTH.DDS",
             "am_1010_d",
+            "fg_1001_m.tpf/Cloth.dds",
+            "lg_1100_m.tpf/cloth.dds",
             "Candle_N",
             "candle_s",
             "props/CANDLE_D.dds",
@@ -1586,6 +1598,8 @@ mod tests {
         .into();
         let mut index = TextureIndex::new(&sources, true);
         for (label, path) in [
+            ("FG_1001_m.flv", "fg_1001_m.tpf/Cloth.dds"),
+            ("lg_1100_m.flv", "lg_1100_m.tpf/cloth.dds"),
             ("HD_1010_m.flv", "hd_1010/cloth.dds"),
             ("bd_1010_m.flv", "BD_1010\\CLOTH.DDS"),
         ] {
@@ -1595,18 +1609,21 @@ mod tests {
         assert!(index.resolve("am_1010_m.flv", "cloth".into()).is_none());
         assert!(index.resolve("lg_1010_m.flv", "am_1010_d".into()).is_none());
         let mut map = TextureIndex::new(&sources, false);
-        assert!(map.resolve("prop", "candle".into()).is_none());
+        for miss in ["candle", "candle_n", "candle_s", "cloth", "missing"] {
+            assert!(map.resolve("prop", miss.into()).is_none());
+        }
         assert!(map.resolve("prop", "candle_d".into()).is_some());
     }
 
     #[test]
     fn flattened_stem_requires_a_unique_armor_owner() {
         let map = crate::tests::synthetic_map();
-        let parts = ["hd_1010_m.flv", "bd_1010_m.flv"].map(|name| SkinnedMeshInput {
-            name,
-            flver: &map,
-            skin_matrices: &[],
-        });
+        let parts =
+            ["hd_1010_m.flv", "fg_1001_m.flv", "bd_1010_m.flv"].map(|name| SkinnedMeshInput {
+                name,
+                flver: &map,
+                skin_matrices: &[],
+            });
         let sources = HashMap::from([("Test_Diff.dds".into(), synthetic_bc1_dds_4x4())]);
         let mut unique = TextureIndex::new(&sources, true);
         unique.scope_armor(&parts[..1]);
@@ -1615,6 +1632,60 @@ mod tests {
         ambiguous.scope_armor(&parts);
         for part in parts {
             assert!(ambiguous.resolve(part.name, "test_diff".into()).is_none());
+        }
+    }
+
+    #[test]
+    fn uploaded_materials_enable_splat_only_for_two_resolved_static_layers() {
+        let renderer = Renderer::new_headless(true).unwrap();
+        let pipeline = ScenePipeline::new(&renderer, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut map = crate::tests::synthetic_map();
+        let mut second = map.materials[0].textures[0].clone();
+        second.slot_type = "g_DiffuseTexture2".into();
+        second.path = "Ring.02_D.tga".into();
+        second.scale = glam::Vec2::new(2.0, 3.0);
+        map.materials[0].textures.push(second);
+        map.materials[1].mtd_path = "Sky_Cloud_Alp.mtd".into();
+        map.materials[1].textures = vec![map.materials[0].textures[0].clone()];
+
+        for (skinned, has_ring) in [(false, true), (false, false), (true, true)] {
+            let mut sources = HashMap::from([("TEST_DIFF.dds".into(), synthetic_bc1_dds_4x4())]);
+            if has_ring {
+                sources.insert("terrain/ring.02_d".into(), synthetic_bc1_dds_4x4());
+            }
+            let mut cache = HashMap::new();
+            let mut gpu = vec![create_fallback_white_texture(&renderer)];
+            let subs = upload_flver_submeshes(
+                &renderer,
+                &pipeline,
+                "model",
+                &map,
+                skinned,
+                &mut TextureIndex::new(&sources, false),
+                &mut gpu,
+                &mut vec![],
+                &mut cache,
+            )
+            .unwrap();
+            let uniform = |sub: &GpuSubmesh| {
+                let (key, _) = cache
+                    .iter()
+                    .find(|(_, idx)| **idx == sub.material_bg_idx)
+                    .unwrap();
+                assert_ne!(key.primary.index, 0);
+                key.uniform()
+            };
+            assert!(!subs[0].blended);
+            let ground = uniform(&subs[0]);
+            assert_eq!(ground.splat, u32::from(!skinned && has_ring));
+            if ground.splat != 0 {
+                assert_eq!(ground.scales, [[1.0, 1.0], [2.0, 3.0]]);
+            }
+            assert!(subs[1].blended);
+            let cloud = uniform(&subs[1]);
+            assert_eq!(cloud.blended, 1);
+            assert_eq!(cloud.alpha_cutoff, 0.0);
+            assert_eq!(cloud.splat, 0);
         }
     }
 

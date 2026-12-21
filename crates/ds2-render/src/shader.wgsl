@@ -121,9 +121,13 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     var texel = textureSample(diffuse_tex, diffuse_sampler, in.uv0 * material.scale);
+    // Vertex alpha is either the terrain weight or the translucent opacity.
+    let vertex_alpha = clamp(in.color.a, 0.0, 1.0);
+    var opacity = vertex_alpha;
     if (material.splat != 0u) {
         let second = textureSample(diffuse_tex2, diffuse_sampler, in.uv0 * material.scale2);
-        texel = mix(texel, second, clamp(in.color.a, 0.0, 1.0));
+        texel = mix(texel, second, vertex_alpha);
+        opacity = 1.0;
     }
     if (material.alpha_cutoff > 0.0 && texel.a < material.alpha_cutoff) {
         discard;
@@ -134,6 +138,5 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let ndotl = max(dot(n, sun_dir), 0.0);
     let hemi = mix(lighting.ground_ambient.rgb, lighting.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let lit = texel.rgb * in.color.rgb * (hemi + lighting.sun_color.rgb * lighting.sun_color.w * ndotl);
-    let opacity = select(1.0, texel.a * select(in.color.a, 1.0, material.splat != 0u), material.blended != 0u);
-    return vec4<f32>(lit, opacity);
+    return vec4<f32>(lit, select(1.0, texel.a * opacity, material.blended != 0u));
 }
