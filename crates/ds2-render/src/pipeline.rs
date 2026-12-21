@@ -745,6 +745,7 @@ struct GpuModel {
 }
 
 struct GpuSkinnedPart {
+    palette_index: usize,
     submeshes: Vec<GpuSubmesh>,
     bone_buffer: wgpu::Buffer,
     bone_bind_group: wgpu::BindGroup,
@@ -887,7 +888,7 @@ impl GpuScene {
         });
 
         let mut parts = Vec::with_capacity(parts_input.len());
-        for part in parts_input {
+        for (palette_index, part) in parts_input.iter().enumerate() {
             let submeshes = upload_flver_submeshes(
                 renderer,
                 &self.pipeline,
@@ -917,6 +918,7 @@ impl GpuScene {
                 }],
             });
             parts.push(GpuSkinnedPart {
+                palette_index,
                 submeshes,
                 bone_buffer,
                 bone_bind_group,
@@ -975,7 +977,12 @@ impl GpuScene {
         renderer
             .queue()
             .write_buffer(&actor.instance_buffer, 0, bytemuck::bytes_of(&char_inst));
-        for (part, mats) in actor.parts.iter().zip(part_palettes.iter()) {
+        // Upload skips empty parts, but the CPU palettes retain the original order.
+        for part in &actor.parts {
+            let mats = part_palettes
+                .get(part.palette_index)
+                .copied()
+                .unwrap_or_default();
             let palette = BonePaletteUniform::from_matrices(mats);
             renderer
                 .queue()
@@ -1581,6 +1588,33 @@ impl<'a> TextureIndex<'a> {
 mod tests {
     use super::*;
     use crate::tests::synthetic_bc1_dds_4x4;
+
+    #[test]
+    fn skipped_part_does_not_shift_bone_uniforms() {
+        let renderer = Renderer::new_headless(true).unwrap();
+        let textures = HashMap::new();
+        let mut scene = GpuScene::upload(
+            &renderer,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &textures,
+            &[],
+        )
+        .unwrap();
+        let body = crate::tests::synthetic_map();
+        let mut empty = body.clone();
+        empty.meshes.clear();
+        let parts = [("empty", &empty), ("body", &body)].map(|(name, flver)| SkinnedMeshInput {
+            name,
+            flver,
+            skin_matrices: &[],
+        });
+        scene
+            .set_player_actor(&renderer, &textures, Mat4::IDENTITY, &parts, &[])
+            .unwrap();
+        let uploaded = &scene.player_actor.as_ref().unwrap().parts;
+        assert_eq!(uploaded.len(), 1);
+        assert_eq!(uploaded[0].palette_index, 1);
+    }
 
     #[test]
     fn texture_index_scopes_armor_and_requires_exact_stems() {

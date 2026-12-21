@@ -356,39 +356,28 @@ pub fn evaluate_morpheme_clip_on_flver(
     looping: bool,
 ) -> Vec<Mat4> {
     let mut locals: Vec<Mat4> = flver.bones.iter().map(FlverBone::local_matrix).collect();
+    let time = clip.resolve_sample_time(time_sec, looping);
     for track in &clip.tracks {
         let Some(bone_name) =
             rig.channel_bone_name(anim_to_rig, track.bone_index, clip.rig_bone_count)
         else {
             continue;
         };
-        let Some(flver_idx) = flver
-            .bones
-            .iter()
-            .position(|b| b.name == bone_name)
-            .or_else(|| {
-                flver
-                    .bones
-                    .iter()
-                    .position(|b| b.name.eq_ignore_ascii_case(bone_name))
-            })
-        else {
-            continue;
-        };
-        let Some((pos, rot)) = clip.sample_bone_local_mode(track.bone_index, time_sec, looping)
-        else {
+        let Some(flver_idx) = flver.bones.iter().position(|b| b.matches_name(bone_name)) else {
             continue;
         };
         let bone = &flver.bones[flver_idx];
-        let final_pos = if track.translations.is_empty() {
+        let pos = sample_vec3_track(&track.translations, clip.duration, time);
+        let rot = sample_quat_track(&track.rotations, clip.duration, time);
+        let final_pos = if track.translations.is_empty() || !pos.is_finite() {
             bone.translation
         } else {
             pos
         };
-        let final_rot = if track.rotations.is_empty() {
+        let final_rot = if track.rotations.is_empty() || !rot.is_finite() {
             bone.local_rotation_quat()
         } else {
-            rot
+            rot.normalize()
         };
         locals[flver_idx] = Mat4::from_scale_rotation_translation(bone.scale, final_rot, final_pos);
     }
@@ -489,7 +478,10 @@ impl NsaAnimationClip {
         let pos_qsets_ptr = read_u64_le(&data, 0x80) as usize;
         let rot_qsets_ptr = read_u64_le(&data, 0x88) as usize;
         let static_sec_ptr = read_u64_le(&data, 0x90) as usize;
-        let sec_ptrs_ptr = read_u64_le(&data, 0xB0) as usize;
+        let sec_ptrs_ptr = match read_u64_le(&data, 0xB0) {
+            0 => read_u64_le(&data, 0x98) as usize,
+            ptr => ptr as usize,
+        };
         let traj_ptr = read_u64_le(&data, 0xB8) as usize;
 
         let pos_qsets = read_qsets(&data, pos_qsets_ptr, num_pos_qsets);
@@ -1069,27 +1061,23 @@ mod tests {
         let (_, b2_q) = clip.sample_bone_local(2, 0.5).unwrap();
         assert!((b2_q.w.abs() - 1.0).abs() < 1e-4);
 
+        // Exercise the spec's +0x98 section table and a non-identity TQA
+        // residual on Morpheme Y (negative FLVER Z) in the padded second frame.
+        write_u64(&mut buf, 0xB0, 0);
+        write_u64(&mut buf, 0x98, sec_ptrs_ptr as u64);
+        write_f32(&mut buf, rot_qsets_ptr + 16, 0.125);
+        buf[sec0_ptr + 0x4a] = 2;
+        let rotated = NsaAnimationClip::parse("rotation", &buf).unwrap();
+        let (_, end_q) = rotated.sample_bone_local(2, 1.).unwrap();
+        let expected = Quat::from_rotation_z(-4. * 0.25f32.atan());
+        assert!(end_q.is_normalized() && end_q.abs_diff_eq(expected, 1e-5));
+
         let rm_end = clip.sample_root_motion(1.0);
         assert!((rm_end - Vec3::new(0.0, 0.0, 3.0)).length() < 1e-3);
     }
 
-    #[test]
-    fn remaps_morpheme_channels_by_bone_name_across_mismatched_flver_bone_orders() {
-        use crate::flver::{FlverBone, FlverHeader, FlverMesh, FlverVertex};
-        use glam::Mat4;
-
-        // Morpheme rig has extra bone 0 ("CharacterWorldSpaceTM") and reversed order for Pelvis/Head.
-        let rig = MorphemeRig::from_bone_names(vec![
-            "CharacterWorldSpaceTM".to_owned(),
-            "Character".to_owned(),
-            "Head".to_owned(),
-            "Pelvis".to_owned(),
-        ]);
-        // anim_to_rig maps channel 0 -> rig[1], 1 -> rig[2] ("Head"), 2 -> rig[3] ("Pelvis").
-        let anim_to_rig = [1u16, 2, 3];
-
-        // Master FLVER has completely different bone indices: [0]=Character, [1]=Pelvis, [2]=Head.
-        let make_bone = |name: &str, parent_index: i16, translation: Vec3| FlverBone {
+    fn test_bone(name: &str, parent_index: i16, translation: Vec3) -> FlverBone {
+        FlverBone {
             name: name.to_owned(),
             parent_index,
             child_index: -1,
@@ -1098,8 +1086,11 @@ mod tests {
             translation,
             rotation: Vec3::ZERO,
             scale: Vec3::ONE,
-        };
-        let master = Flver2 {
+        }
+    }
+    fn test_master() -> Flver2 {
+        use crate::flver::FlverHeader;
+        Flver2 {
             header: FlverHeader {
                 big_endian: false,
                 version: 0x20010,
@@ -1117,12 +1108,67 @@ mod tests {
             dummies: vec![],
             materials: vec![],
             bones: vec![
-                make_bone("Character", -1, Vec3::ZERO),
-                make_bone("Pelvis", 0, Vec3::new(0.0, 1.0, 0.0)),
-                make_bone("Head", 1, Vec3::new(0.0, 0.5, 0.0)),
+                test_bone("Character", -1, Vec3::ZERO),
+                test_bone("Pelvis", 0, Vec3::new(0.0, 1.0, 0.0)),
+                test_bone("Head", 1, Vec3::new(0.0, 0.5, 0.0)),
             ],
             meshes: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn different_part_pivots_preserve_bind_and_inherit_parent_rotation() {
+        let master = test_master();
+        let mut part = test_master();
+        part.bones = vec![
+            test_bone("Cuff", 1, Vec3::X),
+            test_bone(" PEL_vis ", -1, Vec3::Y * 2.),
+        ];
+        part.header.bone_count = 2;
+        let bind = master.compute_bind_pose_matrices();
+        assert_eq!(
+            part.retarget_skinning_from_master(&master.bones, &bind),
+            [Mat4::IDENTITY; 2]
+        );
+        let rig = MorphemeRig::from_bone_names(vec!["pel-vis".into()]);
+        let clip = NsaAnimationClip::from_synthetic_tracks(
+            "pivot",
+            1.,
+            60.,
+            1,
+            vec![NsaBoneTrack {
+                bone_index: 0,
+                translations: vec![],
+                rotations: vec![Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)],
+            }],
+            vec![],
+        );
+        let animated = evaluate_morpheme_clip_on_flver(&master, &rig, None, &clip, 0., false);
+        let palette = part.retarget_skinning_from_master(&master.bones, &animated);
+        let rest = part.compute_bind_pose_matrices();
+        let cuff = (palette[0] * rest[0]).transform_point3(Vec3::ZERO);
+        let pivot = (palette[1] * rest[1]).transform_point3(Vec3::ZERO);
+        assert!(pivot.abs_diff_eq(Vec3::new(-1., 1., 0.), 1e-5));
+        assert!((cuff - pivot).abs_diff_eq(Vec3::Y, 1e-5));
+    }
+
+    #[test]
+    fn remaps_morpheme_channels_by_bone_name_across_mismatched_flver_bone_orders() {
+        use crate::flver::{FlverHeader, FlverMesh, FlverVertex};
+        use glam::Mat4;
+
+        // Morpheme rig has extra bone 0 ("CharacterWorldSpaceTM") and reversed order for Pelvis/Head.
+        let rig = MorphemeRig::from_bone_names(vec![
+            "CharacterWorldSpaceTM".to_owned(),
+            "Character".to_owned(),
+            "Head".to_owned(),
+            "Pelvis".to_owned(),
+        ]);
+        // anim_to_rig maps channel 0 -> rig[1], 1 -> rig[2] ("Head"), 2 -> rig[3] ("Pelvis").
+        let anim_to_rig = [1u16, 2, 3];
+
+        let master = test_master();
+        let make_bone = test_bone;
 
         // Clip moves channel 1 ("Head") up by +0.25 relative to Pelvis (local y=0.75).
         let clip = NsaAnimationClip::from_synthetic_tracks(

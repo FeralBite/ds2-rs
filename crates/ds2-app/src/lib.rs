@@ -34,6 +34,7 @@ pub struct CliArgs {
     pub map_id: String,
     pub headless: bool,
     pub t_pose: bool,
+    pub list_clips: Option<String>,
     pub show_help: bool,
 }
 
@@ -43,19 +44,20 @@ impl Default for CliArgs {
             map_id: DEFAULT_MAP_ID.to_owned(),
             headless: false,
             t_pose: false,
+            list_clips: None,
             show_help: false,
         }
     }
 }
 
-/// Parses `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, and `--help`/`-h`.
+/// Parses `--list-clips [substring]`, `--map <map_id>`, `--map=<map_id>`, `--headless`, `--t-pose`, and `--help`/`-h`.
 pub fn parse_cli_args<I, S>(args: I) -> anyhow::Result<CliArgs>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut parsed = CliArgs::default();
-    let mut iter = args.into_iter();
+    let mut iter = args.into_iter().peekable();
     while let Some(arg) = iter.next() {
         let s = arg.as_ref();
         if s == "--help" || s == "-h" {
@@ -64,6 +66,12 @@ where
             parsed.headless = true;
         } else if s == "--t-pose" {
             parsed.t_pose = true;
+        } else if s == "--list-clips" {
+            parsed.list_clips = Some(
+                iter.next_if(|v| !v.as_ref().starts_with('-'))
+                    .map(|v| v.as_ref().to_owned())
+                    .unwrap_or_default(),
+            );
         } else if s == "--map" {
             let val = iter
                 .next()
@@ -197,6 +205,20 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn list_clips_accepts_optional_filter_and_leaves_flags_alone() {
+        let all = parse_cli_args(["--list-clips", "--headless"]).unwrap();
+        assert!(all.headless);
+        assert_eq!(all.list_clips.as_deref(), Some(""));
+        assert_eq!(
+            parse_cli_args(["--list-clips", "Atk"])
+                .unwrap()
+                .list_clips
+                .as_deref(),
+            Some("Atk")
+        );
     }
 
     #[test]

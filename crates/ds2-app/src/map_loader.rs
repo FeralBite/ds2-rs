@@ -61,7 +61,8 @@ pub struct ResolvedPlayerClips {
     pub fast_roll: Option<String>,
     pub fat_roll: Option<String>,
     pub backstep: Option<String>,
-    pub attack: Option<String>,
+    pub light_attack: Option<String>,
+    pub heavy_attack: Option<String>,
     pub jump: Option<String>,
 }
 
@@ -141,6 +142,130 @@ pub struct LoadedPlayerAssets {
     pub resolved_clips: ResolvedPlayerClips,
     pub bind_pose: Vec<Mat4>,
     pub inverse_bind: Vec<Mat4>,
+    part_palette_indices: Vec<Vec<Option<usize>>>,
+}
+
+const PLAYER_ANIBND: &str = "morpheme4/chr/c0001.anibnd.dcx";
+
+/// Read only the animation bundle and matching NSA headers. Clip IDs belong to
+/// the binder entries, while c0001.nmb supplies the rig and channel maps.
+pub fn list_player_clips(vfs: &VirtualFileSystem, filter: &str) -> anyhow::Result<()> {
+    write_player_clips(vfs, filter, std::io::stdout().lock())
+}
+
+fn write_player_clips(
+    vfs: &VirtualFileSystem,
+    filter: &str,
+    mut out: impl std::io::Write,
+) -> anyhow::Result<()> {
+    let bytes = vfs.read_decompressed(&VfsPath::parse(PLAYER_ANIBND)?)?;
+    let bnd = Bnd4Archive::parse(&bytes)?;
+    let filter = filter.to_ascii_lowercase();
+    let mut found_rig = false;
+    let mut rows = Vec::new();
+    for entry in bnd.entries() {
+        let path = entry
+            .name
+            .as_deref()
+            .or(entry.virtual_path.as_deref())
+            .unwrap_or_default();
+        let file = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        if file.eq_ignore_ascii_case("c0001.nmb") {
+            let bundle = MorphemeBundle::parse_simple_bundle(&bnd.entry_bytes(entry.index)?)?;
+            found_rig = !bundle.rigs.is_empty();
+        } else if let Some((name, ext)) = file.rsplit_once('.')
+            && ext.eq_ignore_ascii_case("nsa")
+            && name.to_ascii_lowercase().contains(&filter)
+        {
+            let raw = bnd.entry_bytes(entry.index)?;
+            let duration = raw
+                .get(0x28..0x2c)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .filter(|d| d.is_finite() && *d >= 0.)
+                .with_context(|| format!("invalid NSA duration in {file}"))?;
+            rows.push((entry.id.unwrap_or(-1), name, duration));
+        }
+    }
+    anyhow::ensure!(found_rig, "missing c0001.nmb rig in {PLAYER_ANIBND}");
+    rows.sort_unstable_by_key(|&(id, name, _)| (id, name));
+    for (id, name, duration) in rows {
+        writeln!(
+            out,
+            "clip_id={id} clip_name={name} duration_sec={duration:.6}"
+        )?;
+    }
+    Ok(())
+}
+
+// Prefer explicit weapon and attack names over unverified numeric IDs.
+fn find_attack_clip<'a>(names: impl Iterator<Item = &'a str>, heavy: bool) -> Option<&'a str> {
+    names
+        .filter_map(|key| {
+            let mut label = key;
+            if let Some((group, rest)) = key.split_once('_')
+                && group.len() == 3
+                && group.starts_with(['a', 'A'])
+            {
+                label = rest;
+                while let Some((digits, suffix)) = label.split_once('_')
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    label = suffix;
+                }
+            }
+            let name: String = label
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+            if key.to_ascii_lowercase().starts_with("a20_01_0022")
+                || has(&[
+                    "fist",
+                    "caestus",
+                    "cestus",
+                    "claw",
+                    "knuckle",
+                    "jump",
+                    "roll",
+                    "dash",
+                    "running",
+                    "sprint",
+                    "backstep",
+                    "guard",
+                    "parry",
+                    "riposte",
+                    "critical",
+                    "backstab",
+                    "dual",
+                    "twohand",
+                    "2h",
+                    "left",
+                    "greatsword",
+                ])
+            {
+                return None;
+            }
+            let strong = has(&["heavy", "strong", "r2", "powerattack", "poweratk"]);
+            let light = has(&["light", "weak", "normal", "r1"]);
+            if strong != heavy || !has(&["attack", "atk", "r1", "r2"]) {
+                return None;
+            }
+            let weapon = if has(&["straightsword", "longsword", "shortsword"]) {
+                0
+            } else if has(&["unarmed", "barehand"]) {
+                1
+            } else if has(&["onehand", "1h", "sword"]) {
+                2
+            } else if key.to_ascii_lowercase().starts_with("a00_") {
+                3
+            } else {
+                return None;
+            };
+            Some((weapon, !strong && !light, key))
+        })
+        .min()
+        .map(|(_, _, key)| key)
 }
 
 // No verified jump ID. Prefer a running jump and break ties by archive name.
@@ -150,9 +275,11 @@ fn find_jump_clip<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
             let name = key.to_ascii_lowercase();
             if !name.starts_with("a00_")
                 || !name.contains("jump")
-                || ["attack", "atk", "land"]
-                    .iter()
-                    .any(|word| name.contains(word))
+                || [
+                    "attack", "atk", "land", "fist", "damage", "fall", "back", "end",
+                ]
+                .iter()
+                .any(|word| name.contains(word))
             {
                 return None;
             }
@@ -177,7 +304,8 @@ impl LoadedPlayerAssets {
             fast_roll: frames(&clips.fast_roll),
             fat_roll: frames(&clips.fat_roll).or_else(|| frames(&clips.fast_roll)),
             backstep: frames(&clips.backstep),
-            attack: frames(&clips.attack),
+            attack: frames(&clips.light_attack),
+            heavy_attack: frames(&clips.heavy_attack),
             jump: frames(&clips.jump),
         }
     }
@@ -220,40 +348,41 @@ impl LoadedPlayerAssets {
         time_sec: f32,
         looping: bool,
     ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
-        let world_bones = if let Some(name) = clip_name
-            && let Some(clip) = self.clips.get(name)
+        let world_bones = if let Some(clip) = clip_name.and_then(|name| self.clips.get(name))
+            && let Some(rig) = &self.rig
         {
-            if let Some(rig) = &self.rig {
-                evaluate_morpheme_clip_on_flver(
-                    &self.skeleton,
-                    rig,
-                    self.anim_to_rig.as_deref(),
-                    clip,
-                    time_sec,
-                    looping,
-                )
-            } else {
-                let fallback_rig = MorphemeRig::from_bone_names(
-                    self.skeleton.bones.iter().map(|b| b.name.clone()).collect(),
-                );
-                evaluate_morpheme_clip_on_flver(
-                    &self.skeleton,
-                    &fallback_rig,
-                    None,
-                    clip,
-                    time_sec,
-                    looping,
-                )
-            }
+            evaluate_morpheme_clip_on_flver(
+                &self.skeleton,
+                rig,
+                self.anim_to_rig.as_deref(),
+                clip,
+                time_sec,
+                looping,
+            )
         } else {
             self.bind_pose.clone()
         };
 
-        let palettes = self
-            .parts
+        let master_palette: Vec<_> = world_bones
             .iter()
-            .map(|(_name, part)| {
-                part.retarget_skinning_from_master(&self.skeleton.bones, &world_bones)
+            .zip(&self.bind_pose)
+            .zip(&self.inverse_bind)
+            .map(|((&world, &bind), &inverse)| {
+                if world == bind {
+                    Mat4::IDENTITY
+                } else {
+                    world * inverse
+                }
+            })
+            .collect();
+        let palettes = self
+            .part_palette_indices
+            .iter()
+            .map(|slots| {
+                slots
+                    .iter()
+                    .map(|slot| slot.map_or(Mat4::IDENTITY, |i| master_palette[i]))
+                    .collect()
             })
             .collect();
         let right_socket = self
@@ -413,7 +542,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let mut anim_to_rig = None;
     let mut clips = HashMap::new();
     let mut clips_by_id = HashMap::new();
-    if let Ok(vp) = VfsPath::parse("morpheme4/chr/c0001.anibnd.dcx")
+    if let Ok(vp) = VfsPath::parse(PLAYER_ANIBND)
         && let Ok(bytes) = vfs.read_decompressed(&vp)
         && let Ok(bnd) = Bnd4Archive::parse(&bytes)
     {
@@ -460,7 +589,15 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         }
     }
 
+    if rig.is_none() {
+        warn!("missing c0001 rig, retaining FLVER bind pose");
+    }
+    let part_palette_indices = parts
+        .iter()
+        .map(|(_, part)| part.master_palette_indices(&skeleton.bones))
+        .collect();
     let mut assets = LoadedPlayerAssets {
+        part_palette_indices,
         skeleton,
         rig,
         anim_to_rig,
@@ -475,11 +612,8 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         inverse_bind,
     };
 
-    let resolve_and_log = |role: &str, id: i32, prefixes: &[&str]| -> Option<String> {
-        let found = assets
-            .find_clip_by_id_or_prefixes(id, prefixes)
-            .map(str::to_owned);
-        if let Some(name) = &found
+    let log_clip = |role: &str, found: Option<&str>| {
+        if let Some(name) = found
             && let Some(clip) = assets.clips.get(name)
         {
             info!(
@@ -492,15 +626,27 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 "resolved c0001 Morpheme animation clip"
             );
         } else {
-            warn!(
-                role,
-                target_id = id,
-                "failed to resolve c0001 Morpheme animation clip"
-            );
+            let fallback = match role {
+                "Jump" => "sprint or idle",
+                "LightAttack" | "HeavyAttack" => "idle",
+                _ => "bind pose",
+            };
+            warn!(role, fallback, "no matching c0001 clip");
         }
-        found
+        found.map(str::to_owned)
     };
-
+    let resolve_and_log = |role: &str, id: i32, prefixes: &[&str]| {
+        log_clip(role, assets.find_clip_by_id_or_prefixes(id, prefixes))
+    };
+    let names = || assets.clips.keys().map(String::as_str);
+    let light = find_attack_clip(names(), false);
+    let heavy = find_attack_clip(names(), true);
+    if light.is_some() != heavy.is_some() {
+        warn!(
+            light,
+            heavy, "only one standard attack found, sharing clip for both attacks"
+        );
+    }
     assets.resolved_clips = ResolvedPlayerClips {
         idle: resolve_and_log("Idle", CLIP_ID_IDLE, &["a00_00_0000"]),
         walk: resolve_and_log("Walk", CLIP_ID_WALK, &["a00_03_0010", "a00_03_5010"]),
@@ -513,10 +659,9 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             CLIP_ID_BACKSTEP,
             &["a00_11_0031", "a00_11_0051"],
         ),
-        jump: find_jump_clip(assets.clips.keys().map(String::as_str)).map(str::to_owned),
-        attack: assets
-            .find_clip_by_prefixes(&["a20_01_0022"])
-            .map(str::to_owned),
+        jump: log_clip("Jump", find_jump_clip(names())),
+        light_attack: log_clip("LightAttack", light.or(heavy)),
+        heavy_attack: log_clip("HeavyAttack", heavy.or(light)),
     };
 
     Ok(assets)
@@ -837,6 +982,71 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_reads_rig_and_only_matching_headers_from_vfs() {
+        use ds2_formats::bnd4::{Bnd4WriteEntry, encode_bnd4};
+        let mut rig = [0u8; 0x70];
+        rig[0] = 0x18;
+        rig[4] = 10;
+        rig[8] = 1;
+        rig[0x20] = 0x40;
+        let mut clip = [0u8; 0x2c];
+        clip[0x28..].copy_from_slice(&1.25f32.to_le_bytes());
+        let entries = [
+            (0, "c0001.nmb", rig.as_slice()),
+            (7, "Idle.nsa", &[]),
+            (42, r"\DashJump.nsa", clip.as_slice()),
+        ]
+        .map(|(id, path, payload)| Bnd4WriteEntry {
+            id,
+            path,
+            payload,
+            compress_zlib: false,
+        });
+        let mut source = ds2_vfs::MemorySource::new("fixture");
+        source
+            .insert(PLAYER_ANIBND, encode_bnd4(true, &entries))
+            .unwrap();
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount(0, source);
+        let mut output = Vec::new();
+        write_player_clips(&vfs, "jump", &mut output).unwrap();
+        assert_eq!(
+            output,
+            b"clip_id=42 clip_name=DashJump duration_sec=1.250000\n"
+        );
+    }
+
+    #[test]
+    fn attacks_are_distinct_and_exclude_fist_and_special_moves() {
+        let excluded = [
+            "a20_01_0022_OneHandAttack",
+            "a00_Bone_Fist_R1",
+            "a00_Fist_HeavyAttack",
+            "a00_JumpAttack",
+            "a00_Caestus_R2",
+            "a03_01_0021_2H_StraightSword_Attack",
+        ];
+        for heavy in [false, true] {
+            assert_eq!(find_attack_clip(excluded.into_iter(), heavy), None);
+        }
+        let names = [
+            "a00_Unarmed_Attack",
+            "a01_OneHand_R2",
+            "a10_Straight_Sword_LightAttack",
+            "a10_StraightSword_StrongAtk",
+        ];
+        assert_eq!(find_attack_clip(names.into_iter(), false), Some(names[2]));
+        assert_eq!(
+            find_attack_clip(names.into_iter().rev(), true),
+            Some(names[3])
+        );
+        assert_eq!(
+            find_attack_clip(names[..2].iter().copied(), false),
+            Some(names[0])
+        );
+    }
 
     #[test]
     fn jump_selection_prefers_running_and_skips_attacks_and_landing() {
