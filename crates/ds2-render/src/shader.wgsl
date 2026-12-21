@@ -14,7 +14,7 @@ struct MaterialUniform {
     alpha_cutoff: f32,
     splat: u32,
     blended: u32,
-    _pad: u32,
+    unlit: u32,
     scale: vec2<f32>,
     scale2: vec2<f32>,
 };
@@ -158,10 +158,16 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         discard;
     }
 
+    let albedo = texel.rgb * in.color.rgb;
+    let alpha = select(1.0, texel.a * opacity, material.blended != 0u);
+    if (material.unlit != 0u) {
+        return vec4<f32>(albedo, alpha);
+    }
+
     let n = normalize(select(-in.world_normal, in.world_normal, front_facing));
     let sun_dir = normalize(lighting.sun_direction.xyz);
     let ndotl = max(dot(n, sun_dir), 0.0);
     let hemi = mix(lighting.ground_ambient.rgb, lighting.sky_ambient.rgb, n.y * 0.5 + 0.5);
-    let lit = texel.rgb * in.color.rgb * (hemi + lighting.sun_color.rgb * lighting.sun_color.w * ndotl);
-    return vec4<f32>(lit, select(1.0, texel.a * opacity, material.blended != 0u));
+    let lit = albedo * (hemi + lighting.sun_color.rgb * lighting.sun_color.w * ndotl);
+    return vec4<f32>(lit, alpha);
 }

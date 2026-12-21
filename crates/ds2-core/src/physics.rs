@@ -397,7 +397,7 @@ impl Default for LocomotionTuning {
             landing_distance: 1.8,
             jump_speed: 4.6,
             jump_gravity: -17.0,
-            jump_sprint_multiplier: 1.,
+            jump_sprint_multiplier: 1.1,
             landing_recovery_frames: Some(36),
             gravity: GRAVITY_Y,
         }
@@ -482,6 +482,7 @@ pub struct PlayerCharacterController {
     pub phase_frame: u32,
     pub pivot_frame: u32,
     speed: f32,
+    jump_launch_speed: f32,
     dodge: DodgeSprintInput,
     sprint_retap_frames: u32,
     buffered_roll_dir: Vec3,
@@ -501,6 +502,7 @@ impl PlayerCharacterController {
             phase_frame: 0,
             pivot_frame: 0,
             speed: 0.,
+            jump_launch_speed: 0.,
             position: spawn_position,
             facing_yaw: 0.0,
             vertical_velocity: 0.0,
@@ -689,6 +691,7 @@ impl PlayerCharacterController {
             landed_at: None,
         })?;
         self.action_direction = Vec3::new(self.facing_yaw.sin(), 0.0, self.facing_yaw.cos());
+        self.jump_launch_speed = self.tuning.sprint * self.tuning.jump_sprint_multiplier;
         self.vertical_velocity = self.tuning.jump_speed;
         self.jump_phase = JumpPhase::Takeoff;
         self.phase_frame = 0;
@@ -878,7 +881,8 @@ impl PlayerCharacterController {
                     let fraction = 2. * remaining / (ticks as f32 * (ticks - 1) as f32);
                     horiz_vel = self.action_direction * (tune.landing_distance * fraction / dt);
                 } else {
-                    horiz_vel = self.action_direction * tune.sprint * tune.jump_sprint_multiplier;
+                    // Takeoff and Fall change animation only. Carry until contact.
+                    horiz_vel = self.action_direction * self.jump_launch_speed;
                 }
             }
             ActionState::Backstep {
@@ -1054,6 +1058,19 @@ mod tests {
             Vec3::new(-20., 0., 20.),
         );
         world.add_static_trimesh(&vertices, &triangles);
+        settle_player(world)
+    }
+
+    // A plane isolates the landing impulse from triangle contact tolerances.
+    fn flat_jump_world() -> (CollisionWorld, PlayerCharacterController) {
+        let mut world = CollisionWorld::new();
+        world.world.colliders.insert(
+            ColliderBuilder::halfspace(rapier3d::na::Unit::new_unchecked(Vector::Y)).build(),
+        );
+        settle_player(world)
+    }
+
+    fn settle_player(mut world: CollisionWorld) -> (CollisionWorld, PlayerCharacterController) {
         world.step();
         let mut player = PlayerCharacterController::new(
             Vec3::Y * 0.9,
@@ -1379,8 +1396,66 @@ mod tests {
     }
 
     #[test]
+    fn running_jump_carries_launch_velocity_over_three_meter_drop() {
+        fn jump(drop: f32) -> f32 {
+            let (mut world, mut player) = grounded_player();
+            if drop > 0. {
+                let (vertices, triangles) = make_quad(
+                    Vec3::new(-5., drop, -10.),
+                    Vec3::new(5., drop, -10.),
+                    Vec3::new(5., drop, 0.),
+                    Vec3::new(-5., drop, 0.),
+                );
+                world.add_static_trimesh(&vertices, &triangles);
+                world.step();
+            }
+            player.position += Vec3::new(0., drop, -2.);
+            let mut input = LocomotionInput {
+                move_stick: Vec2::Y,
+                sprint: true,
+                ..Default::default()
+            };
+            for _ in 0..24 {
+                player.step_frame(&world, &input);
+            }
+            assert!(player.grounded && player.gait == LocomotionGait::Sprint);
+            let start = player.position;
+            assert!((-1.0..0.0).contains(&start.z));
+            input.jump_pressed = true;
+            let mut fall_ticks = 0;
+            for _ in 0..90 {
+                let before = player.position;
+                player.step_frame(&world, &input);
+                let delta = player.position - before;
+                assert!(delta.x.abs() < 0.001);
+                assert!((delta.z / FIXED_DT_60HZ - 6.6).abs() < 0.01);
+                match player.jump_phase {
+                    JumpPhase::Takeoff => assert_eq!(fall_ticks, 0),
+                    JumpPhase::Fall => fall_ticks += 1,
+                    JumpPhase::Land => {
+                        assert!(fall_ticks > 0);
+                        assert!((start.y - player.position.y - drop).abs() < 0.05);
+                        return player.position.z - start.z;
+                    }
+                }
+                input = LocomotionInput {
+                    move_stick: -Vec2::Y,
+                    ..Default::default()
+                };
+                // Changes to ground speed after launch must not alter flight.
+                player.tuning.sprint = 3.;
+            }
+            panic!("jump never landed");
+        }
+
+        let flat = jump(0.);
+        let downhill = jump(3.);
+        assert!(downhill > flat * 1.5, "{downhill} vs {flat}");
+    }
+
+    #[test]
     fn running_jump_arc_and_landing_carry() {
-        let (world, mut player) = grounded_player();
+        let (world, mut player) = flat_jump_world();
         let start = player.position;
         player.start_jump().unwrap();
         let mut apex = 0_f32;
@@ -1396,7 +1471,7 @@ mod tests {
         assert!((0.57..0.60).contains(&apex), "{apex}");
         assert!((30..=32).contains(&ticks), "{ticks}");
         let touchdown = player.position.z;
-        assert!((touchdown - start.z - ticks as f32 * 0.1).abs() < 0.01);
+        assert!((touchdown - start.z - ticks as f32 * 6.6 * FIXED_DT_60HZ).abs() < 0.01);
         let mut previous = 0.101;
         for tick in 1..36 {
             let z = player.position.z;
@@ -1414,7 +1489,7 @@ mod tests {
     #[test]
     fn hold_threshold_and_running_jump_by_click_or_retap() {
         for retap in [false, true] {
-            let (world, mut player) = grounded_player();
+            let (world, mut player) = flat_jump_world();
             let mut input = LocomotionInput {
                 move_stick: Vec2::Y,
                 dodge_down: true,

@@ -235,7 +235,7 @@ struct MaterialUniform {
     alpha_cutoff: f32,
     splat: u32,
     blended: u32,
-    _pad: u32,
+    unlit: u32,
     scales: [[f32; 2]; 2],
 }
 
@@ -1274,7 +1274,7 @@ fn upload_flver_submeshes(
             continue;
         }
         let mat = flver.materials.get(mesh.material_index);
-        let mode = alpha_mode(mat);
+        let (mode, unlit) = material_properties(mat);
         let primary = textures.upload(
             renderer,
             gpu_textures,
@@ -1300,6 +1300,7 @@ fn upload_flver_submeshes(
             primary,
             secondary,
             mode,
+            unlit,
         };
         let material_bg_idx = get_or_create_material_bg(
             device,
@@ -1444,9 +1445,9 @@ enum AlphaMode {
     Blend,
 }
 
-fn alpha_mode(mat: Option<&FlverMaterial>) -> AlphaMode {
+fn material_properties(mat: Option<&FlverMaterial>) -> (AlphaMode, bool) {
     let Some(mat) = mat else {
-        return AlphaMode::Opaque;
+        return (AlphaMode::Opaque, false);
     };
     let file = mat
         .mtd_path
@@ -1457,7 +1458,11 @@ fn alpha_mode(mat: Option<&FlverMaterial>) -> AlphaMode {
     let name = mat.name.to_ascii_lowercase();
     // Majula m0990 clouds (kumo_04_d) and m1620 fog use generic material
     // names. Keep the distinct NoLit[D]_Alp_1bit horizon silhouettes cut out.
-    if file == "nolit[d]_alp.mtd"
+    let unlit = file.starts_with("nolit[")
+        || [&file, &name]
+            .iter()
+            .any(|s| s.starts_with("sky_") || s.contains("skybox") || s.contains("cloud"));
+    let mode = if file == "nolit[d]_alp.mtd"
         || [&file, &name].iter().any(|s| {
             s.contains("cloud")
                 || s.contains("skybox")
@@ -1467,14 +1472,14 @@ fn alpha_mode(mat: Option<&FlverMaterial>) -> AlphaMode {
                 || s.contains("alphablend")
                 || s.contains("_alp_blend")
                 || s.contains("transparent")
-        })
-    {
+        }) {
         AlphaMode::Blend
     } else if mat.uses_alpha_cutout() {
         AlphaMode::Cutout
     } else {
         AlphaMode::Opaque
-    }
+    };
+    (mode, unlit)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1489,6 +1494,7 @@ struct MaterialKey {
     primary: Layer,
     secondary: Option<Layer>,
     mode: AlphaMode,
+    unlit: bool,
 }
 
 impl MaterialKey {
@@ -1501,7 +1507,7 @@ impl MaterialKey {
             },
             splat: self.secondary.is_some() as u32,
             blended: (self.mode == AlphaMode::Blend) as u32,
-            _pad: 0,
+            unlit: self.unlit as u32,
             scales: [
                 self.primary.scale.map(f32::from_bits),
                 self.secondary
@@ -1705,9 +1711,13 @@ mod tests {
         mat.name = "Material #7".into();
         mat.mtd_path = r"common\NoLit[D]_Alp.mtd".into();
         mat.textures[0].path = "kumo_04_d.tga".into();
-        assert_eq!(alpha_mode(Some(mat)), AlphaMode::Blend);
+        assert_eq!(material_properties(Some(mat)), (AlphaMode::Blend, true));
         mat.mtd_path = "NoLit[D]_Alp_1bit.mtd".into();
-        assert_eq!(alpha_mode(Some(mat)), AlphaMode::Cutout);
+        assert_eq!(material_properties(Some(mat)), (AlphaMode::Cutout, true));
+        for file in ["NoLit[D].mtd", "NoLit[D][M].mtd"] {
+            mat.mtd_path = file.into();
+            assert_eq!(material_properties(Some(mat)), (AlphaMode::Opaque, true));
+        }
     }
 
     #[test]
@@ -1791,12 +1801,14 @@ mod tests {
             };
             assert!(!subs[0].blended);
             let ground = uniform(&subs[0]);
+            assert_eq!(ground.unlit, 0);
             assert_eq!(ground.splat, u32::from(!skinned && has_ring));
             if ground.splat != 0 {
                 assert_eq!(ground.scales, [[1.0, 1.0], [2.0, 3.0]]);
             }
             assert!(subs[1].blended);
             let cloud = uniform(&subs[1]);
+            assert_eq!(cloud.unlit, 1);
             assert_eq!(cloud.blended, 1);
             assert_eq!(cloud.alpha_cutoff, 0.0);
             assert_eq!(cloud.splat, 0);
@@ -1817,7 +1829,7 @@ mod tests {
                 flags: 0,
                 textures: vec![],
             };
-            assert_eq!(alpha_mode(Some(&mat)), mode);
+            assert_eq!(material_properties(Some(&mat)).0, mode);
         }
     }
 }
