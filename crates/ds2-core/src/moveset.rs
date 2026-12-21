@@ -41,7 +41,31 @@ impl Default for MovesetSpec {
 impl MovesetSpec {
     /// Temporary starter profile until WeaponParam supplies per-weapon windows.
     pub fn dagger_1h() -> Self {
-        Self::one_handed(90, 120, 120)
+        let mut spec = Self::one_handed(90, 120, 120);
+        // Socket travel peaks around ticks 21–24 (light), 30–33 (heavy)
+        // and 33–36 (dash). Leave a short follow-through before blending.
+        for step in spec.r1_chain.iter_mut().chain([&mut spec.rolling_attack]) {
+            step.startup = 16;
+            step.active = 10;
+            step.combo_cancel_frame = 30;
+            step.roll_cancel_frame = 32;
+            step.move_cancel_frame = 38;
+        }
+        for step in &mut spec.r2_chain {
+            step.startup = 25;
+            step.active = 10;
+            step.combo_cancel_frame = 40;
+            step.roll_cancel_frame = 44;
+            step.move_cancel_frame = 50;
+        }
+        for step in [&mut spec.running_attack, &mut spec.backstep_attack] {
+            step.startup = 16;
+            step.active = 22;
+            step.combo_cancel_frame = 44;
+            step.roll_cancel_frame = 46;
+            step.move_cancel_frame = 52;
+        }
+        spec
     }
 
     pub fn straight_sword_1h() -> Self {

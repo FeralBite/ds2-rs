@@ -186,6 +186,16 @@ impl MorphemeRig {
             self.bone_names
                 .iter()
                 .position(|name| bone.matches_name(name))
+                .or_else(|| {
+                    // The imported calf helpers are siblings of the calves under
+                    // the thighs. Ancestor fallback would apply knee flexion backwards.
+                    let driver = match bone.name.as_str() {
+                        "LCalfTwist" => "L_Calf",
+                        "RCalfTwist" => "R_Calf",
+                        _ => return None,
+                    };
+                    self.bone_names.iter().position(|n| n == driver)
+                })
         })
     }
 }

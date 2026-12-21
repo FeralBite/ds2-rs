@@ -1,6 +1,9 @@
 //! VFS map scene loader combining `.msb` placements, `.tpfbhd`/`.tpfbdt` textures, and
 //! `.mapbhd`/`.mapbdt` `FLVER2` models.
 
+mod rig_debug;
+mod skinning;
+use skinning::PartSkin;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -147,7 +150,7 @@ pub struct LoadedPlayerAssets {
     pub inverse_bind: Vec<Mat4>,
     rig_inverse_bind: Vec<Mat4>,
     skeleton_slots: Vec<Option<usize>>,
-    part_palette_indices: Vec<Vec<Option<usize>>>,
+    part_skins: Vec<PartSkin>,
 }
 
 const PLAYER_ANIBND: &str = "morpheme4/chr/c0001.anibnd.dcx";
@@ -268,7 +271,11 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
         bind.len()
     );
     for (index, names) in [
-        (3, &["L_Thigh", "L_Calf", "L_Foot"][..]),
+        (1, &[][..]),
+        (
+            3,
+            &["L_Thigh", "L_Calf", "L_Foot", "LCalfTwist", "RCalfTwist"][..],
+        ),
         (
             2,
             &[
@@ -293,56 +300,33 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                     .is_some_and(|n| n.to_ascii_lowercase().ends_with(".flv"))
             })
             .with_context(|| format!("missing FLVER in {path}"))?;
-        let part = Flver2::parse(&bnd.entry_bytes(entry.index)?)?;
-        let rest = part.compute_bind_pose_matrices();
-        println!("{path} ({} bones)", rest.len());
-        let slots = rig.palette_indices(&part);
-        if index == 2 {
-            let mut min_det = 1f32;
-            let forearm: Vec<_> = part
-                .bones
-                .iter()
-                .map(|b| b.name.to_lowercase().contains("fore"))
-                .collect();
-            let mut forearm_det = 1f32;
-            let palette: Vec<_> = slots
-                .iter()
-                .map(|s| s.map_or(Mat4::IDENTITY, |r| animated[r] * bind[r].inverse()))
-                .collect();
-            let (mut min, mut max, mut invalid) = (1f32, 0f32, 0);
-            for mesh in &part.meshes {
-                for v in &mesh.vertices {
-                    let (ids, w) = mesh.resolve_vertex_skinning(v);
-                    let mut blend = Mat4::ZERO;
-                    let mut on_arm = false;
-                    for (i, weight) in ids.into_iter().zip(w) {
-                        if let Some(m) = palette.get(i as usize) {
-                            blend += *m * weight;
-                            on_arm |= weight > 0. && forearm[i as usize];
-                        }
-                    }
-                    let det = blend.determinant();
-                    min_det = min_det.min(det);
-                    if on_arm {
-                        forearm_det = forearm_det.min(det);
-                    }
-                    if v.bone_weights.iter().any(|&w| !w.is_finite() || w < 0.) {
-                        invalid += 1;
-                    }
-                    min = w.into_iter().fold(min, f32::min);
-                    max = w.into_iter().fold(max, f32::max);
-                    if ids.iter().any(|&i| usize::from(i) >= rest.len())
-                        || (w.iter().sum::<f32>() - 1.).abs() > 1e-5
-                    {
-                        invalid += 1;
+        use ds2_formats::FlverLayoutSemantic::{BoneIndices, BoneWeights};
+        let mut layouts = Vec::new();
+        let part = Flver2::parse_with_layouts(&bnd.entry_bytes(entry.index)?, |layout| {
+            for member in layout {
+                if matches!(member.semantic, BoneIndices | BoneWeights) {
+                    let desc = format!("{:?}={:?}", member.semantic, member.data_type);
+                    if !layouts.contains(&desc) {
+                        layouts.push(desc);
                     }
                 }
             }
-            println!(
-                "mesh.bone_indices remap invalid={invalid} weights min={min} max={max} linear_blend_min_det={min_det} forearm_linear_min_det={forearm_det}"
-            );
+        })?;
+        println!("{path} ({} bones) {}", part.bones.len(), layouts.join(" "));
+        if index == 1 {
+            continue;
         }
-        let mut remaining = if index == 2 { 38 } else { 3 };
+        let rest = part.compute_bind_pose_matrices();
+        let skinning = PartSkin::new(&part, rig);
+        let slots = &skinning.slots;
+        let delta: Vec<_> = animated
+            .iter()
+            .zip(&bind)
+            .map(|(a, b)| *a * b.inverse())
+            .collect();
+        let palette = skinning.palette(&delta);
+        rig_debug::report(&part, &rest, &palette, index == 3);
+        let mut remaining = if index == 2 { 28 } else { 5 };
         for (f, bone) in part.bones.iter().enumerate() {
             let direct = rig.bone_names.iter().position(|n| bone.matches_name(n));
             if !names.iter().any(|n| bone.matches_name(n))
@@ -354,7 +338,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
                 break;
             }
             remaining -= 1;
-            let skin = slots[f].map_or(Mat4::IDENTITY, |r| animated[r] * bind[r].inverse());
+            let skin = palette[f];
             let bind_skin = slots[f].map_or(Mat4::IDENTITY, |r| bind[r] * bind[r].inverse());
             let err = (bind_skin * rest[f] * rest[f].inverse() - Mat4::IDENTITY)
                 .to_cols_array()
@@ -511,14 +495,9 @@ impl LoadedPlayerAssets {
             .map(|(slot, &bind)| slot.map_or(bind, |i| delta[i] * bind))
             .collect();
         let palettes = self
-            .part_palette_indices
+            .part_skins
             .iter()
-            .map(|slots| {
-                slots
-                    .iter()
-                    .map(|slot| slot.map_or(Mat4::IDENTITY, |i| delta[i]))
-                    .collect()
-            })
+            .map(|skin| skin.palette(&delta))
             .collect();
         let right_socket = self
             .skeleton
@@ -736,10 +715,17 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             .unwrap_or_default()
     };
     let skeleton_slots = slots(&skeleton);
-    let part_palette_indices = parts.iter().map(|(_, part)| slots(part)).collect();
+    let part_skins = parts
+        .iter()
+        .map(|(_, part)| {
+            rig.as_ref()
+                .map(|r| PartSkin::new(part, r))
+                .unwrap_or_default()
+        })
+        .collect();
     let mut assets = LoadedPlayerAssets {
         skeleton_slots,
-        part_palette_indices,
+        part_skins,
         skeleton,
         rig,
         anim_to_rig,
