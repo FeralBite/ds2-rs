@@ -315,12 +315,14 @@ impl ViewerApp {
                         }
                         ActionState::Attack { frame, .. } => {
                             self.active_loop_clip = None;
+                            let clips = &assets.resolved_clips;
+                            let attack = if self.player.heavy_attack {
+                                &clips.heavy_attack
+                            } else {
+                                &clips.light_attack
+                            };
                             (
-                                assets
-                                    .resolved_clips
-                                    .attack
-                                    .as_deref()
-                                    .or(assets.resolved_clips.idle.as_deref()),
+                                attack.as_deref().or(clips.idle.as_deref()),
                                 frame as f32 * FIXED_DT_60HZ,
                                 false,
                             )

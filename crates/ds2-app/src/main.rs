@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = parse_cli_args(std::env::args().skip(1))?;
@@ -20,6 +21,7 @@ fn main() -> anyhow::Result<()> {
             "ds2-app — Dark Souls II: SotFS clean-room map viewer\n\n\
              USAGE:\n  ds2-app [--map <map_id>] [--headless] [--t-pose]\n\n\
              OPTIONS:\n  --map <map_id>   Map ID to load (default: m10_04_00_00, Majula)\n  \
+             --list-clips [substring]  List c0001 clip IDs, names and durations and exit\n  \
              --headless       Load scene, render one offscreen validation frame, and exit\n  \
              --t-pose         Render player with identity skin matrices (bind-pose check)\n  \
              -h, --help       Print this help message"
@@ -28,6 +30,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     let game_root = resolve_game_dir(std::env::var_os(DS2_GAME_DIR_ENV))?;
+    if let Some(filter) = &cli.list_clips {
+        let mut vfs = ds2_vfs::VirtualFileSystem::new();
+        vfs.mount_game_dir(&game_root)?;
+        vfs.mount_mods_dir(game_root.join("mods"))?;
+        return ds2_app::map_loader::list_player_clips(&vfs, filter);
+    }
     let (vfs, _mods) = mount_vfs_with_mods(&game_root)?;
     let scene = load_map_scene(&vfs, &cli.map_id)?;
 

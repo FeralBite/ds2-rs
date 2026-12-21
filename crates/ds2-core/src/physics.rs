@@ -345,6 +345,7 @@ pub struct ActionClipFrames {
     pub fat_roll: Option<u32>,
     pub backstep: Option<u32>,
     pub attack: Option<u32>,
+    pub heavy_attack: Option<u32>,
     pub jump: Option<u32>,
 }
 
@@ -396,7 +397,8 @@ pub struct LocomotionInput {
 pub struct PlayerCharacterController {
     /// Center position of the physics capsule in `FLVER` world space.
     pub position: Vec3,
-    pub yaw: f32,
+    /// Smoothed model heading in radians, independent of travel direction.
+    pub facing_yaw: f32,
     pub vertical_velocity: f32,
     pub grounded: bool,
     pub gait: LocomotionGait,
@@ -413,6 +415,8 @@ pub struct PlayerCharacterController {
     pub clip_frames: ActionClipFrames,
     /// State simulated this tick, before advancing the action clock.
     pub playback_state: ActionState,
+    /// Latched on a successful attack transition for the entire clip.
+    pub heavy_attack: bool,
     dodge: DodgeSprintInput,
     sprint_retap_frames: u32,
     action_direction: Vec3,
@@ -423,7 +427,7 @@ impl PlayerCharacterController {
     pub fn new(spawn_position: Vec3, max_stamina: f32, equip_load: EquipLoadState) -> Self {
         Self {
             position: spawn_position,
-            yaw: 0.0,
+            facing_yaw: 0.0,
             vertical_velocity: 0.0,
             grounded: false,
             gait: LocomotionGait::Idle,
@@ -439,6 +443,7 @@ impl PlayerCharacterController {
             capsule_half_height: CAPSULE_HALF_HEIGHT,
             clip_frames: ActionClipFrames::default(),
             playback_state: ActionState::Idle,
+            heavy_attack: false,
             dodge: DodgeSprintInput::default(),
             sprint_retap_frames: 0,
             action_direction: Vec3::Z,
@@ -450,13 +455,13 @@ impl PlayerCharacterController {
         self.position - Vec3::Y * (self.capsule_half_height + self.capsule_radius)
     }
 
-    /// Model matrix placing the player's feet at [`Self::foot_position`] oriented by `self.yaw`.
+    /// Model matrix placing the player's feet at [`Self::foot_position`] oriented by `self.facing_yaw`.
     ///
     /// DS2 `FLVER` character models face `-Z` in bind space, so a `PI` yaw offset aligns the
     /// rendered mesh with world movement forward (`+Z` at `yaw == 0`).
     pub fn world_matrix(&self) -> Mat4 {
         Mat4::from_rotation_translation(
-            Quat::from_rotation_y(self.yaw + std::f32::consts::PI),
+            Quat::from_rotation_y(self.facing_yaw + std::f32::consts::PI),
             self.foot_position(),
         )
     }
@@ -505,7 +510,7 @@ impl PlayerCharacterController {
         self.action_direction = if world_dir.length_squared() > 1e-4 {
             world_dir.normalize()
         } else {
-            let (sy, cy) = self.yaw.sin_cos();
+            let (sy, cy) = self.facing_yaw.sin_cos();
             Vec3::new(sy, 0.0, cy)
         };
         Ok(())
@@ -525,7 +530,7 @@ impl PlayerCharacterController {
         };
         self.state_machine
             .transition_with_cancel_window(next, Some(BACKSTEP_CANCEL_FRAME))?;
-        let (sy, cy) = self.yaw.sin_cos();
+        let (sy, cy) = self.facing_yaw.sin_cos();
         self.action_direction = Vec3::new(-sy, 0.0, -cy);
         Ok(())
     }
@@ -545,7 +550,12 @@ impl PlayerCharacterController {
             (12, 6, 34, DEFAULT_ATTACK_STAMINA_COST)
         };
         self.spend_stamina(cost)?;
-        let total = self.clip_frames.attack.unwrap_or(fallback);
+        let total = if heavy {
+            self.clip_frames.heavy_attack
+        } else {
+            self.clip_frames.attack
+        }
+        .unwrap_or(fallback);
         let startup = startup.min(total);
         let active = active.min(total - startup);
         let next = ActionState::Attack {
@@ -554,7 +564,9 @@ impl PlayerCharacterController {
             active,
             recovery: total - startup - active,
         };
-        self.state_machine.transition(next)
+        self.state_machine.transition(next)?;
+        self.heavy_attack = heavy;
+        Ok(())
     }
 
     /// Discard pending taps on focus or camera mode changes.
@@ -573,7 +585,7 @@ impl PlayerCharacterController {
             clip_frames: self.clip_frames.jump.unwrap_or_default(),
             landed_at: None,
         })?;
-        self.action_direction = Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos());
+        self.action_direction = Vec3::new(self.facing_yaw.sin(), 0.0, self.facing_yaw.cos());
         self.vertical_velocity = 4.2;
         self.grounded = false;
         Ok(())
@@ -639,11 +651,11 @@ impl PlayerCharacterController {
                     };
                     horiz_vel = wish_dir * speed;
                     self.gait = gait;
-                    if !input.strafe && wish_dir.length_squared() > 1e-4 {
-                        self.yaw = turn_towards(
-                            self.yaw,
+                    if gait != LocomotionGait::Strafe {
+                        self.facing_yaw = turn_towards(
+                            self.facing_yaw,
                             wish_dir.x.atan2(wish_dir.z),
-                            if can_sprint { 7.0 } else { 12.0 },
+                            if can_sprint { 6.0 } else { 10.0 },
                         );
                     }
                     let _ = self.state_machine.transition(ActionState::Locomotion);
@@ -824,8 +836,8 @@ mod tests {
             assert!((turn_towards(next, target, 12.) - target).abs() < 1e-5);
         }
         let (world, mut player) = grounded_player();
-        for (sprint, rate) in [(false, 12.), (true, 7.)] {
-            player.yaw = 0.;
+        for (sprint, rate) in [(false, 10.), (true, 6.)] {
+            player.facing_yaw = 0.;
             player.step_frame(
                 &world,
                 &LocomotionInput {
@@ -834,7 +846,32 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert!((player.yaw - rate * FIXED_DT_60HZ).abs() < 1e-5);
+            assert!((player.facing_yaw - rate * FIXED_DT_60HZ).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn reversing_movement_pivots_the_model_over_multiple_ticks() {
+        for (speed, sprint, rate) in [(0.4, false, 10.), (1., false, 10.), (1., true, 6.)] {
+            let (world, mut player) = grounded_player();
+            let mut input = LocomotionInput {
+                move_stick: Vec2::Y * speed,
+                sprint,
+                ..Default::default()
+            };
+            player.step_frame(&world, &input);
+            input.move_stick *= -1.;
+            let mut forward = Vec3::Z;
+            for tick in 1..=34 {
+                player.step_frame(&world, &input);
+                let next = player.world_matrix().transform_vector3(Vec3::NEG_Z);
+                assert!(forward.angle_between(next) <= rate * FIXED_DT_60HZ + 1e-4);
+                if tick == 1 {
+                    assert!(next.z > 0.9 && next.x.abs() > 0.05);
+                }
+                forward = next;
+            }
+            assert!(forward.abs_diff_eq(Vec3::NEG_Z, 1e-5));
         }
     }
 
@@ -877,7 +914,7 @@ mod tests {
                         LocomotionGait::Backstep
                     }
                 );
-                assert_eq!(player.yaw, 0.);
+                assert_eq!(player.facing_yaw, 0.);
                 invulnerable += u32::from(player.state_machine.is_invulnerable());
             }
             assert_eq!(player.state_machine.state(), ActionState::Idle);
@@ -914,7 +951,7 @@ mod tests {
                 player.clip_frames.jump = Some(85);
             }
             let start = player.position;
-            let launch_yaw = player.yaw;
+            let launch_yaw = player.facing_yaw;
             let stamina = player.stamina;
             player.step_frame(&world, &input);
             assert!(player.vertical_velocity > 0. && player.stamina < stamina);
@@ -929,7 +966,7 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                assert_eq!(player.yaw, launch_yaw);
+                assert_eq!(player.facing_yaw, launch_yaw);
                 assert_eq!(player.playback_state.current_frame(), frame);
                 falling |= player.vertical_velocity < 0.;
                 if player.grounded {
@@ -970,6 +1007,7 @@ mod tests {
             },
         );
         assert!(heavy.stamina < light.stamina);
+        assert!(heavy.heavy_attack && !light.heavy_attack);
         for _ in 1..12 {
             light.step_frame(&world, &LocomotionInput::default());
             heavy.step_frame(&world, &LocomotionInput::default());
@@ -1009,7 +1047,7 @@ mod tests {
                 );
                 assert_eq!(player.gait, gait);
                 assert_eq!(player.playback_state.current_frame(), frame);
-                assert_eq!(player.yaw, 0.);
+                assert_eq!(player.facing_yaw, 0.);
             }
             assert_eq!(player.state_machine.state(), ActionState::Idle);
         }
