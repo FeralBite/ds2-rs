@@ -18,6 +18,7 @@ pub mod dcx;
 pub mod dds;
 pub mod flver;
 pub mod fmg;
+pub mod hkx;
 pub mod morpheme;
 pub mod msb;
 pub mod param;
@@ -29,11 +30,17 @@ pub use bnd4::{Bnd4Archive, Bxf4Archive};
 pub use dcx::{DcxCompression, DcxHeader, decompress_dcx, decompress_if_dcx, is_dcx};
 pub use dds::{DdsImage, DdsMipLevel, DdsPixelFormat};
 pub use flver::{
-    Flver2, FlverBone, FlverFaceSet, FlverHeader, FlverLayoutMember, FlverLayoutSemantic,
-    FlverLayoutType, FlverMaterial, FlverMesh, FlverTextureSlot, FlverVertex,
+    DUMMY_LEFT_HAND_WEAPON, DUMMY_RIGHT_HAND_WEAPON, Flver2, FlverBone, FlverDummy, FlverFaceSet,
+    FlverHeader, FlverLayoutMember, FlverLayoutSemantic, FlverLayoutType, FlverMaterial, FlverMesh,
+    FlverTextureSlot, FlverVertex,
 };
 pub use fmg::{FmgCatalog, FmgTable, LocalizedItemText};
-pub use msb::{MsbFile, MsbMapPiecePart, MsbModelEntry, MsbModelType};
+pub use hkx::{HkxCollisionMesh, HkxConvexHull, HkxTriMesh, map_collision_archive_stem};
+pub use morpheme::{
+    MorphemeAssetKind, MorphemeBundle, MorphemeBundleChunk, MorphemeBundleHeader, MorphemeRig,
+    NsaAnimationClip, NsaBoneTrack, morpheme_to_flver_quat, morpheme_to_flver_translation,
+};
+pub use msb::{MsbCollisionPart, MsbFile, MsbMapPiecePart, MsbModelEntry, MsbModelType};
 pub use param::{ParamFile, ParamRowDescriptor, ParamTable};
 pub use paramdef::{
     DecodedParamField, DecodedParamRow, ParamDef, ParamFieldDef, ParamFieldType, ParamValue,

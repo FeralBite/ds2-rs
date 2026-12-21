@@ -24,9 +24,8 @@ impl MsbModelType {
             0 => Self::MapPiece,
             1 => Self::Object,
             2 => Self::Enemy,
-            3 => Self::Player,
-            4 => Self::Collision,
-            5 => Self::Navmesh,
+            3 => Self::Collision,
+            4 => Self::Navmesh,
             other => Self::Other(other),
         }
     }
@@ -63,11 +62,41 @@ impl MsbMapPiecePart {
     }
 }
 
-/// Parsed `.msb` map placement data (`MODEL_PARAM_ST` and `PARTS_PARAM_ST` `MapPiece` entries).
+/// Static `Collision` placement from `PARTS_PARAM_ST` (`part_type == 3`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MsbCollisionPart {
+    pub name: String,
+    pub type_index: u16,
+    pub model_index: u32,
+    pub model_name: String,
+    pub translation: Vec3,
+    pub rotation_deg: Vec3,
+    pub scale: Vec3,
+}
+
+impl MsbCollisionPart {
+    /// Computes the local-to-world matrix in Left-Handed Y-Up space (1:1 with `FLVER` space).
+    pub fn world_matrix(&self) -> Mat4 {
+        let rx = self.rotation_deg.x.to_radians();
+        let ry = self.rotation_deg.y.to_radians();
+        let rz = self.rotation_deg.z.to_radians();
+        let rot = Quat::from_euler(EulerRot::YXZ, ry, rx, rz);
+        Mat4::from_scale_rotation_translation(self.scale, rot, self.translation)
+    }
+
+    /// Returns `true` for `h99_*` killplanes/triggers that should be excluded from walkable ground.
+    pub fn is_killplane_or_trigger(&self) -> bool {
+        self.model_name.to_ascii_lowercase().starts_with("h99")
+            || self.name.to_ascii_lowercase().starts_with("h99")
+    }
+}
+
+/// Parsed `.msb` map placement data (`MODEL_PARAM_ST` and `PARTS_PARAM_ST` entries).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MsbFile {
     pub models: Vec<MsbModelEntry>,
     pub map_pieces: Vec<MsbMapPiecePart>,
+    pub collisions: Vec<MsbCollisionPart>,
 }
 
 impl MsbFile {
@@ -92,6 +121,7 @@ impl MsbFile {
 
         let mut models = Vec::new();
         let mut map_pieces = Vec::new();
+        let mut collisions = Vec::new();
         let mut section_offset = header_size.max(0x10);
 
         while section_offset != 0 {
@@ -163,6 +193,21 @@ impl MsbFile {
                                 rotation_deg: Vec3::new(rx, ry, rz),
                                 scale: Vec3::new(sx, sy, sz),
                             });
+                        } else if part_type == 3 {
+                            let name = read_msb_string(&cursor, eo + rel_name_off, unicode)?;
+                            let model_name = models
+                                .get(model_index as usize)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_default();
+                            collisions.push(MsbCollisionPart {
+                                name,
+                                type_index,
+                                model_index,
+                                model_name,
+                                translation: Vec3::new(tx, ty, tz),
+                                rotation_deg: Vec3::new(rx, ry, rz),
+                                scale: Vec3::new(sx, sy, sz),
+                            });
                         }
                     }
                 }
@@ -172,7 +217,11 @@ impl MsbFile {
             section_offset = next_section_offset;
         }
 
-        Ok(Self { models, map_pieces })
+        Ok(Self {
+            models,
+            map_pieces,
+            collisions,
+        })
     }
 }
 

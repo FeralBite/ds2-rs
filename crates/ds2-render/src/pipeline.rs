@@ -12,7 +12,48 @@ use crate::{CameraUniform, DEPTH_FORMAT, RenderError, Renderer};
 /// Default alpha-cutout threshold for `_alp` / `_edge` materials.
 pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
 
-/// Packed GPU vertex matching `VertexInput` in `shader.wgsl` (48 bytes).
+/// Maximum number of bones uploaded per GPU skeletal skinning palette (`8192` bytes).
+pub const MAX_SKIN_BONES: usize = 128;
+
+/// Uniform buffer storing up to [`MAX_SKIN_BONES`] skinning matrices (`@group(2) @binding(0)`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BonePaletteUniform {
+    pub bones: [[[f32; 4]; 4]; MAX_SKIN_BONES],
+}
+
+impl Default for BonePaletteUniform {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl BonePaletteUniform {
+    /// Returns a bone palette filled with identity matrices (used for static meshes and weapons).
+    pub fn identity() -> Self {
+        Self {
+            bones: [Mat4::IDENTITY.to_cols_array_2d(); MAX_SKIN_BONES],
+        }
+    }
+
+    /// Copies up to [`MAX_SKIN_BONES`] skinning matrices into a uniform buffer, padding unused
+    /// slots with identity matrices.
+    pub fn from_matrices(matrices: &[Mat4]) -> Self {
+        let mut out = Self::identity();
+        for (dst, src) in out.bones.iter_mut().zip(matrices.iter()) {
+            *dst = src.to_cols_array_2d();
+        }
+        out
+    }
+}
+
+/// Composes an attached weapon/shield world matrix from the character's world transform and a
+/// `FLVER2` `Dummy` socket matrix in character-local space.
+pub fn compose_attached_weapon_matrix(character_world: Mat4, socket_local: Mat4) -> Mat4 {
+    character_world * socket_local
+}
+
+/// Packed GPU vertex matching `VertexInput` in `shader.wgsl` (80 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuVertex {
@@ -20,14 +61,18 @@ pub struct GpuVertex {
     pub normal: [f32; 3],
     pub uv0: [f32; 2],
     pub color: [f32; 4],
+    pub bone_indices: [u32; 4],
+    pub bone_weights: [f32; 4],
 }
 
 impl GpuVertex {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x2,
         3 => Float32x4,
+        11 => Uint32x4,
+        12 => Float32x4,
     ];
 
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -331,6 +376,8 @@ pub struct ScenePipeline {
     pub lighting_buffer: wgpu::Buffer,
     pub global_bind_group: wgpu::BindGroup,
     pub material_bind_group_layout: wgpu::BindGroupLayout,
+    pub bone_bind_group_layout: wgpu::BindGroupLayout,
+    pub identity_bone_bind_group: wgpu::BindGroup,
     pub sampler: wgpu::Sampler,
 }
 
@@ -402,9 +449,28 @@ impl ScenePipeline {
                 ],
             });
 
+        let bone_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ds2-bone-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ds2-scene-pipeline-layout"),
-            bind_group_layouts: &[Some(&global_layout), Some(&material_bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&global_layout),
+                Some(&material_bind_group_layout),
+                Some(&bone_bind_group_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -493,6 +559,21 @@ impl ScenePipeline {
             ..Default::default()
         });
 
+        let identity_palette = BonePaletteUniform::identity();
+        let identity_bone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ds2-identity-bones"),
+            contents: bytemuck::bytes_of(&identity_palette),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let identity_bone_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ds2-identity-bone-bg"),
+            layout: &bone_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: identity_bone_buffer.as_entire_binding(),
+            }],
+        });
+
         Self {
             pipeline_culled,
             pipeline_double_sided,
@@ -500,6 +581,8 @@ impl ScenePipeline {
             lighting_buffer,
             global_bind_group,
             material_bind_group_layout,
+            bone_bind_group_layout,
+            identity_bone_bind_group,
             sampler,
         }
     }
@@ -519,11 +602,42 @@ struct GpuModel {
     instance_count: u32,
 }
 
+struct GpuSkinnedPart {
+    submeshes: Vec<GpuSubmesh>,
+    bone_buffer: wgpu::Buffer,
+    bone_bind_group: wgpu::BindGroup,
+}
+
+struct GpuAttachedItem {
+    submeshes: Vec<GpuSubmesh>,
+    instance_buffer: wgpu::Buffer,
+}
+
+struct GpuPlayerActor {
+    instance_buffer: wgpu::Buffer,
+    parts: Vec<GpuSkinnedPart>,
+    attached_items: Vec<GpuAttachedItem>,
+}
+
 /// CPU-side model + instances descriptor passed into [`GpuScene::upload`].
 pub struct SceneModelInput<'a> {
     pub name: &'a str,
     pub flver: &'a Flver2,
     pub instances: &'a [Mat4],
+}
+
+/// CPU-side skinned mesh part (e.g. armor piece) bound to a bone palette.
+pub struct SkinnedMeshInput<'a> {
+    pub name: &'a str,
+    pub flver: &'a Flver2,
+    pub skin_matrices: &'a [Mat4],
+}
+
+/// CPU-side rigid item (e.g. right-hand weapon) attached to a `FLVER2` `Dummy` socket.
+pub struct AttachedItemInput<'a> {
+    pub name: &'a str,
+    pub flver: &'a Flver2,
+    pub world_matrix: Mat4,
 }
 
 /// GPU-resident scene containing uploaded textures, materials, meshes, and instanced transforms.
@@ -532,6 +646,7 @@ pub struct GpuScene {
     _textures: Vec<GpuTexture>,
     material_bind_groups: Vec<wgpu::BindGroup>,
     models: Vec<GpuModel>,
+    player_actor: Option<GpuPlayerActor>,
 }
 
 impl GpuScene {
@@ -623,6 +738,8 @@ impl GpuScene {
                         normal: v.normal.to_array(),
                         uv0: v.uv0.to_array(),
                         color: v.color.to_array(),
+                        bone_indices: [0, 0, 0, 0],
+                        bone_weights: [1.0, 0.0, 0.0, 0.0],
                     })
                     .collect();
 
@@ -682,7 +799,134 @@ impl GpuScene {
             _textures: gpu_textures,
             material_bind_groups,
             models,
+            player_actor: None,
         })
+    }
+
+    /// Uploads a skinned player character (multiple armor/body parts) and rigidly attached items
+    /// (weapons/shields) to render alongside static map geometry.
+    pub fn set_player_actor(
+        &mut self,
+        renderer: &Renderer,
+        textures_by_stem: &HashMap<String, DdsImage>,
+        character_world: Mat4,
+        parts_input: &[SkinnedMeshInput<'_>],
+        attached_input: &[AttachedItemInput<'_>],
+    ) -> Result<(), RenderError> {
+        let device = renderer.device();
+        let mut tex_idx_by_stem: HashMap<String, usize> = HashMap::new();
+        let mut mat_bg_cache: HashMap<(usize, bool), usize> = HashMap::new();
+
+        let inst_data = [InstanceTransform::from_mat4(character_world)];
+        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ds2-player-instance"),
+            contents: bytemuck::cast_slice(&inst_data),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let mut parts = Vec::with_capacity(parts_input.len());
+        for part in parts_input {
+            let submeshes = upload_flver_submeshes(
+                renderer,
+                &self.pipeline,
+                part.name,
+                part.flver,
+                true,
+                textures_by_stem,
+                &mut self._textures,
+                &mut tex_idx_by_stem,
+                &mut self.material_bind_groups,
+                &mut mat_bg_cache,
+            )?;
+            if submeshes.is_empty() {
+                continue;
+            }
+            let palette = BonePaletteUniform::from_matrices(part.skin_matrices);
+            let bone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ds2-player-bone-palette"),
+                contents: bytemuck::bytes_of(&palette),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let bone_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ds2-player-bone-bg"),
+                layout: &self.pipeline.bone_bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bone_buffer.as_entire_binding(),
+                }],
+            });
+            parts.push(GpuSkinnedPart {
+                submeshes,
+                bone_buffer,
+                bone_bind_group,
+            });
+        }
+
+        let mut attached_items = Vec::with_capacity(attached_input.len());
+        for item in attached_input {
+            let submeshes = upload_flver_submeshes(
+                renderer,
+                &self.pipeline,
+                item.name,
+                item.flver,
+                false,
+                textures_by_stem,
+                &mut self._textures,
+                &mut tex_idx_by_stem,
+                &mut self.material_bind_groups,
+                &mut mat_bg_cache,
+            )?;
+            if submeshes.is_empty() {
+                continue;
+            }
+            let item_inst = [InstanceTransform::from_mat4(item.world_matrix)];
+            let item_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(item.name),
+                contents: bytemuck::cast_slice(&item_inst),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            attached_items.push(GpuAttachedItem {
+                submeshes,
+                instance_buffer: item_buf,
+            });
+        }
+
+        self.player_actor = Some(GpuPlayerActor {
+            instance_buffer,
+            parts,
+            attached_items,
+        });
+        Ok(())
+    }
+
+    /// Updates the player character's world matrix, per-part bone palettes, and attached item
+    /// world matrices without rebuilding GPU geometry buffers.
+    pub fn update_player_actor(
+        &mut self,
+        renderer: &Renderer,
+        character_world: Mat4,
+        part_palettes: &[&[Mat4]],
+        attached_worlds: &[Mat4],
+    ) {
+        let Some(actor) = &self.player_actor else {
+            return;
+        };
+        let char_inst = InstanceTransform::from_mat4(character_world);
+        renderer
+            .queue()
+            .write_buffer(&actor.instance_buffer, 0, bytemuck::bytes_of(&char_inst));
+        for (part, mats) in actor.parts.iter().zip(part_palettes.iter()) {
+            let palette = BonePaletteUniform::from_matrices(mats);
+            renderer
+                .queue()
+                .write_buffer(&part.bone_buffer, 0, bytemuck::bytes_of(&palette));
+        }
+        for (item, &world) in actor.attached_items.iter().zip(attached_worlds.iter()) {
+            let inst = InstanceTransform::from_mat4(world);
+            renderer
+                .queue()
+                .write_buffer(&item.instance_buffer, 0, bytemuck::bytes_of(&inst));
+        }
     }
 
     /// Returns the number of uploaded GPU models.
@@ -740,6 +984,7 @@ impl GpuScene {
             });
 
             pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
+            pass.set_bind_group(2, &self.pipeline.identity_bone_bind_group, &[]);
             for model in &self.models {
                 pass.set_vertex_buffer(1, model.instance_buffer.slice(..));
                 for sub in &model.submeshes {
@@ -753,6 +998,56 @@ impl GpuScene {
                     pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
                     pass.set_index_buffer(sub.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..sub.index_count, 0, 0..model.instance_count);
+                }
+            }
+
+            if let Some(actor) = &self.player_actor {
+                pass.set_vertex_buffer(1, actor.instance_buffer.slice(..));
+                for part in &actor.parts {
+                    pass.set_bind_group(2, &part.bone_bind_group, &[]);
+                    for sub in &part.submeshes {
+                        let pipe = if sub.cull_backfaces {
+                            &self.pipeline.pipeline_culled
+                        } else {
+                            &self.pipeline.pipeline_double_sided
+                        };
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(
+                            1,
+                            &self.material_bind_groups[sub.material_bg_idx],
+                            &[],
+                        );
+                        pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            sub.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
+                }
+
+                pass.set_bind_group(2, &self.pipeline.identity_bone_bind_group, &[]);
+                for item in &actor.attached_items {
+                    pass.set_vertex_buffer(1, item.instance_buffer.slice(..));
+                    for sub in &item.submeshes {
+                        let pipe = if sub.cull_backfaces {
+                            &self.pipeline.pipeline_culled
+                        } else {
+                            &self.pipeline.pipeline_double_sided
+                        };
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(
+                            1,
+                            &self.material_bind_groups[sub.material_bg_idx],
+                            &[],
+                        );
+                        pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            sub.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
                 }
             }
         }
@@ -793,6 +1088,126 @@ impl GpuScene {
         renderer.queue().present(frame);
         Ok(true)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_flver_submeshes(
+    renderer: &Renderer,
+    pipeline: &ScenePipeline,
+    label: &str,
+    flver: &Flver2,
+    skinned: bool,
+    textures_by_stem: &HashMap<String, DdsImage>,
+    gpu_textures: &mut Vec<GpuTexture>,
+    tex_idx_by_stem: &mut HashMap<String, usize>,
+    material_bind_groups: &mut Vec<wgpu::BindGroup>,
+    mat_bg_cache: &mut HashMap<(usize, bool), usize>,
+) -> Result<Vec<GpuSubmesh>, RenderError> {
+    let device = renderer.device();
+    let mut submeshes = Vec::new();
+    for mesh in &flver.meshes {
+        if mesh.vertices.is_empty() {
+            continue;
+        }
+        let mat = flver.materials.get(mesh.material_index);
+        let alpha_cutout = mat.is_some_and(|m| m.uses_alpha_cutout());
+        let tex_idx = if let Some(stem) = mat.and_then(|m| m.diffuse_texture_stem()) {
+            if let Some(&cached) = tex_idx_by_stem.get(&stem) {
+                cached
+            } else if let Some(dds) = textures_by_stem.get(&stem) {
+                let uploaded = upload_dds_texture(renderer, &stem, dds, true)?;
+                let idx = gpu_textures.len();
+                gpu_textures.push(uploaded);
+                tex_idx_by_stem.insert(stem, idx);
+                idx
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let material_bg_idx = get_or_create_material_bg(
+            device,
+            &pipeline.material_bind_group_layout,
+            &pipeline.sampler,
+            &gpu_textures[tex_idx].view,
+            tex_idx,
+            alpha_cutout,
+            material_bind_groups,
+            mat_bg_cache,
+        );
+
+        let has_base_lod = mesh.face_sets.iter().any(|fs| fs.is_base_lod());
+        let mut culled_indices = Vec::new();
+        let mut double_sided_indices = Vec::new();
+        for fs in &mesh.face_sets {
+            if has_base_lod && !fs.is_base_lod() {
+                continue;
+            }
+            if fs.cull_backfaces {
+                culled_indices.extend_from_slice(&fs.indices);
+            } else {
+                double_sided_indices.extend_from_slice(&fs.indices);
+            }
+        }
+        if culled_indices.is_empty() && double_sided_indices.is_empty() {
+            continue;
+        }
+
+        let gpu_verts: Vec<GpuVertex> = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let (bone_indices, bone_weights) = if skinned {
+                    let (idx16, w) = mesh.resolve_vertex_skinning(v);
+                    (
+                        [
+                            u32::from(idx16[0]),
+                            u32::from(idx16[1]),
+                            u32::from(idx16[2]),
+                            u32::from(idx16[3]),
+                        ],
+                        w,
+                    )
+                } else {
+                    ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+                };
+                GpuVertex {
+                    position: v.position.to_array(),
+                    normal: v.normal.to_array(),
+                    uv0: v.uv0.to_array(),
+                    color: v.color.to_array(),
+                    bone_indices,
+                    bone_weights,
+                }
+            })
+            .collect();
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&gpu_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        for (cull_backfaces, indices) in [(true, culled_indices), (false, double_sided_indices)] {
+            if indices.is_empty() {
+                continue;
+            }
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            submeshes.push(GpuSubmesh {
+                vertex_buffer: vertex_buffer.clone(),
+                index_buffer,
+                index_count: indices.len() as u32,
+                material_bg_idx,
+                cull_backfaces,
+            });
+        }
+    }
+    Ok(submeshes)
 }
 
 #[allow(clippy::too_many_arguments)]

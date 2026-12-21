@@ -1,7 +1,12 @@
-//! Clean-room parser for NaturalMotion Morpheme binary bundle (`.nmb`) headers.
+//! Clean-room parser for NaturalMotion Morpheme binary bundles (`.nmb`) and
+//! compressed animation clips (`.nsa`).
 
+use std::collections::BTreeMap;
+
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::dcx::decompress_if_dcx;
 use crate::{BinaryCursor, FormatError};
 
 /// Classification of a Morpheme binary bundle chunk used by Dark Souls II animation assets.
@@ -26,7 +31,7 @@ impl From<u32> for MorphemeAssetKind {
     }
 }
 
-/// Clean-room header descriptor for Morpheme `.nmb` runtime animation bundles.
+/// Clean-room header descriptor for Morpheme `NMB1` runtime animation bundles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MorphemeBundleHeader {
     pub platform_tag: u32,
@@ -63,6 +68,558 @@ impl MorphemeBundleHeader {
     }
 }
 
+/// Converts a Morpheme right-handed Z-up translation vector to `FLVER` left-handed Y-up space.
+pub fn morpheme_to_flver_translation(t: Vec3) -> Vec3 {
+    Vec3::new(t.x, t.z, t.y)
+}
+
+/// Converts a Morpheme right-handed Z-up quaternion to `FLVER` left-handed Y-up space.
+pub fn morpheme_to_flver_quat(q: Quat) -> Quat {
+    Quat::from_xyzw(-q.x, -q.z, -q.y, q.w).normalize()
+}
+
+/// Raw chunk descriptor inside a retail Morpheme 4.x `SimpleBundle` (`.nmb`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MorphemeBundleChunk {
+    pub asset_type: u32,
+    pub asset_id: u32,
+    pub guid: [u8; 16],
+    pub alignment: u32,
+    pub platform_flags: u32,
+    pub payload_offset: usize,
+    pub payload_size: usize,
+}
+
+/// Minimal `AnimRigDef` descriptor extracted from a Morpheme `.nmb` bundle (`asset_type == 1`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MorphemeRig {
+    pub hierarchy_offset: u64,
+    pub bone_name_map_offset: u64,
+    pub bind_pose_offset: u64,
+}
+
+/// Parsed Morpheme 4.x `SimpleBundle` (`.nmb`) container.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MorphemeBundle {
+    pub chunks: Vec<MorphemeBundleChunk>,
+    pub rigs: Vec<MorphemeRig>,
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+impl MorphemeBundle {
+    /// Parses a retail Morpheme 4.x `SimpleBundle` (48-byte chunk header with `magic == 0x18`,
+    /// `version == 10`).
+    pub fn parse_simple_bundle(bytes: &[u8]) -> Result<Self, FormatError> {
+        let data = decompress_if_dcx(bytes)?;
+        let mut chunks = Vec::new();
+        let mut rigs = Vec::new();
+        let mut pos = 0usize;
+
+        while pos + 0x30 <= data.len() {
+            let mut cursor = BinaryCursor::new(&data);
+            cursor.seek(pos, "Morpheme chunk header")?;
+            let magic = cursor.read_u32_le("Morpheme chunk magic")?;
+            let version = cursor.read_u32_le("Morpheme chunk version")?;
+            if magic != 0x18 || version != 10 {
+                break;
+            }
+            let asset_type = cursor.read_u32_le("Morpheme asset_type")?;
+            let asset_id = cursor.read_u32_le("Morpheme asset_id")?;
+            let guid = cursor.read_array::<16>("Morpheme guid")?;
+            let data_size = cursor.read_u64_le("Morpheme data_size")? as usize;
+            let alignment = cursor.read_u32_le("Morpheme alignment")?.max(1);
+            let platform_flags = cursor.read_u32_le("Morpheme platform_flags")?;
+
+            let payload_start = align_up(pos + 0x30, alignment as usize);
+            let payload_end =
+                payload_start
+                    .checked_add(data_size)
+                    .ok_or(FormatError::UnexpectedEof {
+                        context: "Morpheme chunk payload",
+                        offset: payload_start,
+                        needed: data_size,
+                    })?;
+            if payload_end > data.len() {
+                return Err(FormatError::UnexpectedEof {
+                    context: "Morpheme chunk payload",
+                    offset: data.len(),
+                    needed: payload_end - data.len(),
+                });
+            }
+
+            if asset_type == 1 && data_size >= 0x40 {
+                let p = &data[payload_start..payload_end];
+                rigs.push(MorphemeRig {
+                    hierarchy_offset: read_u64_le(p, 0x20),
+                    bone_name_map_offset: read_u64_le(p, 0x30),
+                    bind_pose_offset: read_u64_le(p, 0x38),
+                });
+            }
+
+            chunks.push(MorphemeBundleChunk {
+                asset_type,
+                asset_id,
+                guid,
+                alignment,
+                platform_flags,
+                payload_offset: payload_start,
+                payload_size: data_size,
+            });
+            pos = align_up(payload_end, 4);
+        }
+
+        if chunks.is_empty() {
+            return Err(FormatError::MalformedRecord {
+                format: "Morpheme",
+                detail: "no valid SimpleBundle chunks found".to_owned(),
+            });
+        }
+
+        Ok(Self { chunks, rigs })
+    }
+}
+
+/// Decoded local translation/rotation track for a single bone in `FLVER` LH Y-Up space.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NsaBoneTrack {
+    pub bone_index: usize,
+    pub translations: Vec<Vec3>,
+    pub rotations: Vec<Quat>,
+}
+
+/// Decoded Morpheme `.nsa` (`AnimSourceNSA`) animation clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NsaAnimationClip {
+    pub name: String,
+    pub duration: f32,
+    pub sample_frequency: f32,
+    pub rig_bone_count: u32,
+    pub tracks: Vec<NsaBoneTrack>,
+    /// Root-motion translation samples in `FLVER` Left-Handed Y-Up meters.
+    pub root_motion: Vec<Vec3>,
+}
+
+impl NsaAnimationClip {
+    /// Constructs a synthetic clip for CI-safe unit tests and runtime fallback poses.
+    pub fn from_synthetic_tracks(
+        name: impl Into<String>,
+        duration: f32,
+        sample_frequency: f32,
+        rig_bone_count: u32,
+        tracks: Vec<NsaBoneTrack>,
+        root_motion: Vec<Vec3>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            duration: duration.max(0.0),
+            sample_frequency: sample_frequency.max(1.0),
+            rig_bone_count,
+            tracks,
+            root_motion,
+        }
+    }
+
+    /// Parses a Morpheme 4.x `AnimSourceNSA` binary buffer (`.nsa` or `.nsa.dcx`).
+    ///
+    /// Decodes header metadata (`duration`, `sample_frequency`, `rig_bone_count`), static
+    /// position/rotation tracks (`StaticSectionNSA`), dynamic quantized tracks (`SectionDataNSA`),
+    /// and root-motion samples (`TrajectorySourceNSA`), converting from Morpheme RH Z-up to
+    /// `FLVER` LH Y-up space.
+    pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, FormatError> {
+        let data = decompress_if_dcx(bytes)?;
+        if data.len() < 0xC0 {
+            return Err(FormatError::UnexpectedEof {
+                context: "NSA AnimSourceNSA header",
+                offset: data.len(),
+                needed: 0xC0 - data.len(),
+            });
+        }
+        let duration = read_f32_le(&data, 0x28);
+        let sample_frequency = read_f32_le(&data, 0x2C);
+        let rig_bone_count = read_u32_le(&data, 0x30);
+        let num_sections = read_u32_le(&data, 0x34) as usize;
+
+        if !duration.is_finite()
+            || duration < 0.0
+            || !sample_frequency.is_finite()
+            || sample_frequency <= 0.0
+            || rig_bone_count == 0
+            || rig_bone_count > 1024
+        {
+            return Err(FormatError::MalformedRecord {
+                format: "NSA",
+                detail: format!(
+                    "invalid header duration={duration} freq={sample_frequency} bones={rig_bone_count}"
+                ),
+            });
+        }
+
+        let static_pos_chans_ptr = read_u64_le(&data, 0x40) as usize;
+        let static_rot_chans_ptr = read_u64_le(&data, 0x48) as usize;
+        let dyn_pos_tables_ptr = read_u64_le(&data, 0x50) as usize;
+        let dyn_rot_tables_ptr = read_u64_le(&data, 0x58) as usize;
+        let pos_means_qmin = read_vec3_le(&data, 0x60);
+        let pos_means_qext = read_vec3_le(&data, 0x6C);
+        let num_pos_qsets = read_u32_le(&data, 0x78) as usize;
+        let num_rot_qsets = read_u32_le(&data, 0x7C) as usize;
+        let pos_qsets_ptr = read_u64_le(&data, 0x80) as usize;
+        let rot_qsets_ptr = read_u64_le(&data, 0x88) as usize;
+        let static_sec_ptr = read_u64_le(&data, 0x90) as usize;
+        let sec_ptrs_ptr = read_u64_le(&data, 0xB0) as usize;
+        let traj_ptr = read_u64_le(&data, 0xB8) as usize;
+
+        let pos_qsets = read_qsets(&data, pos_qsets_ptr, num_pos_qsets);
+        let rot_qsets = read_qsets(&data, rot_qsets_ptr, num_rot_qsets);
+
+        let mut track_map: BTreeMap<usize, NsaBoneTrack> = BTreeMap::new();
+
+        // 1. Static tracks (`StaticSectionNSA`)
+        let static_pos_chans = read_channel_set_table(&data, static_pos_chans_ptr);
+        let static_rot_chans = read_channel_set_table(&data, static_rot_chans_ptr);
+        if static_sec_ptr > 0 && static_sec_ptr.saturating_add(0x48) <= data.len() {
+            let s_base = static_sec_ptr;
+            let p_cnt = read_u32_le(&data, s_base) as usize;
+            let r_cnt = read_u32_le(&data, s_base + 0x04) as usize;
+            let pos_qmin = read_vec3_le(&data, s_base + 0x08);
+            let pos_qext = read_vec3_le(&data, s_base + 0x14);
+            let rot_qmin = read_vec3_le(&data, s_base + 0x20);
+            let rot_qext = read_vec3_le(&data, s_base + 0x2C);
+            let pos_rel = read_u64_le(&data, s_base + 0x38) as usize;
+            let rot_rel = read_u64_le(&data, s_base + 0x40) as usize;
+
+            if pos_rel > 0 {
+                let p_start = s_base.saturating_add(pos_rel);
+                for (ci, &chan) in static_pos_chans.iter().take(p_cnt).enumerate() {
+                    let off = p_start.saturating_add(ci * 6);
+                    if off.saturating_add(6) > data.len() {
+                        break;
+                    }
+                    let u0 = read_u16_le(&data, off) as f32;
+                    let u1 = read_u16_le(&data, off + 2) as f32;
+                    let u2 = read_u16_le(&data, off + 4) as f32;
+                    let p = pos_qmin + Vec3::new(u0, u1, u2) * pos_qext;
+                    let bone_idx = chan as usize;
+                    let entry = track_map.entry(bone_idx).or_insert_with(|| NsaBoneTrack {
+                        bone_index: bone_idx,
+                        ..Default::default()
+                    });
+                    entry.translations.push(morpheme_to_flver_translation(p));
+                }
+            }
+
+            if rot_rel > 0 {
+                let r_start = s_base.saturating_add(rot_rel);
+                for (ci, &chan) in static_rot_chans.iter().take(r_cnt).enumerate() {
+                    let off = r_start.saturating_add(ci * 6);
+                    if off.saturating_add(6) > data.len() {
+                        break;
+                    }
+                    let u0 = read_u16_le(&data, off) as f32;
+                    let u1 = read_u16_le(&data, off + 2) as f32;
+                    let u2 = read_u16_le(&data, off + 4) as f32;
+                    let v = rot_qmin + Vec3::new(u0, u1, u2) * rot_qext;
+                    let q = morpheme_to_flver_quat(tqa_to_quat(v));
+                    let bone_idx = chan as usize;
+                    let entry = track_map.entry(bone_idx).or_insert_with(|| NsaBoneTrack {
+                        bone_index: bone_idx,
+                        ..Default::default()
+                    });
+                    entry.rotations.push(q);
+                }
+            }
+        }
+
+        // 2. Dynamic tracks (`SectionDataNSA`)
+        for sec_idx in 0..num_sections {
+            let Some(sec_base) =
+                read_u64_opt(&data, sec_ptrs_ptr.saturating_add(sec_idx * 8)).map(|v| v as usize)
+            else {
+                break;
+            };
+            if sec_base == 0 || sec_base.saturating_add(0x30) > data.len() {
+                continue;
+            }
+            let dyn_pos_chans = read_u64_opt(&data, dyn_pos_tables_ptr.saturating_add(sec_idx * 8))
+                .map(|p| read_channel_set_table(&data, p as usize))
+                .unwrap_or_default();
+            let dyn_rot_chans = read_u64_opt(&data, dyn_rot_tables_ptr.saturating_add(sec_idx * 8))
+                .map(|p| read_channel_set_table(&data, p as usize))
+                .unwrap_or_default();
+
+            let num_samples = read_u32_le(&data, sec_base) as usize;
+            let num_pos = read_u32_le(&data, sec_base + 0x04) as usize;
+            let num_rot = read_u32_le(&data, sec_base + 0x08) as usize;
+            let pos_samples_rel = read_u64_le(&data, sec_base + 0x10) as usize;
+            let pos_qinfo_rel = read_u64_le(&data, sec_base + 0x18) as usize;
+            let rot_samples_rel = read_u64_le(&data, sec_base + 0x20) as usize;
+            let rot_qinfo_rel = read_u64_le(&data, sec_base + 0x28) as usize;
+
+            if num_pos > 0 && !pos_qsets.is_empty() && pos_samples_rel > 0 && pos_qinfo_rel > 0 {
+                let p_samples_base = sec_base.saturating_add(pos_samples_rel);
+                let p_qinfo_base = sec_base.saturating_add(pos_qinfo_rel);
+                for (ci, &chan) in dyn_pos_chans.iter().take(num_pos).enumerate() {
+                    let qi_off = p_qinfo_base.saturating_add(ci * 6);
+                    if qi_off.saturating_add(6) > data.len() {
+                        break;
+                    }
+                    let mx = data[qi_off] as f32;
+                    let my = data[qi_off + 1] as f32;
+                    let mz = data[qi_off + 2] as f32;
+                    let sx = data[qi_off + 3] as usize;
+                    let sy = data[qi_off + 4] as usize;
+                    let sz = data[qi_off + 5] as usize;
+                    if sx >= pos_qsets.len() || sy >= pos_qsets.len() || sz >= pos_qsets.len() {
+                        continue;
+                    }
+                    let p_mean = pos_means_qmin + Vec3::new(mx, my, mz) * pos_means_qext;
+                    let bone_idx = chan as usize;
+                    let entry = track_map.entry(bone_idx).or_insert_with(|| NsaBoneTrack {
+                        bone_index: bone_idx,
+                        ..Default::default()
+                    });
+                    for fi in 0..num_samples {
+                        let s_off = p_samples_base.saturating_add((fi * num_pos + ci) * 4);
+                        if s_off.saturating_add(4) > data.len() {
+                            break;
+                        }
+                        let u = read_u32_le(&data, s_off);
+                        let qx = ((u >> 21) & 0x7FF) as f32;
+                        let qy = ((u >> 10) & 0x7FF) as f32;
+                        let qz = (u & 0x3FF) as f32;
+                        let dp = Vec3::new(
+                            pos_qsets[sx].0.x + qx * pos_qsets[sx].1.x,
+                            pos_qsets[sy].0.y + qy * pos_qsets[sy].1.y,
+                            pos_qsets[sz].0.z + qz * pos_qsets[sz].1.z,
+                        );
+                        entry
+                            .translations
+                            .push(morpheme_to_flver_translation(p_mean + dp));
+                    }
+                }
+            }
+
+            if num_rot > 0 && !rot_qsets.is_empty() && rot_samples_rel > 0 && rot_qinfo_rel > 0 {
+                let r_samples_base = sec_base.saturating_add(rot_samples_rel);
+                let r_qinfo_base = sec_base.saturating_add(rot_qinfo_rel);
+                let rot_stride = align_up(num_rot * 6, 4);
+                for (ci, &chan) in dyn_rot_chans.iter().take(num_rot).enumerate() {
+                    let qi_off = r_qinfo_base.saturating_add(ci * 6);
+                    if qi_off.saturating_add(6) > data.len() {
+                        break;
+                    }
+                    let mx = data[qi_off] as f32;
+                    let my = data[qi_off + 1] as f32;
+                    let mz = data[qi_off + 2] as f32;
+                    let sx = data[qi_off + 3] as usize;
+                    let sy = data[qi_off + 4] as usize;
+                    let sz = data[qi_off + 5] as usize;
+                    if sx >= rot_qsets.len() || sy >= rot_qsets.len() || sz >= rot_qsets.len() {
+                        continue;
+                    }
+                    let q_mean = tqa_to_quat(Vec3::new(
+                        (mx - 128.0) / 128.0,
+                        (my - 128.0) / 128.0,
+                        (mz - 128.0) / 128.0,
+                    ));
+                    let bone_idx = chan as usize;
+                    let entry = track_map.entry(bone_idx).or_insert_with(|| NsaBoneTrack {
+                        bone_index: bone_idx,
+                        ..Default::default()
+                    });
+                    for fi in 0..num_samples {
+                        let s_off = r_samples_base
+                            .saturating_add(fi * rot_stride)
+                            .saturating_add(ci * 6);
+                        if s_off.saturating_add(6) > data.len() {
+                            break;
+                        }
+                        let u0 = read_u16_le(&data, s_off) as f32;
+                        let u1 = read_u16_le(&data, s_off + 2) as f32;
+                        let u2 = read_u16_le(&data, s_off + 4) as f32;
+                        let dx = rot_qsets[sx].0.x + u0 * rot_qsets[sx].1.x;
+                        let dy = rot_qsets[sy].0.y + u1 * rot_qsets[sy].1.y;
+                        let dz = rot_qsets[sz].0.z + u2 * rot_qsets[sz].1.z;
+                        let q_morpheme = (q_mean * tqa_to_quat(Vec3::new(dx, dy, dz))).normalize();
+                        entry.rotations.push(morpheme_to_flver_quat(q_morpheme));
+                    }
+                }
+            }
+        }
+
+        // 3. TrajectorySourceNSA root motion
+        let mut root_motion = Vec::new();
+        if traj_ptr > 0 && traj_ptr.saturating_add(0x60) <= data.len() {
+            let t_cnt = read_u32_le(&data, traj_ptr + 0x24) as usize;
+            let qmin = read_vec3_le(&data, traj_ptr + 0x28);
+            let qext = read_vec3_le(&data, traj_ptr + 0x34);
+            let s_off = read_u64_le(&data, traj_ptr + 0x58) as usize;
+            let samples_abs = traj_ptr.saturating_add(s_off);
+            if t_cnt > 0
+                && s_off > 0
+                && qmin.is_finite()
+                && qext.is_finite()
+                && samples_abs.saturating_add(t_cnt.saturating_mul(4)) <= data.len()
+            {
+                root_motion.reserve(t_cnt);
+                for i in 0..t_cnt {
+                    let u = read_u32_le(&data, samples_abs + i * 4);
+                    let p = Vec3::new(
+                        ((u >> 21) & 0x7FF) as f32 * qext.x + qmin.x,
+                        ((u >> 10) & 0x7FF) as f32 * qext.y + qmin.y,
+                        (u & 0x3FF) as f32 * qext.z + qmin.z,
+                    );
+                    root_motion.push(morpheme_to_flver_translation(p));
+                }
+            }
+        }
+
+        Ok(Self {
+            name: name.into(),
+            duration,
+            sample_frequency,
+            rig_bone_count,
+            tracks: track_map.into_values().collect(),
+            root_motion,
+        })
+    }
+
+    /// Samples a bone's local `(translation, rotation)` at `time_sec` (clamped/looped into `[0, duration]`).
+    pub fn sample_bone_local(&self, bone_index: usize, time_sec: f32) -> Option<(Vec3, Quat)> {
+        let track = self.tracks.iter().find(|t| t.bone_index == bone_index)?;
+        let pos = sample_vec3_track(&track.translations, self.duration, time_sec);
+        let rot = sample_quat_track(&track.rotations, self.duration, time_sec);
+        Some((pos, rot))
+    }
+
+    /// Samples the root-motion translation in `FLVER` space at `time_sec`.
+    pub fn sample_root_motion(&self, time_sec: f32) -> Vec3 {
+        if self.root_motion.is_empty() {
+            return Vec3::ZERO;
+        }
+        sample_vec3_track(&self.root_motion, self.duration, time_sec)
+    }
+
+    /// Converts clip duration to discrete 60 Hz frame count.
+    pub fn duration_frames_60hz(&self) -> u32 {
+        (self.duration * 60.0).round().max(0.0) as u32
+    }
+}
+
+fn tqa_to_quat(v: Vec3) -> Quat {
+    let v2 = v.length_squared();
+    let denom = 1.0 + v2;
+    Quat::from_xyzw(
+        2.0 * v.x / denom,
+        2.0 * v.y / denom,
+        2.0 * v.z / denom,
+        (1.0 - v2) / denom,
+    )
+    .normalize()
+}
+
+fn read_channel_set_table(data: &[u8], ptr: usize) -> Vec<u16> {
+    if ptr == 0 || ptr.saturating_add(2) > data.len() {
+        return Vec::new();
+    }
+    let count = read_u16_le(data, ptr) as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = ptr.saturating_add(2 + i * 2);
+        if off.saturating_add(2) > data.len() {
+            break;
+        }
+        out.push(read_u16_le(data, off));
+    }
+    out
+}
+
+fn read_qsets(data: &[u8], ptr: usize, count: usize) -> Vec<(Vec3, Vec3)> {
+    if ptr == 0 || count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = ptr.saturating_add(i * 24);
+        if off.saturating_add(24) > data.len() {
+            break;
+        }
+        out.push((read_vec3_le(data, off), read_vec3_le(data, off + 12)));
+    }
+    out
+}
+
+fn sample_vec3_track(samples: &[Vec3], duration: f32, time_sec: f32) -> Vec3 {
+    if samples.is_empty() {
+        return Vec3::ZERO;
+    }
+    if samples.len() == 1 || duration <= 0.0 {
+        return samples[0];
+    }
+    let u = (time_sec.clamp(0.0, duration) / duration) * (samples.len() - 1) as f32;
+    let i0 = (u.floor() as usize).min(samples.len() - 1);
+    let i1 = (i0 + 1).min(samples.len() - 1);
+    let frac = u - i0 as f32;
+    samples[i0].lerp(samples[i1], frac)
+}
+
+fn sample_quat_track(samples: &[Quat], duration: f32, time_sec: f32) -> Quat {
+    if samples.is_empty() {
+        return Quat::IDENTITY;
+    }
+    if samples.len() == 1 || duration <= 0.0 {
+        return samples[0].normalize();
+    }
+    let u = (time_sec.clamp(0.0, duration) / duration) * (samples.len() - 1) as f32;
+    let i0 = (u.floor() as usize).min(samples.len() - 1);
+    let i1 = (i0 + 1).min(samples.len() - 1);
+    let frac = u - i0 as f32;
+    samples[i0].normalize().slerp(samples[i1].normalize(), frac)
+}
+
+fn read_u16_le(data: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([data[off], data[off + 1]])
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn read_u64_le(data: &[u8], off: usize) -> u64 {
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&data[off..off + 8]);
+    u64::from_le_bytes(arr)
+}
+
+fn read_u64_opt(data: &[u8], off: usize) -> Option<u64> {
+    let slice = data.get(off..off.checked_add(8)?)?;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(slice);
+    Some(u64::from_le_bytes(arr))
+}
+
+fn read_f32_le(data: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn read_vec3_le(data: &[u8], off: usize) -> Vec3 {
+    Vec3::new(
+        read_f32_le(data, off),
+        read_f32_le(data, off + 4),
+        read_f32_le(data, off + 8),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +646,173 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn converts_basis_and_samples_synthetic_nsa_clip() {
+        let flver_t = morpheme_to_flver_translation(Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(flver_t, Vec3::new(1.0, 3.0, 2.0));
+
+        let q = morpheme_to_flver_quat(Quat::IDENTITY);
+        assert!((q.w - 1.0).abs() < 1e-5);
+
+        let clip = NsaAnimationClip::from_synthetic_tracks(
+            "a00_04_5010_Jog_Female",
+            0.767,
+            60.0,
+            73,
+            vec![NsaBoneTrack {
+                bone_index: 51,
+                translations: vec![Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)],
+                rotations: vec![
+                    Quat::IDENTITY,
+                    Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                ],
+            }],
+            vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 3.3)],
+        );
+        assert_eq!(clip.duration_frames_60hz(), 46);
+        let (t, _r) = clip.sample_bone_local(51, 0.767 * 0.5).unwrap();
+        assert!((t.y - 0.5).abs() < 1e-4);
+        assert!((clip.sample_root_motion(0.767).z - 3.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_synthetic_nsa_binary_tracks_and_trajectory() {
+        let mut buf = vec![0u8; 0xC0];
+        let write_u32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |b: &mut [u8], off: usize, v: u64| {
+            b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_f32 = |b: &mut [u8], off: usize, v: f32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Header: duration=1.0s, freq=30Hz, bones=58, num_sections=1
+        write_f32(&mut buf, 0x28, 1.0);
+        write_f32(&mut buf, 0x2C, 30.0);
+        write_u32(&mut buf, 0x30, 58);
+        write_u32(&mut buf, 0x34, 1);
+
+        // Static channel tables
+        let static_pos_chans = buf.len();
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes()); // bone 3
+        let static_rot_chans = buf.len();
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes()); // bone 4
+
+        // Dynamic channel tables (1 section)
+        let dyn_pos_table0 = buf.len();
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // bone 1
+        let dyn_rot_table0 = buf.len();
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes()); // bone 2
+
+        let dyn_pos_tables_ptr = buf.len();
+        buf.extend_from_slice(&(dyn_pos_table0 as u64).to_le_bytes());
+        let dyn_rot_tables_ptr = buf.len();
+        buf.extend_from_slice(&(dyn_rot_table0 as u64).to_le_bytes());
+
+        // Quantization sets (1 pos qset, 1 rot qset)
+        let pos_qsets_ptr = buf.len();
+        for f in [0.0f32, 0.0, 0.0, 0.001, 0.001, 0.001] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        let rot_qsets_ptr = buf.len();
+        for f in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+
+        // StaticSectionNSA: 1 pos (bone 3 -> (0.2, 0.4, 0.6) Morpheme -> (0.2, 0.6, 0.4) FLVER)
+        // 1 rot (bone 4 -> identity)
+        let static_sec_ptr = buf.len();
+        buf.resize(static_sec_ptr + 0x48, 0);
+        write_u32(&mut buf, static_sec_ptr, 1);
+        write_u32(&mut buf, static_sec_ptr + 0x04, 1);
+        write_f32(&mut buf, static_sec_ptr + 0x08, 0.0);
+        write_f32(&mut buf, static_sec_ptr + 0x14, 0.1);
+        write_f32(&mut buf, static_sec_ptr + 0x18, 0.1);
+        write_f32(&mut buf, static_sec_ptr + 0x1C, 0.1);
+        write_u64(&mut buf, static_sec_ptr + 0x38, 0x48);
+        write_u64(&mut buf, static_sec_ptr + 0x40, 0x50);
+        // pos @ +0x48
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // pad to +0x50
+        // rot @ +0x50
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        // SectionDataNSA: 2 samples, 1 dyn pos (bone 1), 1 dyn rot (bone 2)
+        let sec0_ptr = buf.len();
+        buf.resize(sec0_ptr + 0x30, 0);
+        write_u32(&mut buf, sec0_ptr, 2); // num_samples
+        write_u32(&mut buf, sec0_ptr + 0x04, 1); // num_pos
+        write_u32(&mut buf, sec0_ptr + 0x08, 1); // num_rot
+        write_u64(&mut buf, sec0_ptr + 0x10, 0x30); // pos_samples_rel
+        write_u64(&mut buf, sec0_ptr + 0x18, 0x38); // pos_qinfo_rel
+        write_u64(&mut buf, sec0_ptr + 0x20, 0x40); // rot_samples_rel
+        write_u64(&mut buf, sec0_ptr + 0x28, 0x50); // rot_qinfo_rel
+        // pos sample 0: (0,0,0), sample 1: (100, 0, 200)
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&((100u32 << 21) | 200u32).to_le_bytes());
+        // pos qinfo: mean=(0,0,0), qset=(0,0,0) + 2B pad
+        buf.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        // rot samples (stride align4(6)=8): 2 frames of identity delta
+        buf.extend_from_slice(&[0u8; 16]);
+        // rot qinfo: mean=(128,128,128), qset=(0,0,0)
+        buf.extend_from_slice(&[128, 128, 128, 0, 0, 0, 0, 0]);
+
+        let sec_ptrs_ptr = buf.len();
+        buf.extend_from_slice(&(sec0_ptr as u64).to_le_bytes());
+
+        // TrajectorySourceNSA: 2 samples from (0,0,0) to (0, 3.0, 0) Morpheme -> (0, 0, 3.0) FLVER
+        let traj_ptr = buf.len();
+        buf.resize(traj_ptr + 0x60, 0);
+        write_u32(&mut buf, traj_ptr + 0x24, 2); // t_cnt
+        write_f32(&mut buf, traj_ptr + 0x34, 0.0); // qext.x
+        write_f32(&mut buf, traj_ptr + 0x38, 3.0 / 2047.0); // qext.y
+        write_f32(&mut buf, traj_ptr + 0x3C, 0.0); // qext.z
+        write_u64(&mut buf, traj_ptr + 0x58, 0x60); // s_off
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(2047u32 << 10).to_le_bytes());
+
+        // Wire header pointers
+        write_u64(&mut buf, 0x40, static_pos_chans as u64);
+        write_u64(&mut buf, 0x48, static_rot_chans as u64);
+        write_u64(&mut buf, 0x50, dyn_pos_tables_ptr as u64);
+        write_u64(&mut buf, 0x58, dyn_rot_tables_ptr as u64);
+        write_u32(&mut buf, 0x78, 1);
+        write_u32(&mut buf, 0x7C, 1);
+        write_u64(&mut buf, 0x80, pos_qsets_ptr as u64);
+        write_u64(&mut buf, 0x88, rot_qsets_ptr as u64);
+        write_u64(&mut buf, 0x90, static_sec_ptr as u64);
+        write_u64(&mut buf, 0xB0, sec_ptrs_ptr as u64);
+        write_u64(&mut buf, 0xB8, traj_ptr as u64);
+
+        let clip = NsaAnimationClip::parse("synthetic_jog", &buf).unwrap();
+        assert_eq!(clip.rig_bone_count, 58);
+        assert_eq!(clip.tracks.len(), 4);
+
+        let (b3_pos, _) = clip.sample_bone_local(3, 0.0).unwrap();
+        assert!((b3_pos - Vec3::new(0.2, 0.6, 0.4)).length() < 1e-4);
+
+        let (b1_pos_end, _) = clip.sample_bone_local(1, 1.0).unwrap();
+        assert!((b1_pos_end - Vec3::new(0.1, 0.2, 0.0)).length() < 1e-4);
+
+        let (b2_rot, _) = clip.sample_bone_local(2, 0.5).unwrap();
+        assert!(b2_rot == Vec3::ZERO);
+        let (_, b2_q) = clip.sample_bone_local(2, 0.5).unwrap();
+        assert!((b2_q.w.abs() - 1.0).abs() < 1e-4);
+
+        let rm_end = clip.sample_root_motion(1.0);
+        assert!((rm_end - Vec3::new(0.0, 0.0, 3.0)).length() < 1e-3);
     }
 }
