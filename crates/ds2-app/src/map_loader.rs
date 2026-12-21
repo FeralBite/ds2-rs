@@ -62,6 +62,7 @@ pub struct ResolvedPlayerClips {
     pub fat_roll: Option<String>,
     pub backstep: Option<String>,
     pub attack: Option<String>,
+    pub jump: Option<String>,
 }
 
 /// Decoded map model ready for GPU upload along with all `.msb` placement transforms.
@@ -142,7 +143,45 @@ pub struct LoadedPlayerAssets {
     pub inverse_bind: Vec<Mat4>,
 }
 
+// No verified jump ID. Prefer a running jump and break ties by archive name.
+fn find_jump_clip<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    names
+        .filter_map(|key| {
+            let name = key.to_ascii_lowercase();
+            if !name.starts_with("a00_")
+                || !name.contains("jump")
+                || ["attack", "atk", "land"]
+                    .iter()
+                    .any(|word| name.contains(word))
+            {
+                return None;
+            }
+            let running = name.contains("run") || name.contains("dash");
+            Some((!running, key))
+        })
+        .min()
+        .map(|(_, key)| key)
+}
+
 impl LoadedPlayerAssets {
+    pub(crate) fn action_clip_frames(&self) -> ds2_core::physics::ActionClipFrames {
+        let frames = |key: &Option<String>| {
+            self.clips
+                .get(key.as_ref()?)
+                .filter(|clip| clip.duration.is_finite())
+                .map(NsaAnimationClip::duration_frames_60hz)
+                .filter(|&n| n > 0)
+        };
+        let clips = &self.resolved_clips;
+        ds2_core::physics::ActionClipFrames {
+            fast_roll: frames(&clips.fast_roll),
+            fat_roll: frames(&clips.fat_roll).or_else(|| frames(&clips.fast_roll)),
+            backstep: frames(&clips.backstep),
+            attack: frames(&clips.attack),
+            jump: frames(&clips.jump),
+        }
+    }
+
     /// Finds the first clip key matching any of `prefixes` (sorted deterministically).
     pub fn find_clip_by_prefixes(&self, prefixes: &[&str]) -> Option<&str> {
         let mut keys: Vec<&str> = self.clips.keys().map(String::as_str).collect();
@@ -474,8 +513,9 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             CLIP_ID_BACKSTEP,
             &["a00_11_0031", "a00_11_0051"],
         ),
+        jump: find_jump_clip(assets.clips.keys().map(String::as_str)).map(str::to_owned),
         attack: assets
-            .find_clip_by_prefixes(&["a20_01_0022", "a00_00_0000"])
+            .find_clip_by_prefixes(&["a20_01_0022"])
             .map(str::to_owned),
     };
 
@@ -797,6 +837,18 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_selection_prefers_running_and_skips_attacks_and_landing() {
+        let unrelated = ["a00_JumpAttack", "a00_JumpLand", "a00_Idle"];
+        assert_eq!(find_jump_clip(unrelated.into_iter()), None);
+        let jumps = ["a00_Jump", "a00_RunJump", "a00_DashJump"];
+        assert_eq!(find_jump_clip(jumps.into_iter()), Some("a00_DashJump"));
+        assert_eq!(
+            find_jump_clip(jumps.into_iter().rev()),
+            Some("a00_DashJump")
+        );
+    }
 
     #[test]
     fn derives_texture_archive_stem_from_map_id() {
