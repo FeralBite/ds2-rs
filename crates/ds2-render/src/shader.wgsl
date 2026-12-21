@@ -12,9 +12,11 @@ struct LightingUniform {
 
 struct MaterialUniform {
     alpha_cutoff: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    splat: u32,
+    blended: u32,
+    _pad: u32,
+    scale: vec2<f32>,
+    scale2: vec2<f32>,
 };
 
 struct BonePaletteUniform {
@@ -35,6 +37,9 @@ var diffuse_sampler: sampler;
 
 @group(1) @binding(2)
 var<uniform> material: MaterialUniform;
+
+@group(1) @binding(3)
+var diffuse_tex2: texture_2d<f32>;
 
 @group(2) @binding(0)
 var<uniform> bone_palette: BonePaletteUniform;
@@ -115,7 +120,11 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let texel = textureSample(diffuse_tex, diffuse_sampler, in.uv0);
+    var texel = textureSample(diffuse_tex, diffuse_sampler, in.uv0 * material.scale);
+    if (material.splat != 0u) {
+        let second = textureSample(diffuse_tex2, diffuse_sampler, in.uv0 * material.scale2);
+        texel = mix(texel, second, clamp(in.color.a, 0.0, 1.0));
+    }
     if (material.alpha_cutoff > 0.0 && texel.a < material.alpha_cutoff) {
         discard;
     }
@@ -125,5 +134,6 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let ndotl = max(dot(n, sun_dir), 0.0);
     let hemi = mix(lighting.ground_ambient.rgb, lighting.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let lit = texel.rgb * in.color.rgb * (hemi + lighting.sun_color.rgb * lighting.sun_color.w * ndotl);
-    return vec4<f32>(lit, 1.0);
+    let opacity = select(1.0, texel.a * select(in.color.a, 1.0, material.splat != 0u), material.blended != 0u);
+    return vec4<f32>(lit, opacity);
 }
