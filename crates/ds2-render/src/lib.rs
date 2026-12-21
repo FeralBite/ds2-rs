@@ -335,7 +335,7 @@ mod tests {
 
     use super::*;
 
-    fn synthetic_bc1_dds_4x4() -> DdsImage {
+    pub(super) fn synthetic_bc1_dds_4x4() -> DdsImage {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"DDS ");
         buf.extend_from_slice(&124u32.to_le_bytes());
@@ -370,15 +370,8 @@ mod tests {
         assert!(!renderer.backend_info().backend.is_empty());
     }
 
-    #[test]
-    fn validates_headless_shader_pipeline_and_flver_tpf_render_pass() {
-        let renderer = Renderer::new_headless(true).expect("headless/noop renderer should init");
-        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-
-        let mut textures = HashMap::new();
-        textures.insert("test_diff".to_owned(), synthetic_bc1_dds_4x4());
-
-        let flver = Flver2 {
+    pub(super) fn synthetic_map() -> Flver2 {
+        Flver2 {
             header: FlverHeader {
                 big_endian: false,
                 version: 0x20010,
@@ -482,8 +475,35 @@ mod tests {
                     }],
                 },
             ],
-        };
+        }
+    }
 
+    #[test]
+    fn validates_headless_shader_pipeline_and_flver_tpf_render_pass() {
+        render_map(synthetic_map());
+    }
+
+    #[test]
+    fn validates_terrain_splat_and_blended_cloud_pipelines() {
+        let mut map = synthetic_map();
+        map.materials[0].textures.push(FlverTextureSlot {
+            slot_type: "g_DiffuseTexture2".into(),
+            path: "ring.tga".into(),
+            scale: Vec2::splat(2.0),
+        });
+        map.meshes[0].vertices[0].color.w = 0.25;
+        map.materials[1].mtd_path = "Sky_Cloud_Alp.mtd".into();
+        map.materials[1].textures = vec![map.materials[0].textures[0].clone()];
+        render_map(map);
+    }
+
+    fn render_map(flver: Flver2) {
+        let renderer = Renderer::new_headless(true).expect("headless/noop renderer should init");
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let textures = HashMap::from([
+            ("Test_DIFF.DDS".into(), synthetic_bc1_dds_4x4()),
+            ("terrain/RING.dds".into(), synthetic_bc1_dds_4x4()),
+        ]);
         let instances = [Mat4::IDENTITY];
         let scene = GpuScene::upload(
             &renderer,

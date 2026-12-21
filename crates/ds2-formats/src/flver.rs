@@ -220,15 +220,20 @@ pub struct FlverTextureSlot {
 impl FlverTextureSlot {
     /// Extracts the normalized lowercase texture filename stem (without directory or extension).
     pub fn texture_stem(&self) -> Option<String> {
-        let trimmed = self.path.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let file = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-        let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
-        let lower = stem.to_ascii_lowercase();
-        if lower.is_empty() { None } else { Some(lower) }
+        normalized_texture_stem(&self.path)
     }
+}
+
+/// Shared normalization for FLVER paths and TPF entry names.
+pub fn normalized_texture_stem(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let file = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    let lower = stem.trim().to_ascii_lowercase();
+    if lower.is_empty() { None } else { Some(lower) }
 }
 
 /// Material descriptor resolved with its texture slot bindings.
@@ -249,10 +254,40 @@ impl FlverMaterial {
             .and_then(FlverTextureSlot::texture_stem)
     }
 
-    /// Resolves the primary diffuse texture stem (`g_DiffuseTexture` or `g_Diffuse`).
+    /// Returns the normalized stem and UV scale of the requested diffuse layer.
+    pub fn diffuse_layer(&self, secondary: bool) -> Option<(String, Vec2)> {
+        let names = if secondary {
+            &["g_DiffuseTexture2", "g_Diffuse2"][..]
+        } else {
+            &[
+                "g_DiffuseTexture",
+                "g_Diffuse",
+                "g_DiffuseTexture1",
+                "DiffuseTexture",
+                "Diffuse",
+            ][..]
+        };
+        names.iter().find_map(|name| {
+            self.textures
+                .iter()
+                .filter(|t| t.slot_type.trim().eq_ignore_ascii_case(name))
+                .find_map(|t| {
+                    let stem = t.texture_stem()?;
+                    if stem.ends_with("_n") || stem.ends_with("_s") {
+                        return None;
+                    }
+                    let scale = if t.scale.is_finite() && t.scale != Vec2::ZERO {
+                        t.scale
+                    } else {
+                        Vec2::ONE
+                    };
+                    Some((stem, scale))
+                })
+        })
+    }
+
     pub fn diffuse_texture_stem(&self) -> Option<String> {
-        self.texture_stem_for_slot("g_DiffuseTexture")
-            .or_else(|| self.texture_stem_for_slot("g_Diffuse"))
+        self.diffuse_layer(false).map(|(stem, _)| stem)
     }
 
     /// Returns `true` when the `.mtd` shader name indicates alpha-cutout or alpha-tested foliage.
@@ -722,7 +757,7 @@ impl Flver2 {
         for rm in raw_materials {
             let name = read_flver_string(&cursor, rm.name_offset as usize, unicode)?;
             let mtd_path = read_flver_string(&cursor, rm.mtd_offset as usize, unicode)?;
-            let start = usize::try_from(rm.texture_index.max(0)).unwrap_or(0);
+            let start = usize::try_from(rm.texture_index).unwrap_or(raw_textures.len());
             let count = usize::try_from(rm.texture_count.max(0)).unwrap_or(0);
             let end = start.saturating_add(count).min(raw_textures.len());
             let textures = if start < end {
@@ -776,7 +811,7 @@ impl Flver2 {
                         detail: format!("buffer layout index {} out of range", vb.layout_index),
                     }
                 })?;
-                unpack_vertex_buffer(&data, data_base, vb, layout, &mut vertices)?;
+                unpack_vertex_buffer(&data, data_base, header.version, vb, layout, &mut vertices)?;
             }
 
             let vertex_len = vertices.len() as u32;
@@ -1032,6 +1067,7 @@ fn read_i32_array(
 fn unpack_vertex_buffer(
     data: &[u8],
     data_base: usize,
+    version: u32,
     vb: &RawVertexBuffer,
     layout: &[FlverLayoutMember],
     out_vertices: &mut Vec<FlverVertex>,
@@ -1133,25 +1169,37 @@ fn unpack_vertex_buffer(
                         (f32::from(b[3]) - 127.0) / 127.0,
                     );
                 }
-                (FlverLayoutSemantic::Uv, FlverLayoutType::Uv | FlverLayoutType::Byte4C) => {
-                    let [u, v] = read_i16x2(v_slice, off)?;
-                    let uv = Vec2::new(f32::from(u) / 1024.0, f32::from(v) / 1024.0);
+                (FlverLayoutSemantic::Uv, ty) if member.semantic_index <= 1 => {
+                    // DirectX DDS and wgpu both use +V down. Preserve signed tiling.
+                    let divisor = if version >= 0x2000f { 2048.0 } else { 1024.0 };
+                    let packed = |offset| -> Result<Vec2, FormatError> {
+                        let [u, v] = read_i16x2(v_slice, offset)?;
+                        Ok(Vec2::new(f32::from(u), f32::from(v)) / divisor)
+                    };
+                    let uv = match ty {
+                        FlverLayoutType::Uv
+                        | FlverLayoutType::Byte4C
+                        | FlverLayoutType::Short2toFloat2 => packed(off)?,
+                        FlverLayoutType::UvPair => {
+                            if member.semantic_index == 0 {
+                                dst.uv1 = packed(off + 4)?;
+                            }
+                            packed(off)?
+                        }
+                        FlverLayoutType::Float2 | FlverLayoutType::Float3 => {
+                            read_vec2(v_slice, off)?
+                        }
+                        FlverLayoutType::Float4 => {
+                            if member.semantic_index == 0 {
+                                dst.uv1 = read_vec2(v_slice, off + 8)?;
+                            }
+                            read_vec2(v_slice, off)?
+                        }
+                        _ => continue,
+                    };
                     if member.semantic_index == 0 {
                         dst.uv0 = uv;
-                    } else if member.semantic_index == 1 {
-                        dst.uv1 = uv;
-                    }
-                }
-                (FlverLayoutSemantic::Uv, FlverLayoutType::UvPair) => {
-                    let s = read_i16x4(v_slice, off)?;
-                    dst.uv0 = Vec2::new(f32::from(s[0]) / 1024.0, f32::from(s[1]) / 1024.0);
-                    dst.uv1 = Vec2::new(f32::from(s[2]) / 1024.0, f32::from(s[3]) / 1024.0);
-                }
-                (FlverLayoutSemantic::Uv, FlverLayoutType::Float2) => {
-                    let uv = read_vec2(v_slice, off)?;
-                    if member.semantic_index == 0 {
-                        dst.uv0 = uv;
-                    } else if member.semantic_index == 1 {
+                    } else {
                         dst.uv1 = uv;
                     }
                 }
@@ -1442,6 +1490,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_uvs_preserve_signed_tiling_and_primary_channel() {
+        let data = [-512i16, 3072, 1024, 256, 99, 99, 99, 99]
+            .map(i16::to_le_bytes)
+            .concat();
+        let vb = RawVertexBuffer {
+            layout_index: 0,
+            vertex_size: 16,
+            vertex_count: 1,
+            buffer_size: 16,
+            buffer_offset: 0,
+        };
+        let pair = FlverLayoutMember {
+            unk00: 0,
+            struct_offset: 0,
+            data_type: FlverLayoutType::UvPair,
+            semantic: FlverLayoutSemantic::Uv,
+            semantic_index: 0,
+        };
+        let layout = [
+            pair,
+            FlverLayoutMember {
+                struct_offset: 8,
+                semantic_index: 2,
+                ..pair
+            },
+        ];
+        for (version, factor) in [(0x2000e, 2.0), (0x20010, 1.0), (0x20014, 1.0)] {
+            let mut vertices = Vec::new();
+            unpack_vertex_buffer(&data, 0, version, &vb, &layout, &mut vertices).unwrap();
+            assert_eq!(vertices[0].uv0, Vec2::new(-0.25, 1.5) * factor);
+            assert_eq!(vertices[0].uv1, Vec2::new(0.5, 0.125) * factor);
+        }
+    }
+
+    #[test]
+    fn diffuse_layers_require_exact_slots_and_reject_non_color_maps() {
+        let slot = |name: &str, path: &str| FlverTextureSlot {
+            slot_type: name.into(),
+            path: path.into(),
+            scale: Vec2::ONE,
+        };
+        let mut mat = FlverMaterial {
+            name: String::new(),
+            mtd_path: String::new(),
+            flags: 0,
+            textures: vec![
+                slot("g_BumpmapTexture", "first.dds"),
+                slot("g_DiffuseTexture2", "Ring.DDS"),
+                slot("g_DiffuseTexture", "Wax_N.dds"),
+                slot("g_Diffuse", "Wax_S.tga"),
+            ],
+        };
+        assert_eq!(mat.diffuse_texture_stem(), None);
+        assert_eq!(mat.diffuse_layer(true).unwrap().0, "ring");
+        mat.textures
+            .push(slot(" G_DIFFUSETEXTURE ", r"C:\props/Candle_D.TGA "));
+        assert_eq!(mat.diffuse_texture_stem().as_deref(), Some("candle_d"));
+    }
+
+    #[test]
     fn parses_flver_header() {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"FLVER\0");
@@ -1538,8 +1646,8 @@ mod tests {
             buf.extend_from_slice(&y.to_le_bytes());
             buf.extend_from_slice(&z.to_le_bytes());
             buf.extend_from_slice(&[127, 254, 127, 0]); // +Y normal (127-biased)
-            buf.extend_from_slice(&512i16.to_le_bytes()); // u = 0.5
-            buf.extend_from_slice(&1024i16.to_le_bytes()); // v = 1.0
+            buf.extend_from_slice(&1024i16.to_le_bytes()); // u = 0.5
+            buf.extend_from_slice(&2048i16.to_le_bytes()); // v = 1.0
         }
         let data_size = buf.len() - data_offset;
         buf[0x10..0x14].copy_from_slice(&(data_size as u32).to_le_bytes());

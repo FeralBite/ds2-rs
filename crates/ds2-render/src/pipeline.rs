@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use ds2_formats::{DdsImage, DdsPixelFormat, Flver2};
+use ds2_formats::{
+    DdsImage, DdsPixelFormat, Flver2, FlverMaterial, flver::normalized_texture_stem,
+};
 use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
@@ -218,7 +220,10 @@ impl Default for LightingUniform {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct MaterialUniform {
     alpha_cutoff: f32,
-    _pad: [f32; 3],
+    splat: u32,
+    blended: u32,
+    _pad: u32,
+    scales: [[f32; 2]; 2],
 }
 
 /// GPU-resident texture + view.
@@ -435,6 +440,8 @@ fn create_fallback_white_texture(renderer: &Renderer) -> GpuTexture {
 pub struct ScenePipeline {
     pub pipeline_culled: wgpu::RenderPipeline,
     pub pipeline_double_sided: wgpu::RenderPipeline,
+    pub blended_culled: wgpu::RenderPipeline,
+    pub blended_double_sided: wgpu::RenderPipeline,
     pub debug_line_pipeline: wgpu::RenderPipeline,
     pub camera_buffer: wgpu::Buffer,
     pub lighting_buffer: wgpu::Buffer,
@@ -495,6 +502,16 @@ impl ScenePipeline {
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
                         binding: 1,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
@@ -538,7 +555,7 @@ impl ScenePipeline {
             immediate_size: 0,
         });
 
-        let make_pipeline = |label: &str, cull_mode: Option<wgpu::Face>| {
+        let make_pipeline = |label: &str, cull_mode: Option<wgpu::Face>, blended: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -559,7 +576,7 @@ impl ScenePipeline {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(!blended),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -571,7 +588,11 @@ impl ScenePipeline {
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
+                        blend: Some(if blended {
+                            wgpu::BlendState::ALPHA_BLENDING
+                        } else {
+                            wgpu::BlendState::REPLACE
+                        }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -580,8 +601,11 @@ impl ScenePipeline {
             })
         };
 
-        let pipeline_culled = make_pipeline("ds2-scene-pipeline-culled", Some(wgpu::Face::Back));
-        let pipeline_double_sided = make_pipeline("ds2-scene-pipeline-double-sided", None);
+        let pipeline_culled =
+            make_pipeline("ds2-scene-pipeline-culled", Some(wgpu::Face::Back), false);
+        let pipeline_double_sided = make_pipeline("ds2-scene-pipeline-double-sided", None, false);
+        let blended_culled = make_pipeline("ds2-blend-culled", Some(wgpu::Face::Back), true);
+        let blended_double_sided = make_pipeline("ds2-blend-double-sided", None, true);
 
         let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ds2-debug-line-shader"),
@@ -691,6 +715,8 @@ impl ScenePipeline {
         Self {
             pipeline_culled,
             pipeline_double_sided,
+            blended_culled,
+            blended_double_sided,
             debug_line_pipeline,
             camera_buffer,
             lighting_buffer,
@@ -708,6 +734,7 @@ struct GpuSubmesh {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     material_bg_idx: usize,
+    blended: bool,
     cull_backfaces: bool,
 }
 
@@ -780,10 +807,10 @@ impl GpuScene {
 
         let fallback = create_fallback_white_texture(renderer);
         let mut gpu_textures = vec![fallback];
-        let mut tex_idx_by_stem: HashMap<String, usize> = HashMap::new();
+        let mut textures = TextureIndex::new(textures_by_stem, false);
 
         let mut material_bind_groups = Vec::new();
-        let mut mat_bg_cache: HashMap<(usize, bool), usize> = HashMap::new();
+        let mut mat_bg_cache = HashMap::new();
 
         let mut models = Vec::new();
         for input in models_input {
@@ -791,104 +818,17 @@ impl GpuScene {
                 continue;
             }
 
-            let mut submeshes = Vec::new();
-            for mesh in &input.flver.meshes {
-                if mesh.vertices.is_empty() {
-                    continue;
-                }
-
-                let mat = input.flver.materials.get(mesh.material_index);
-                let alpha_cutout = mat.is_some_and(|m| m.uses_alpha_cutout());
-                let tex_idx = if let Some(stem) = mat.and_then(|m| m.diffuse_texture_stem()) {
-                    if let Some(&cached) = mat_bg_cache
-                        .keys()
-                        .find(|_| false)
-                        .and(tex_idx_by_stem.get(&stem))
-                        .or_else(|| tex_idx_by_stem.get(&stem))
-                    {
-                        cached
-                    } else if let Some(dds) = textures_by_stem.get(&stem) {
-                        let uploaded = upload_dds_texture(renderer, &stem, dds, true)?;
-                        let idx = gpu_textures.len();
-                        gpu_textures.push(uploaded);
-                        tex_idx_by_stem.insert(stem, idx);
-                        idx
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                let material_bg_idx = get_or_create_material_bg(
-                    device,
-                    &pipeline.material_bind_group_layout,
-                    &pipeline.sampler,
-                    &gpu_textures[tex_idx].view,
-                    tex_idx,
-                    alpha_cutout,
-                    &mut material_bind_groups,
-                    &mut mat_bg_cache,
-                );
-
-                let has_base_lod = mesh.face_sets.iter().any(|fs| fs.is_base_lod());
-                let mut culled_indices = Vec::new();
-                let mut double_sided_indices = Vec::new();
-                for fs in &mesh.face_sets {
-                    if has_base_lod && !fs.is_base_lod() {
-                        continue;
-                    }
-                    if fs.cull_backfaces {
-                        culled_indices.extend_from_slice(&fs.indices);
-                    } else {
-                        double_sided_indices.extend_from_slice(&fs.indices);
-                    }
-                }
-
-                if culled_indices.is_empty() && double_sided_indices.is_empty() {
-                    continue;
-                }
-
-                let gpu_verts: Vec<GpuVertex> = mesh
-                    .vertices
-                    .iter()
-                    .map(|v| GpuVertex {
-                        position: v.position.to_array(),
-                        normal: v.normal.to_array(),
-                        uv0: v.uv0.to_array(),
-                        color: v.color.to_array(),
-                        bone_indices: [0, 0, 0, 0],
-                        bone_weights: [1.0, 0.0, 0.0, 0.0],
-                    })
-                    .collect();
-
-                let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(input.name),
-                    contents: bytemuck::cast_slice(&gpu_verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-
-                for (cull_backfaces, indices) in
-                    [(true, culled_indices), (false, double_sided_indices)]
-                {
-                    if indices.is_empty() {
-                        continue;
-                    }
-                    let index_buffer =
-                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some(input.name),
-                            contents: bytemuck::cast_slice(&indices),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-                    submeshes.push(GpuSubmesh {
-                        vertex_buffer: vertex_buffer.clone(),
-                        index_buffer,
-                        index_count: indices.len() as u32,
-                        material_bg_idx,
-                        cull_backfaces,
-                    });
-                }
-            }
-
+            let submeshes = upload_flver_submeshes(
+                renderer,
+                &pipeline,
+                input.name,
+                input.flver,
+                false,
+                &mut textures,
+                &mut gpu_textures,
+                &mut material_bind_groups,
+                &mut mat_bg_cache,
+            )?;
             if submeshes.is_empty() {
                 continue;
             }
@@ -935,8 +875,9 @@ impl GpuScene {
         attached_input: &[AttachedItemInput<'_>],
     ) -> Result<(), RenderError> {
         let device = renderer.device();
-        let mut tex_idx_by_stem: HashMap<String, usize> = HashMap::new();
-        let mut mat_bg_cache: HashMap<(usize, bool), usize> = HashMap::new();
+        let mut textures = TextureIndex::new(textures_by_stem, true);
+        textures.scope_armor(parts_input);
+        let mut mat_bg_cache = HashMap::new();
 
         let inst_data = [InstanceTransform::from_mat4(character_world)];
         let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -953,9 +894,8 @@ impl GpuScene {
                 part.name,
                 part.flver,
                 true,
-                textures_by_stem,
+                &mut textures,
                 &mut self._textures,
-                &mut tex_idx_by_stem,
                 &mut self.material_bind_groups,
                 &mut mat_bg_cache,
             )?;
@@ -991,9 +931,8 @@ impl GpuScene {
                 item.name,
                 item.flver,
                 false,
-                textures_by_stem,
+                &mut textures,
                 &mut self._textures,
-                &mut tex_idx_by_stem,
                 &mut self.material_bind_groups,
                 &mut mat_bg_cache,
             )?;
@@ -1175,32 +1114,18 @@ impl GpuScene {
             });
 
             pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
-            pass.set_bind_group(2, &self.pipeline.identity_bone_bind_group, &[]);
-            for model in &self.models {
-                pass.set_vertex_buffer(1, model.instance_buffer.slice(..));
-                for sub in &model.submeshes {
-                    let pipe = if sub.cull_backfaces {
-                        &self.pipeline.pipeline_culled
-                    } else {
-                        &self.pipeline.pipeline_double_sided
-                    };
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(1, &self.material_bind_groups[sub.material_bg_idx], &[]);
-                    pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
-                    pass.set_index_buffer(sub.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..sub.index_count, 0, 0..model.instance_count);
-                }
-            }
-
-            if let Some(actor) = &self.player_actor {
-                pass.set_vertex_buffer(1, actor.instance_buffer.slice(..));
-                for part in &actor.parts {
-                    pass.set_bind_group(2, &part.bone_bind_group, &[]);
-                    for sub in &part.submeshes {
-                        let pipe = if sub.cull_backfaces {
-                            &self.pipeline.pipeline_culled
-                        } else {
-                            &self.pipeline.pipeline_double_sided
+            // Finish all depth writers (including the actor) before translucent draws.
+            for blended in [false, true] {
+                let mut draw = |subs: &[GpuSubmesh],
+                                instances: &wgpu::Buffer,
+                                count: u32,
+                                bones: &wgpu::BindGroup| {
+                    for sub in subs.iter().filter(|s| s.blended == blended) {
+                        let pipe = match (blended, sub.cull_backfaces) {
+                            (false, true) => &self.pipeline.pipeline_culled,
+                            (false, false) => &self.pipeline.pipeline_double_sided,
+                            (true, true) => &self.pipeline.blended_culled,
+                            (true, false) => &self.pipeline.blended_double_sided,
                         };
                         pass.set_pipeline(pipe);
                         pass.set_bind_group(
@@ -1208,36 +1133,36 @@ impl GpuScene {
                             &self.material_bind_groups[sub.material_bg_idx],
                             &[],
                         );
+                        pass.set_bind_group(2, bones, &[]);
+                        pass.set_vertex_buffer(1, instances.slice(..));
                         pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
                         pass.set_index_buffer(
                             sub.index_buffer.slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
-                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                        pass.draw_indexed(0..sub.index_count, 0, 0..count);
                     }
+                };
+                let identity = &self.pipeline.identity_bone_bind_group;
+                for model in &self.models {
+                    draw(
+                        &model.submeshes,
+                        &model.instance_buffer,
+                        model.instance_count,
+                        identity,
+                    );
                 }
-
-                pass.set_bind_group(2, &self.pipeline.identity_bone_bind_group, &[]);
-                for item in &actor.attached_items {
-                    pass.set_vertex_buffer(1, item.instance_buffer.slice(..));
-                    for sub in &item.submeshes {
-                        let pipe = if sub.cull_backfaces {
-                            &self.pipeline.pipeline_culled
-                        } else {
-                            &self.pipeline.pipeline_double_sided
-                        };
-                        pass.set_pipeline(pipe);
-                        pass.set_bind_group(
+                if let Some(actor) = &self.player_actor {
+                    for part in &actor.parts {
+                        draw(
+                            &part.submeshes,
+                            &actor.instance_buffer,
                             1,
-                            &self.material_bind_groups[sub.material_bg_idx],
-                            &[],
+                            &part.bone_bind_group,
                         );
-                        pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            sub.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
+                    for item in &actor.attached_items {
+                        draw(&item.submeshes, &item.instance_buffer, 1, identity);
                     }
                 }
             }
@@ -1298,11 +1223,10 @@ fn upload_flver_submeshes(
     label: &str,
     flver: &Flver2,
     skinned: bool,
-    textures_by_stem: &HashMap<String, DdsImage>,
+    textures: &mut TextureIndex<'_>,
     gpu_textures: &mut Vec<GpuTexture>,
-    tex_idx_by_stem: &mut HashMap<String, usize>,
     material_bind_groups: &mut Vec<wgpu::BindGroup>,
-    mat_bg_cache: &mut HashMap<(usize, bool), usize>,
+    mat_bg_cache: &mut HashMap<MaterialKey, usize>,
 ) -> Result<Vec<GpuSubmesh>, RenderError> {
     let device = renderer.device();
     let mut submeshes = Vec::new();
@@ -1311,29 +1235,38 @@ fn upload_flver_submeshes(
             continue;
         }
         let mat = flver.materials.get(mesh.material_index);
-        let alpha_cutout = mat.is_some_and(|m| m.uses_alpha_cutout());
-        let tex_idx = if let Some(stem) = mat.and_then(|m| m.diffuse_texture_stem()) {
-            if let Some(&cached) = tex_idx_by_stem.get(&stem) {
-                cached
-            } else if let Some(dds) = textures_by_stem.get(&stem) {
-                let uploaded = upload_dds_texture(renderer, &stem, dds, true)?;
-                let idx = gpu_textures.len();
-                gpu_textures.push(uploaded);
-                tex_idx_by_stem.insert(stem, idx);
-                idx
-            } else {
-                0
-            }
+        let mode = alpha_mode(mat);
+        let primary = textures.upload(
+            renderer,
+            gpu_textures,
+            label,
+            mat.and_then(|m| m.diffuse_layer(false)),
+        )?;
+        let secondary = if !skinned && primary.is_some() {
+            textures.upload(
+                renderer,
+                gpu_textures,
+                label,
+                mat.and_then(|m| m.diffuse_layer(true)),
+            )?
         } else {
-            0
+            None
+        };
+        // Index zero is reserved exclusively for the generated neutral texture.
+        let primary = primary.unwrap_or(Layer {
+            index: 0,
+            scale: [1.0f32.to_bits(); 2],
+        });
+        let key = MaterialKey {
+            primary,
+            secondary,
+            mode,
         };
         let material_bg_idx = get_or_create_material_bg(
             device,
-            &pipeline.material_bind_group_layout,
-            &pipeline.sampler,
-            &gpu_textures[tex_idx].view,
-            tex_idx,
-            alpha_cutout,
+            pipeline,
+            gpu_textures,
+            key,
             material_bind_groups,
             mat_bg_cache,
         );
@@ -1404,6 +1337,7 @@ fn upload_flver_submeshes(
                 index_buffer,
                 index_count: indices.len() as u32,
                 material_bg_idx,
+                blended: mode == AlphaMode::Blend,
                 cull_backfaces,
             });
         }
@@ -1411,27 +1345,33 @@ fn upload_flver_submeshes(
     Ok(submeshes)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn get_or_create_material_bg(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    tex_view: &wgpu::TextureView,
-    tex_idx: usize,
-    alpha_cutout: bool,
+    pipeline: &ScenePipeline,
+    textures: &[GpuTexture],
+    key: MaterialKey,
     material_bind_groups: &mut Vec<wgpu::BindGroup>,
-    mat_bg_cache: &mut HashMap<(usize, bool), usize>,
+    mat_bg_cache: &mut HashMap<MaterialKey, usize>,
 ) -> usize {
-    if let Some(&existing) = mat_bg_cache.get(&(tex_idx, alpha_cutout)) {
+    if let Some(&existing) = mat_bg_cache.get(&key) {
         return existing;
     }
     let mat_uniform = MaterialUniform {
-        alpha_cutoff: if alpha_cutout {
+        alpha_cutoff: if key.mode == AlphaMode::Cutout {
             DEFAULT_ALPHA_CUTOFF
         } else {
             0.0
         },
-        _pad: [0.0; 3],
+        splat: key.secondary.is_some() as u32,
+        blended: (key.mode == AlphaMode::Blend) as u32,
+        _pad: 0,
+        scales: [
+            key.primary.scale.map(f32::from_bits),
+            key.secondary
+                .unwrap_or(key.primary)
+                .scale
+                .map(f32::from_bits),
+        ],
     };
     let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("ds2-material-uniform"),
@@ -1440,15 +1380,21 @@ fn get_or_create_material_bg(
     });
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("ds2-material-bg"),
-        layout,
+        layout: &pipeline.material_bind_group_layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(tex_view),
+                resource: wgpu::BindingResource::TextureView(&textures[key.primary.index].view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(
+                    &textures[key.secondary.unwrap_or(key.primary).index].view,
+                ),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -1458,6 +1404,235 @@ fn get_or_create_material_bg(
     });
     let idx = material_bind_groups.len();
     material_bind_groups.push(bg);
-    mat_bg_cache.insert((tex_idx, alpha_cutout), idx);
+    mat_bg_cache.insert(key, idx);
     idx
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum AlphaMode {
+    Opaque,
+    Cutout,
+    Blend,
+}
+
+fn alpha_mode(mat: Option<&FlverMaterial>) -> AlphaMode {
+    let Some(mat) = mat else {
+        return AlphaMode::Opaque;
+    };
+    let file = mat
+        .mtd_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = mat.name.to_ascii_lowercase();
+    if [&file, &name].iter().any(|s| {
+        s.contains("cloud")
+            || s.contains("skybox")
+            || s.contains("_trans")
+            || s.contains("alpha_blend")
+            || s.contains("translucent")
+            || s.contains("alphablend")
+            || s.contains("_alp_blend")
+            || s.contains("transparent")
+    }) {
+        AlphaMode::Blend
+    } else if mat.uses_alpha_cutout() {
+        AlphaMode::Cutout
+    } else {
+        AlphaMode::Opaque
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Layer {
+    index: usize,
+    // Hash exact uniform bits so different tiling cannot share a bind group.
+    scale: [u32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MaterialKey {
+    primary: Layer,
+    secondary: Option<Layer>,
+    mode: AlphaMode,
+}
+
+fn armor_part(path: &str) -> Option<&'static str> {
+    path.rsplit(['/', '\\']).find_map(|segment| {
+        let prefix = segment.split(['_', '.']).next()?;
+        ["hd", "bd", "am", "lg"]
+            .into_iter()
+            .find(|p| prefix.eq_ignore_ascii_case(p))
+    })
+}
+
+struct TextureSource<'a> {
+    dds: &'a DdsImage,
+    uploaded: Option<usize>,
+}
+
+struct TextureIndex<'a> {
+    // Multiple entries with the same normalized name in one scope are ambiguous.
+    entries: HashMap<(Option<&'static str>, String), Option<TextureSource<'a>>>,
+    player: bool,
+}
+
+impl<'a> TextureIndex<'a> {
+    fn new(textures: &'a HashMap<String, DdsImage>, player: bool) -> Self {
+        let mut entries = HashMap::new();
+        for (path, dds) in textures {
+            let Some(stem) = normalized_texture_stem(path) else {
+                continue;
+            };
+            let part = if player { armor_part(path) } else { None };
+            entries
+                .entry((part, stem))
+                .and_modify(|e| *e = None)
+                .or_insert(Some(TextureSource {
+                    dds,
+                    uploaded: None,
+                }));
+        }
+        Self { entries, player }
+    }
+
+    // The app can flatten multiple TPFs into one map. Assign a bare stem only
+    // when a single armor part needs it. Never guess which duplicate survived.
+    fn scope_armor(&mut self, parts: &[SkinnedMeshInput<'_>]) {
+        let mut owners = HashMap::new();
+        for part in parts {
+            let Some(scope) = armor_part(part.name) else {
+                continue;
+            };
+            for stem in part
+                .flver
+                .materials
+                .iter()
+                .filter_map(FlverMaterial::diffuse_texture_stem)
+            {
+                if self.entries.contains_key(&(Some(scope), stem.clone())) {
+                    continue;
+                }
+                owners
+                    .entry(stem)
+                    .and_modify(|owner| {
+                        if *owner != Some(scope) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(scope));
+            }
+        }
+        for (stem, owner) in owners {
+            if let Some(source) = self.entries.remove(&(None, stem.clone()))
+                && owner.is_some()
+            {
+                self.entries.insert((owner, stem), source);
+            }
+        }
+    }
+
+    fn resolve(&mut self, label: &str, stem: String) -> Option<&mut TextureSource<'a>> {
+        let part = if self.player { armor_part(label) } else { None };
+        self.entries.get_mut(&(part, stem))?.as_mut()
+    }
+
+    fn upload(
+        &mut self,
+        renderer: &Renderer,
+        textures: &mut Vec<GpuTexture>,
+        label: &str,
+        layer: Option<(String, glam::Vec2)>,
+    ) -> Result<Option<Layer>, RenderError> {
+        let Some((stem, scale)) = layer else {
+            return Ok(None);
+        };
+        let Some(source) = self.resolve(label, stem.clone()) else {
+            return Ok(None);
+        };
+        let index = if let Some(index) = source.uploaded {
+            index
+        } else {
+            let texture = upload_dds_texture(renderer, &stem, source.dds, true)?;
+            let index = textures.len();
+            textures.push(texture);
+            source.uploaded = Some(index);
+            index
+        };
+        Ok(Some(Layer {
+            index,
+            scale: scale.to_array().map(f32::to_bits),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::synthetic_bc1_dds_4x4;
+
+    #[test]
+    fn texture_index_scopes_armor_and_requires_exact_stems() {
+        let sources = [
+            "hd_1010/cloth.dds",
+            "BD_1010\\CLOTH.DDS",
+            "am_1010_d",
+            "Candle_N",
+            "candle_s",
+            "props/CANDLE_D.dds",
+        ]
+        .map(|name| (name.into(), synthetic_bc1_dds_4x4()))
+        .into();
+        let mut index = TextureIndex::new(&sources, true);
+        for (label, path) in [
+            ("HD_1010_m.flv", "hd_1010/cloth.dds"),
+            ("bd_1010_m.flv", "BD_1010\\CLOTH.DDS"),
+        ] {
+            let source = index.resolve(label, "cloth".into()).unwrap();
+            assert!(std::ptr::eq(source.dds, &sources[path]));
+        }
+        assert!(index.resolve("am_1010_m.flv", "cloth".into()).is_none());
+        assert!(index.resolve("lg_1010_m.flv", "am_1010_d".into()).is_none());
+        let mut map = TextureIndex::new(&sources, false);
+        assert!(map.resolve("prop", "candle".into()).is_none());
+        assert!(map.resolve("prop", "candle_d".into()).is_some());
+    }
+
+    #[test]
+    fn flattened_stem_requires_a_unique_armor_owner() {
+        let map = crate::tests::synthetic_map();
+        let parts = ["hd_1010_m.flv", "bd_1010_m.flv"].map(|name| SkinnedMeshInput {
+            name,
+            flver: &map,
+            skin_matrices: &[],
+        });
+        let sources = HashMap::from([("Test_Diff.dds".into(), synthetic_bc1_dds_4x4())]);
+        let mut unique = TextureIndex::new(&sources, true);
+        unique.scope_armor(&parts[..1]);
+        assert!(unique.resolve(parts[0].name, "test_diff".into()).is_some());
+        let mut ambiguous = TextureIndex::new(&sources, true);
+        ambiguous.scope_armor(&parts);
+        for part in parts {
+            assert!(ambiguous.resolve(part.name, "test_diff".into()).is_none());
+        }
+    }
+
+    #[test]
+    fn cloud_blending_overrides_cutout_but_preserves_foliage() {
+        for (file, mode) in [
+            ("Sky_Cloud_Alp.mtd", AlphaMode::Blend),
+            ("Translucent.mtd", AlphaMode::Blend),
+            ("Grass_Alp_1bit.mtd", AlphaMode::Cutout),
+            ("Terrain_Blend.mtd", AlphaMode::Opaque),
+        ] {
+            let mat = FlverMaterial {
+                name: String::new(),
+                mtd_path: file.into(),
+                flags: 0,
+                textures: vec![],
+            };
+            assert_eq!(alpha_mode(Some(&mat)), mode);
+        }
+    }
 }
