@@ -57,7 +57,8 @@ impl MsbMapPiecePart {
         let rx = self.rotation_deg.x.to_radians();
         let ry = self.rotation_deg.y.to_radians();
         let rz = self.rotation_deg.z.to_radians();
-        let rot = Quat::from_euler(EulerRot::YXZ, ry, rx, rz);
+        // Column vectors apply X first, then Z, then Y (verified against baked HKX).
+        let rot = Quat::from_euler(EulerRot::YZX, ry, rz, rx);
         Mat4::from_scale_rotation_translation(self.scale, rot, self.translation)
     }
 }
@@ -299,6 +300,21 @@ fn read_msb_string(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_piece_rotates_x_then_z_then_y() {
+        let part = MsbMapPiecePart {
+            name: "m0100_0004".into(),
+            model_name: "m0100".into(),
+            type_index: 0,
+            model_index: 0,
+            translation: Vec3::new(4., 5., 6.),
+            rotation_deg: Vec3::splat(90.),
+            scale: Vec3::splat(2.),
+        };
+        let point = part.world_matrix().transform_point3(Vec3::Y);
+        assert!(point.abs_diff_eq(part.translation + 2. * Vec3::X, 1e-5));
+    }
 
     fn push_utf16_le(buf: &mut Vec<u8>, s: &str) -> usize {
         let off = buf.len();
