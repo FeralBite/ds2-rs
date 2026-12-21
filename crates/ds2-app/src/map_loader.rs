@@ -7,14 +7,62 @@ use std::path::Path;
 use anyhow::Context;
 use ds2_core::CollisionWorld;
 use ds2_formats::{
-    Bnd4Archive, Bxf4Archive, DUMMY_RIGHT_HAND_WEAPON, DdsImage, Flver2, HkxCollisionMesh, MsbFile,
-    NsaAnimationClip, TpfPackage, map_collision_archive_stem,
+    Bnd4Archive, Bxf4Archive, DUMMY_RIGHT_HAND_WEAPON, DdsImage, Flver2, HkxCollisionMesh,
+    MorphemeBundle, MorphemeRig, MsbFile, NsaAnimationClip, TpfPackage,
+    evaluate_morpheme_clip_on_flver, map_collision_archive_stem,
 };
 use ds2_mod::ModEngine;
 use ds2_render::SceneModelInput;
 use ds2_vfs::{VfsPath, VirtualFileSystem};
 use glam::Mat4;
 use tracing::{debug, info, warn};
+
+/// Verified `c0001.anibnd.dcx` Morpheme clip entry IDs (male default locomotion & dodge set).
+pub const CLIP_ID_IDLE: i32 = 5;
+pub const CLIP_ID_WALK: i32 = 47;
+pub const CLIP_ID_JOG: i32 = 46;
+pub const CLIP_ID_SPRINT: i32 = 43;
+pub const CLIP_ID_FAST_ROLL: i32 = 593;
+pub const CLIP_ID_FAT_ROLL: i32 = 594;
+pub const CLIP_ID_BACKSTEP: i32 = 767;
+
+/// SotFS prologue starter equipment: **Imported Set** (`c0001` base rig).
+const IMPORTED_SET_PARTS: &[(&str, u32, &str)] = &[
+    (
+        "Imported Hood",
+        21_100_100,
+        "model/parts/head/hd_1100_m.bnd",
+    ),
+    (
+        "Imported Tunic",
+        21_100_101,
+        "model/parts/body/bd_1100_m.bnd",
+    ),
+    (
+        "Imported Manchettes",
+        21_100_102,
+        "model/parts/arm/am_1100_m.bnd",
+    ),
+    (
+        "Imported Trousers",
+        21_100_103,
+        "model/parts/leg/lg_1100_m.bnd",
+    ),
+];
+const BASE_FACE_PART: (&str, u32, &str) = ("Base Face", 1001, "model/parts/face/fg_1001_m.bnd");
+
+/// Resolved clip keys for player locomotion and dodge actions.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedPlayerClips {
+    pub idle: Option<String>,
+    pub walk: Option<String>,
+    pub jog: Option<String>,
+    pub sprint: Option<String>,
+    pub fast_roll: Option<String>,
+    pub fat_roll: Option<String>,
+    pub backstep: Option<String>,
+    pub attack: Option<String>,
+}
 
 /// Decoded map model ready for GPU upload along with all `.msb` placement transforms.
 #[derive(Debug, Clone)]
@@ -32,6 +80,9 @@ pub struct LoadedMapScene {
     pub textures: HashMap<String, DdsImage>,
     pub placed_instance_count: usize,
     pub collision_meshes: Vec<(HkxCollisionMesh, Mat4)>,
+    pub map_collision_parts_loaded: usize,
+    pub connect_collision_parts_loaded: usize,
+    pub object_collision_parts_loaded: usize,
     pub player_assets: Option<LoadedPlayerAssets>,
 }
 
@@ -49,25 +100,44 @@ impl LoadedMapScene {
     }
 
     /// Builds a deterministic `rapier3d` [`CollisionWorld`] from all loaded non-killplane `.hkx`
-    /// map collision meshes.
+    /// map, connect, and object collision meshes.
     pub fn build_collision_world(&self) -> CollisionWorld {
         let mut world = CollisionWorld::new();
         for (mesh, xform) in &self.collision_meshes {
             world.add_hkx_collision(mesh, *xform);
         }
         world.step();
+        let stats = world.stats();
+        info!(
+            map_id = %self.map_id,
+            map_collision_parts = self.map_collision_parts_loaded,
+            connect_collision_parts = self.connect_collision_parts_loaded,
+            object_collision_parts = self.object_collision_parts_loaded,
+            trimesh_count = stats.trimesh_count,
+            triangle_count = stats.triangle_count,
+            convex_hull_count = stats.convex_hull_count,
+            convex_vertex_count = stats.convex_vertex_count,
+            world_min = ?stats.world_min,
+            world_max = ?stats.world_max,
+            "built collision world"
+        );
         world
     }
 }
 
-/// Loaded player master skeleton, armor parts, right-hand weapon, and Morpheme `.nsa` clips.
+/// Loaded player master skeleton, armor parts, right-hand weapon, Morpheme rig, and `.nsa` clips.
 #[derive(Debug, Clone)]
 pub struct LoadedPlayerAssets {
     pub skeleton: Flver2,
+    pub rig: Option<MorphemeRig>,
+    pub anim_to_rig: Option<Vec<u16>>,
     pub parts: Vec<(String, Flver2)>,
+    pub loaded_part_ids: Vec<(String, u32)>,
     pub right_weapon: Option<(String, Flver2)>,
     pub textures: HashMap<String, DdsImage>,
     pub clips: HashMap<String, NsaAnimationClip>,
+    pub clips_by_id: HashMap<i32, String>,
+    pub resolved_clips: ResolvedPlayerClips,
     pub bind_pose: Vec<Mat4>,
     pub inverse_bind: Vec<Mat4>,
 }
@@ -85,48 +155,61 @@ impl LoadedPlayerAssets {
         None
     }
 
-    /// Evaluates bone transforms for `clip_name` at `time_sec`, returning
+    /// Resolves a clip by verified archive/Morpheme ID first, falling back to `prefixes`.
+    pub fn find_clip_by_id_or_prefixes(&self, clip_id: i32, prefixes: &[&str]) -> Option<&str> {
+        self.clips_by_id
+            .get(&clip_id)
+            .map(String::as_str)
+            .or_else(|| self.find_clip_by_prefixes(prefixes))
+    }
+
+    /// Evaluates bone transforms for `clip_name` at `time_sec` (looping), returning
     /// `(master_animated_world, per_part_skin_palettes, right_hand_socket_local)`.
     pub fn evaluate_pose(
         &self,
         clip_name: Option<&str>,
         time_sec: f32,
     ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
-        let mut locals: Vec<Mat4> = self
-            .skeleton
-            .bones
-            .iter()
-            .map(|b| b.local_matrix())
-            .collect();
-        if let Some(name) = clip_name
+        self.evaluate_pose_mode(clip_name, time_sec, true)
+    }
+
+    /// Evaluates bone transforms for `clip_name` at `time_sec` with explicit looping mode,
+    /// remapping Morpheme `.nsa` channels by bone name through [`Self::rig`].
+    pub fn evaluate_pose_mode(
+        &self,
+        clip_name: Option<&str>,
+        time_sec: f32,
+        looping: bool,
+    ) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
+        let world_bones = if let Some(name) = clip_name
             && let Some(clip) = self.clips.get(name)
         {
-            let t = if clip.duration > 0.0 {
-                time_sec.rem_euclid(clip.duration)
+            if let Some(rig) = &self.rig {
+                evaluate_morpheme_clip_on_flver(
+                    &self.skeleton,
+                    rig,
+                    self.anim_to_rig.as_deref(),
+                    clip,
+                    time_sec,
+                    looping,
+                )
             } else {
-                0.0
-            };
-            for (bi, local) in locals.iter_mut().enumerate() {
-                if let Some(track) = clip.tracks.iter().find(|tr| tr.bone_index == bi)
-                    && let Some((pos, rot)) = clip.sample_bone_local(bi, t)
-                {
-                    let bone = &self.skeleton.bones[bi];
-                    let final_pos = if track.translations.is_empty() {
-                        bone.translation
-                    } else {
-                        pos
-                    };
-                    let final_rot = if track.rotations.is_empty() {
-                        bone.local_rotation_quat()
-                    } else {
-                        rot
-                    };
-                    *local =
-                        Mat4::from_scale_rotation_translation(bone.scale, final_rot, final_pos);
-                }
+                let fallback_rig = MorphemeRig::from_bone_names(
+                    self.skeleton.bones.iter().map(|b| b.name.clone()).collect(),
+                );
+                evaluate_morpheme_clip_on_flver(
+                    &self.skeleton,
+                    &fallback_rig,
+                    None,
+                    clip,
+                    time_sec,
+                    looping,
+                )
             }
-        }
-        let world_bones = self.skeleton.compute_world_bones_from_local(&locals);
+        } else {
+            self.bind_pose.clone()
+        };
+
         let palettes = self
             .parts
             .iter()
@@ -138,6 +221,20 @@ impl LoadedPlayerAssets {
             .skeleton
             .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &world_bones);
         (world_bones, palettes, right_socket)
+    }
+
+    /// Returns identity skin matrices for every part so bind-pose alignment can be inspected
+    /// independently of animation tracks (`T` key / `--t-pose`).
+    pub fn evaluate_t_pose(&self) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
+        let palettes = self
+            .parts
+            .iter()
+            .map(|(_name, part)| vec![Mat4::IDENTITY; part.bones.len()])
+            .collect();
+        let right_socket = self
+            .skeleton
+            .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &self.bind_pose);
+        (self.bind_pose.clone(), palettes, right_socket)
     }
 }
 
@@ -168,12 +265,17 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
 
     let mut textures = HashMap::new();
     let mut parts = Vec::new();
-    for part_path in [
-        "model/parts/head/hd_1010_m.bnd",
-        "model/parts/body/bd_1010_m.bnd",
-        "model/parts/arm/am_1010_m.bnd",
-        "model/parts/leg/lg_1010_m.bnd",
-    ] {
+    let mut loaded_part_ids = Vec::new();
+
+    if !skeleton.meshes.is_empty() {
+        parts.push(("c0001.flv".to_owned(), skeleton.clone()));
+        loaded_part_ids.push(("Base Rig Mesh".to_owned(), 1));
+    }
+
+    for &(label, part_id, part_path) in IMPORTED_SET_PARTS
+        .iter()
+        .chain(std::iter::once(&BASE_FACE_PART))
+    {
         if let Ok(vp) = VfsPath::parse(part_path)
             && let Ok(bytes) = vfs.read_decompressed(&vp)
             && let Ok(bnd) = Bnd4Archive::parse(&bytes)
@@ -189,7 +291,18 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     if let Ok(raw) = bnd.entry_bytes(entry.index)
                         && let Ok(flver) = Flver2::parse(&raw)
                     {
+                        info!(
+                            set = "Imported Set",
+                            part_id,
+                            label,
+                            bnd_path = part_path,
+                            flver_name = entry_name,
+                            bones = flver.bones.len(),
+                            meshes = flver.meshes.len(),
+                            "loaded player part"
+                        );
                         parts.push((entry_name.to_owned(), flver));
+                        loaded_part_ids.push((label.to_owned(), part_id));
                     }
                 } else if lower.ends_with(".tpf")
                     && let Ok(raw) = bnd.entry_bytes(entry.index)
@@ -202,8 +315,20 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     }
                 }
             }
+        } else {
+            warn!(
+                part_id,
+                label,
+                bnd_path = part_path,
+                "player part missing from VFS"
+            );
         }
     }
+
+    info!(
+        loaded_parts = ?loaded_part_ids,
+        "player starter equipment summary"
+    );
 
     let mut right_weapon = None;
     for wp_path in [
@@ -245,7 +370,10 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         }
     }
 
+    let mut rig = None;
+    let mut anim_to_rig = None;
     let mut clips = HashMap::new();
+    let mut clips_by_id = HashMap::new();
     if let Ok(vp) = VfsPath::parse("morpheme4/chr/c0001.anibnd.dcx")
         && let Ok(bytes) = vfs.read_decompressed(&vp)
         && let Ok(bnd) = Bnd4Archive::parse(&bytes)
@@ -257,7 +385,22 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 .or(entry.name.as_deref())
                 .unwrap_or_default();
             let lower = entry_name.to_ascii_lowercase();
-            if lower.ends_with(".nsa")
+            if lower.ends_with(".nmb")
+                && rig.is_none()
+                && let Ok(raw) = bnd.entry_bytes(entry.index)
+                && let Ok(bundle) = MorphemeBundle::parse_simple_bundle(&raw)
+            {
+                if let Some(first_rig) = bundle.rigs.first() {
+                    info!(
+                        nmb = entry_name,
+                        rig_bones = first_rig.bone_names.len(),
+                        anim_to_rig_maps = bundle.anim_to_rig_maps.len(),
+                        "parsed Morpheme AnimRigDef"
+                    );
+                    rig = Some(first_rig.clone());
+                }
+                anim_to_rig = bundle.anim_to_rig_maps.first().cloned();
+            } else if lower.ends_with(".nsa")
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
             {
                 let stem = entry_name
@@ -266,21 +409,77 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     .unwrap_or(entry_name)
                     .trim_end_matches(".nsa");
                 if let Ok(clip) = NsaAnimationClip::parse(stem, &raw) {
+                    let clip = if let Some(id) = entry.id {
+                        clips_by_id.insert(id, stem.to_owned());
+                        clip.with_clip_id(id)
+                    } else {
+                        clip
+                    };
                     clips.insert(stem.to_owned(), clip);
                 }
             }
         }
     }
 
-    Ok(LoadedPlayerAssets {
+    let mut assets = LoadedPlayerAssets {
         skeleton,
+        rig,
+        anim_to_rig,
         parts,
+        loaded_part_ids,
         right_weapon,
         textures,
         clips,
+        clips_by_id,
+        resolved_clips: ResolvedPlayerClips::default(),
         bind_pose,
         inverse_bind,
-    })
+    };
+
+    let resolve_and_log = |role: &str, id: i32, prefixes: &[&str]| -> Option<String> {
+        let found = assets
+            .find_clip_by_id_or_prefixes(id, prefixes)
+            .map(str::to_owned);
+        if let Some(name) = &found
+            && let Some(clip) = assets.clips.get(name)
+        {
+            info!(
+                role,
+                clip_id = ?clip.clip_id,
+                clip_name = %name,
+                duration_sec = clip.duration,
+                frames_60hz = clip.duration_frames_60hz(),
+                rig_bones = clip.rig_bone_count,
+                "resolved c0001 Morpheme animation clip"
+            );
+        } else {
+            warn!(
+                role,
+                target_id = id,
+                "failed to resolve c0001 Morpheme animation clip"
+            );
+        }
+        found
+    };
+
+    assets.resolved_clips = ResolvedPlayerClips {
+        idle: resolve_and_log("Idle", CLIP_ID_IDLE, &["a00_00_0000"]),
+        walk: resolve_and_log("Walk", CLIP_ID_WALK, &["a00_03_0010", "a00_03_5010"]),
+        jog: resolve_and_log("Jog", CLIP_ID_JOG, &["a00_04_0010", "a00_04_5010"]),
+        sprint: resolve_and_log("Sprint", CLIP_ID_SPRINT, &["a00_05_0010", "a00_05_5010"]),
+        fast_roll: resolve_and_log("FastRoll", CLIP_ID_FAST_ROLL, &["a00_12_0021"]),
+        fat_roll: resolve_and_log("FatRoll", CLIP_ID_FAT_ROLL, &["a00_12_0020", "a00_12_0021"]),
+        backstep: resolve_and_log(
+            "Backstep",
+            CLIP_ID_BACKSTEP,
+            &["a00_11_0031", "a00_11_0051"],
+        ),
+        attack: assets
+            .find_clip_by_prefixes(&["a20_01_0022", "a00_00_0000"])
+            .map(str::to_owned),
+    };
+
+    Ok(assets)
 }
 
 /// Mounts `DS2_GAME_DIR` and `mods/` (`load_order.toml` + `mod.toml`) into a [`VirtualFileSystem`].
@@ -447,6 +646,12 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
 
     // Load map collision meshes from model/map/h<stem>.hkxbhd + .hkxbdt (excluding h99_* killplanes)
     let mut collision_meshes = Vec::new();
+    let mut map_collision_parts_loaded = 0usize;
+    let mut connect_collision_parts_loaded = 0usize;
+    let mut object_collision_parts_loaded = 0usize;
+    let mut seen_collision_parts: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
     let hkx_stem = map_collision_archive_stem(map_id);
     let hkxbhd_path = VfsPath::parse(&format!("model/map/{hkx_stem}.hkxbhd"))?;
     let hkxbdt_path = VfsPath::parse(&format!("model/map/{hkx_stem}.hkxbdt"))?;
@@ -456,8 +661,21 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
     ) && let Ok(hkx_bxf) = Bxf4Archive::parse(&hkxbhd, &hkxbdt)
     {
         let mut parsed_cache: HashMap<String, HkxCollisionMesh> = HashMap::new();
-        for part in &msb.collisions {
+        for (is_connect, part) in msb
+            .collisions
+            .iter()
+            .map(|p| (false, p))
+            .chain(msb.connect_collisions.iter().map(|p| (true, p)))
+        {
             if part.is_killplane_or_trigger() || part.model_name.is_empty() {
+                continue;
+            }
+            let part_key = format!(
+                "{}@{}",
+                part.name.to_ascii_lowercase(),
+                part.model_name.to_ascii_lowercase()
+            );
+            if !seen_collision_parts.insert(part_key) {
                 continue;
             }
             let key = part.model_name.to_ascii_lowercase();
@@ -481,6 +699,70 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
                 parsed
             };
             collision_meshes.push((mesh, part.world_matrix()));
+            if is_connect {
+                connect_collision_parts_loaded += 1;
+            } else {
+                map_collision_parts_loaded += 1;
+            }
+        }
+    }
+
+    // Load .msb Object colliders from model/obj/<model_name>.bnd (preferring intact <key>_h.hkx)
+    let mut obj_hkx_cache: HashMap<String, Option<HkxCollisionMesh>> = HashMap::new();
+    for obj_part in &msb.objects {
+        let key = obj_part.model_name.to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let cached = obj_hkx_cache.entry(key.clone()).or_insert_with(|| {
+            let bnd_vpath = VfsPath::parse(&format!("model/obj/{key}.bnd")).ok()?;
+            let bytes = vfs.read_decompressed(&bnd_vpath).ok()?;
+            let bnd = Bnd4Archive::parse(&bytes).ok()?;
+            let preferred_name = format!("{key}_h.hkx");
+            let mut chosen_entry = None;
+            let mut fallback_entry = None;
+            for entry in bnd.entries() {
+                let ename = entry
+                    .virtual_path
+                    .as_deref()
+                    .or(entry.name.as_deref())
+                    .unwrap_or_default();
+                let base = ename
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(ename)
+                    .to_ascii_lowercase();
+                if !base.ends_with(".hkx")
+                    || base.starts_with("a00_")
+                    || base.contains("skeleton")
+                    || base.contains("cloth")
+                {
+                    continue;
+                }
+                if base == preferred_name {
+                    chosen_entry = Some(entry.index);
+                    break;
+                }
+                if base.ends_with("_h.hkx")
+                    && !base.contains("_1_h")
+                    && !base.contains("_2_h")
+                    && fallback_entry.is_none()
+                {
+                    fallback_entry = Some(entry.index);
+                }
+            }
+            let entry_idx = chosen_entry.or(fallback_entry)?;
+            let raw = bnd.entry_bytes(entry_idx).ok()?;
+            let parsed = HkxCollisionMesh::parse(&raw).ok()?;
+            if parsed.trimeshes.is_empty() && parsed.convex_hulls.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        });
+        if let Some(mesh) = cached {
+            collision_meshes.push((mesh.clone(), obj_part.world_matrix()));
+            object_collision_parts_loaded += 1;
         }
     }
 
@@ -491,7 +773,10 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         unique_models = models.len(),
         placed_instances = placed_instance_count,
         textures = textures.len(),
-        collision_meshes = collision_meshes.len(),
+        map_collision_parts = map_collision_parts_loaded,
+        connect_collision_parts = connect_collision_parts_loaded,
+        object_collision_parts = object_collision_parts_loaded,
+        total_collision_meshes = collision_meshes.len(),
         has_player_assets = player_assets.is_some(),
         "loaded map scene"
     );
@@ -502,6 +787,9 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         textures,
         placed_instance_count,
         collision_meshes,
+        map_collision_parts_loaded,
+        connect_collision_parts_loaded,
+        object_collision_parts_loaded,
         player_assets,
     })
 }
