@@ -1,5 +1,10 @@
 //! Dual Lua 5.4 and WebAssembly (`wasmi`) modding runtime for `ds2-rs`.
 
+mod events;
+mod params;
+use events::{ActiveMod, Event, Script};
+pub use params::ParamOverrideRegistry;
+use std::cell::RefCell;
 pub mod lua;
 pub mod wasm;
 
@@ -13,6 +18,19 @@ pub use wasm::WasmModHost;
 /// Errors emitted by the Lua or WASM modding hosts.
 #[derive(Debug, Error)]
 pub enum ModError {
+    #[error("{owner} failed in {hook}: {source}")]
+    Hook {
+        owner: String,
+        hook: &'static str,
+        source: Box<ModError>,
+    },
+    #[error("damage must be a finite number")]
+    InvalidDamage,
+    #[error("invalid PARAM override or registry full")]
+    InvalidOverride,
+    #[error("expected a map ID like m10_04_00_00")]
+    InvalidMap,
+
     #[error("Lua runtime error: {0}")]
     Lua(#[from] mlua::Error),
 
@@ -31,8 +49,10 @@ pub enum ModError {
 
 /// Combined modding engine exposing both Lua scripting and sandboxed WASM execution.
 pub struct ModEngine {
+    /// Direct access to the most recently loaded Lua VM.
     pub lua: LuaModHost,
     pub wasm: WasmModHost,
+    active: RefCell<Vec<ActiveMod>>,
 }
 
 impl ModEngine {
@@ -41,14 +61,13 @@ impl ModEngine {
         Ok(Self {
             lua: LuaModHost::new()?,
             wasm: WasmModHost::new(),
+            active: RefCell::default(),
         })
     }
 
-    /// Reads a Lua script from the [`VirtualFileSystem`] and executes it in the Lua host.
+    /// Load a standalone Lua mod using its VFS path as its reload key.
     pub fn load_lua_from_vfs(&self, vfs: &VirtualFileSystem, path: &str) -> Result<(), ModError> {
-        let bytes = vfs.read(path)?;
-        let script = String::from_utf8(bytes)?;
-        self.lua.exec(&script)
+        self.load_script(path, "entry.lua", &vfs.read(path)?)
     }
 
     /// Executes a [`ModManifest`]'s declared `script_entry_point` from the [`VirtualFileSystem`].
@@ -62,12 +81,87 @@ impl ModEngine {
         let Some(entry_point) = manifest.script_entry_point.as_deref() else {
             return Ok(false);
         };
-        if entry_point.ends_with(".lua") {
-            self.load_lua_from_vfs(vfs, entry_point)?;
-            Ok(true)
-        } else {
-            Err(ModError::UnsupportedEntryPoint(entry_point.to_owned()))
+        self.load_script(&manifest.name, entry_point, &vfs.read(entry_point)?)?;
+        Ok(true)
+    }
+
+    /// Initialize a fresh instance before replacing the named mod in place.
+    pub fn load_script(&self, name: &str, path: &str, bytes: &[u8]) -> Result<(), ModError> {
+        let params = ParamOverrideRegistry::default();
+        let script = match path.rsplit_once('.').map(|(_, ext)| ext) {
+            Some("lua") => {
+                let lua = LuaModHost::with_params(params.clone())?;
+                lua.exec(&String::from_utf8(bytes.to_vec())?)?;
+                Script::Lua(lua)
+            }
+            Some("wasm" | "wat") => {
+                Script::Wasm(Box::new(self.wasm.instantiate(bytes, params.clone())?))
+            }
+            _ => return Err(ModError::UnsupportedEntryPoint(path.into())),
+        };
+        let mut candidate = ActiveMod {
+            name: name.into(),
+            script,
+            params,
+        };
+        candidate.dispatch(Event::Init)?;
+        if let Script::Lua(lua) = &candidate.script {
+            self.lua.select(lua);
         }
+        let mut active = self.active.borrow_mut();
+        if let Some(slot) = active.iter_mut().find(|m| m.name == name) {
+            *slot = candidate
+        } else {
+            active.push(candidate)
+        }
+        Ok(())
+    }
+
+    pub fn registry(&self, name: &str) -> Option<ParamOverrideRegistry> {
+        self.active
+            .borrow()
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.params.clone())
+    }
+
+    pub fn param_override(&self, table: &str, row: i32, field: &str) -> Option<f64> {
+        self.active
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|m| m.params.get(table, row, field))
+    }
+
+    pub fn on_tick(&self, dt_secs: f64) -> Result<(), ModError> {
+        for m in self.active.borrow_mut().iter_mut() {
+            m.dispatch(Event::Tick(dt_secs))?;
+        }
+        Ok(())
+    }
+
+    pub fn on_map_load(&self, map_id: &str) -> Result<(), ModError> {
+        for m in self.active.borrow_mut().iter_mut() {
+            m.dispatch(Event::Map(map_id))?;
+        }
+        Ok(())
+    }
+
+    pub fn on_damage_calc(
+        &self,
+        attacker_id: i32,
+        defender_id: i32,
+        mut damage: f64,
+    ) -> Result<f64, ModError> {
+        if !damage.is_finite() {
+            return Err(ModError::InvalidDamage);
+        }
+        for m in self.active.borrow_mut().iter_mut() {
+            if let Some(value) = m.dispatch(Event::Damage(attacker_id, defender_id, damage))? {
+                damage = value;
+            }
+        }
+        Ok(damage)
     }
 }
 
@@ -91,7 +185,10 @@ mod tests {
 
         let mut mod_src = MemorySource::new("test-script-mod");
         mod_src
-            .insert("scripts/init.lua", b"loaded_agility = ds2.compute_agility(10, 32)".to_vec())
+            .insert(
+                "scripts/init.lua",
+                b"loaded_agility = ds2.compute_agility(10, 32)".to_vec(),
+            )
             .unwrap();
 
         let mut vfs = VirtualFileSystem::new();
@@ -105,3 +202,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod lifecycle;
