@@ -263,7 +263,9 @@ impl<'a> Parser<'a> {
             Some(b) if b == b'+' || b == b'-' || b.is_ascii_digit() => {
                 self.parse_integer().map(TomlValue::Integer)
             }
-            Some(other) => Err(self.err(format!("unexpected character '{}' in value", other as char))),
+            Some(other) => {
+                Err(self.err(format!("unexpected character '{}' in value", other as char)))
+            }
             None => Err(self.err("unexpected end of file while reading value")),
         }
     }
