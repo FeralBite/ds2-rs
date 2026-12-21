@@ -1,19 +1,42 @@
 //! Lua 5.4 scripting host backed by `mlua`.
 
+use crate::{Event, ParamOverrideRegistry};
 use ds2_core::DerivedStats;
-use mlua::{Function, Lua, Table};
+use mlua::{Function, HookTriggers, Lua, StdLib, Table, Value, chunk::ChunkMode};
+use std::cell::RefCell;
 
 use crate::ModError;
 
 /// Sandboxed Lua 5.4 VM exposing core `ds2` engine helpers to mod scripts.
+#[derive(Clone)]
 pub struct LuaModHost {
-    lua: Lua,
+    lua: RefCell<Lua>,
 }
 
 impl LuaModHost {
     /// Creates a new Lua 5.4 VM and registers the `ds2` global API table.
     pub fn new() -> Result<Self, ModError> {
-        let lua = Lua::new();
+        Self::with_params(ParamOverrideRegistry::default())
+    }
+
+    pub(crate) fn with_params(params: ParamOverrideRegistry) -> Result<Self, ModError> {
+        let lua = Lua::new_with(
+            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8,
+            Default::default(),
+        )?;
+        lua.set_memory_limit(8 * 1024 * 1024)?;
+        // Prevent file access, bytecode loading and catching instruction-limit errors.
+        for name in [
+            "dofile",
+            "loadfile",
+            "load",
+            "pcall",
+            "xpcall",
+            "setmetatable",
+            "getmetatable",
+        ] {
+            lua.globals().set(name, Value::Nil)?;
+        }
         let ds2: Table = lua.create_table()?;
 
         ds2.set(
@@ -31,24 +54,79 @@ impl LuaModHost {
             lua.create_function(|_, agility: u32| Ok(DerivedStats::roll_iframes_60fps(agility)))?,
         )?;
 
-        lua.globals().set("ds2", ds2)?;
-        Ok(Self { lua })
+        lua.globals().set("ds2", ds2.clone())?;
+        ds2.set(
+            "log",
+            lua.create_function(|_, message: String| {
+                tracing::info!(target:"ds2_mod::lua","{message}");
+                Ok(())
+            })?,
+        )?;
+        ds2.set(
+            "override_param",
+            lua.create_function(
+                move |_, (table, row, field, value): (String, i32, String, f64)| {
+                    params
+                        .register(&table, row, &field, value)
+                        .map_err(mlua::Error::external)
+                },
+            )?,
+        )?;
+        Ok(Self {
+            lua: RefCell::new(lua),
+        })
+    }
+
+    pub(crate) fn select(&self, host: &Self) {
+        self.lua.replace(host.lua.borrow().clone());
+    }
+
+    fn budget(&self) -> Result<Lua, ModError> {
+        let lua = self.lua.borrow().clone();
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(500_000),
+            |_, _| Err(mlua::Error::runtime("instruction limit exceeded")),
+        )?;
+        Ok(lua)
+    }
+
+    pub(crate) fn dispatch(&self, event: Event) -> Result<Option<f64>, ModError> {
+        let lua = self.budget()?;
+        let Some(f) = lua.globals().raw_get::<Option<Function>>(event.name())? else {
+            return Ok(None);
+        };
+        match event {
+            Event::Init => f.call::<()>(())?,
+            Event::Tick(dt) => f.call::<()>(dt)?,
+            Event::Map(id) => f.call::<()>(id)?,
+            Event::Damage(a, d, n) => {
+                return match f.call::<Value>((a, d, n))? {
+                    Value::Integer(v) => Ok(Some(v as f64)),
+                    Value::Number(v) => Ok(Some(v)),
+                    _ => Err(ModError::InvalidDamage),
+                };
+            }
+        }
+        Ok(None)
     }
 
     /// Executes a Lua mod script chunk.
     pub fn exec(&self, script: &str) -> Result<(), ModError> {
-        self.lua.load(script).exec()?;
+        self.budget()?
+            .load(script)
+            .set_mode(ChunkMode::Text)
+            .exec()?;
         Ok(())
     }
 
     /// Evaluates a Lua expression returning an `i64`.
     pub fn eval_i64(&self, expr: &str) -> Result<i64, ModError> {
-        Ok(self.lua.load(expr).eval()?)
+        Ok(self.budget()?.load(expr).set_mode(ChunkMode::Text).eval()?)
     }
 
     /// Invokes a named global Lua function taking no arguments and returning `String`.
     pub fn call_hook_str(&self, fn_name: &str) -> Result<String, ModError> {
-        let func: Function = self.lua.globals().get(fn_name)?;
+        let func: Function = self.budget()?.globals().get(fn_name)?;
         Ok(func.call(())?)
     }
 }
@@ -75,6 +153,10 @@ mod tests {
         let iframes = host.eval_i64("iframes_test").unwrap();
         assert!(agility >= 105);
         assert!(iframes >= 13);
-        assert!(host.call_hook_str("on_init").unwrap().starts_with("ds2-lua:"));
+        assert!(
+            host.call_hook_str("on_init")
+                .unwrap()
+                .starts_with("ds2-lua:")
+        );
     }
 }
