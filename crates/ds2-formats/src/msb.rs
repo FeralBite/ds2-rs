@@ -62,6 +62,29 @@ impl MsbMapPiecePart {
     }
 }
 
+/// Static `Object` placement from `PARTS_PARAM_ST` (`part_type == 1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MsbObjectPart {
+    pub name: String,
+    pub type_index: u16,
+    pub model_index: u32,
+    pub model_name: String,
+    pub translation: Vec3,
+    pub rotation_deg: Vec3,
+    pub scale: Vec3,
+}
+
+impl MsbObjectPart {
+    /// Computes the local-to-world matrix in Left-Handed Y-Up space.
+    pub fn world_matrix(&self) -> Mat4 {
+        let rx = self.rotation_deg.x.to_radians();
+        let ry = self.rotation_deg.y.to_radians();
+        let rz = self.rotation_deg.z.to_radians();
+        let rot = Quat::from_euler(EulerRot::YXZ, ry, rx, rz);
+        Mat4::from_scale_rotation_translation(self.scale, rot, self.translation)
+    }
+}
+
 /// Static `Collision` placement from `PARTS_PARAM_ST` (`part_type == 3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MsbCollisionPart {
@@ -96,7 +119,9 @@ impl MsbCollisionPart {
 pub struct MsbFile {
     pub models: Vec<MsbModelEntry>,
     pub map_pieces: Vec<MsbMapPiecePart>,
+    pub objects: Vec<MsbObjectPart>,
     pub collisions: Vec<MsbCollisionPart>,
+    pub connect_collisions: Vec<MsbCollisionPart>,
 }
 
 impl MsbFile {
@@ -121,7 +146,9 @@ impl MsbFile {
 
         let mut models = Vec::new();
         let mut map_pieces = Vec::new();
+        let mut objects = Vec::new();
         let mut collisions = Vec::new();
+        let mut connect_collisions = Vec::new();
         let mut section_offset = header_size.max(0x10);
 
         while section_offset != 0 {
@@ -193,6 +220,21 @@ impl MsbFile {
                                 rotation_deg: Vec3::new(rx, ry, rz),
                                 scale: Vec3::new(sx, sy, sz),
                             });
+                        } else if part_type == 1 {
+                            let name = read_msb_string(&cursor, eo + rel_name_off, unicode)?;
+                            let model_name = models
+                                .get(model_index as usize)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_default();
+                            objects.push(MsbObjectPart {
+                                name,
+                                type_index,
+                                model_index,
+                                model_name,
+                                translation: Vec3::new(tx, ty, tz),
+                                rotation_deg: Vec3::new(rx, ry, rz),
+                                scale: Vec3::new(sx, sy, sz),
+                            });
                         } else if part_type == 3 {
                             let name = read_msb_string(&cursor, eo + rel_name_off, unicode)?;
                             let model_name = models
@@ -200,6 +242,21 @@ impl MsbFile {
                                 .map(|m| m.name.clone())
                                 .unwrap_or_default();
                             collisions.push(MsbCollisionPart {
+                                name,
+                                type_index,
+                                model_index,
+                                model_name,
+                                translation: Vec3::new(tx, ty, tz),
+                                rotation_deg: Vec3::new(rx, ry, rz),
+                                scale: Vec3::new(sx, sy, sz),
+                            });
+                        } else if part_type == 5 {
+                            let name = read_msb_string(&cursor, eo + rel_name_off, unicode)?;
+                            let model_name = models
+                                .get(model_index as usize)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_default();
+                            connect_collisions.push(MsbCollisionPart {
                                 name,
                                 type_index,
                                 model_index,
@@ -220,7 +277,9 @@ impl MsbFile {
         Ok(Self {
             models,
             map_pieces,
+            objects,
             collisions,
+            connect_collisions,
         })
     }
 }
@@ -325,5 +384,7 @@ mod tests {
         let transformed = world.transform_point3(Vec3::new(1.0, 0.0, 0.0));
         assert!((transformed.x - 10.0).abs() < 1e-4);
         assert!((transformed.z - (-6.0)).abs() < 1e-4);
+        assert_eq!(msb.objects.len(), 1);
+        assert_eq!(msb.objects[0].name, "o00_0100_0000");
     }
 }

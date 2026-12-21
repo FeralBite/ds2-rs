@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::dcx::decompress_if_dcx;
+use crate::flver::{Flver2, FlverBone};
 use crate::{BinaryCursor, FormatError};
 
 /// Classification of a Morpheme binary bundle chunk used by Dark Souls II animation assets.
@@ -90,12 +91,50 @@ pub struct MorphemeBundleChunk {
     pub payload_size: usize,
 }
 
-/// Minimal `AnimRigDef` descriptor extracted from a Morpheme `.nmb` bundle (`asset_type == 1`).
+/// `AnimRigDef` descriptor extracted from a Morpheme `.nmb` bundle (`asset_type == 1`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MorphemeRig {
     pub hierarchy_offset: u64,
+    pub trajectory_bone_index: u32,
+    pub character_root_bone_index: u32,
     pub bone_name_map_offset: u64,
     pub bind_pose_offset: u64,
+    pub parent_indices: Vec<i32>,
+    pub bone_names: Vec<String>,
+}
+
+impl MorphemeRig {
+    /// Constructs a synthetic rig from an ordered list of bone names (for CI-safe unit tests).
+    pub fn from_bone_names(bone_names: Vec<String>) -> Self {
+        Self {
+            bone_names,
+            ..Default::default()
+        }
+    }
+
+    /// Resolves an `.nsa` animation channel index to its bone name using `anim_to_rig` when
+    /// available, falling back to the DS2 `CharacterWorldSpaceTM` offset convention or direct
+    /// rig index lookup.
+    pub fn channel_bone_name<'a>(
+        &'a self,
+        anim_to_rig: Option<&[u16]>,
+        channel_index: usize,
+        clip_channel_count: u32,
+    ) -> Option<&'a str> {
+        if let Some(map) = anim_to_rig {
+            let rig_idx = usize::from(*map.get(channel_index)?);
+            return self.bone_names.get(rig_idx).map(String::as_str);
+        }
+        if self
+            .bone_names
+            .first()
+            .is_some_and(|n| n == "CharacterWorldSpaceTM")
+            && (clip_channel_count as usize) + 1 == self.bone_names.len()
+        {
+            return self.bone_names.get(channel_index + 1).map(String::as_str);
+        }
+        self.bone_names.get(channel_index).map(String::as_str)
+    }
 }
 
 /// Parsed Morpheme 4.x `SimpleBundle` (`.nmb`) container.
@@ -103,6 +142,7 @@ pub struct MorphemeRig {
 pub struct MorphemeBundle {
     pub chunks: Vec<MorphemeBundleChunk>,
     pub rigs: Vec<MorphemeRig>,
+    pub anim_to_rig_maps: Vec<Vec<u16>>,
 }
 
 fn align_up(value: usize, align: usize) -> usize {
@@ -124,6 +164,7 @@ impl MorphemeBundle {
         let data = decompress_if_dcx(bytes)?;
         let mut chunks = Vec::new();
         let mut rigs = Vec::new();
+        let mut anim_to_rig_maps = Vec::new();
         let mut pos = 0usize;
 
         while pos + 0x30 <= data.len() {
@@ -160,11 +201,42 @@ impl MorphemeBundle {
 
             if asset_type == 1 && data_size >= 0x40 {
                 let p = &data[payload_start..payload_end];
+                let hierarchy_offset = read_u64_le(p, 0x20);
+                let trajectory_bone_index = read_u32_le(p, 0x28);
+                let character_root_bone_index = read_u32_le(p, 0x2C);
+                let bone_name_map_offset = read_u64_le(p, 0x30);
+                let bind_pose_offset = read_u64_le(p, 0x38);
+
+                let parent_indices = parse_rig_parent_indices(p, hierarchy_offset as usize);
+                let bone_names = parse_nmp_string_table(p, bone_name_map_offset as usize);
+
                 rigs.push(MorphemeRig {
-                    hierarchy_offset: read_u64_le(p, 0x20),
-                    bone_name_map_offset: read_u64_le(p, 0x30),
-                    bind_pose_offset: read_u64_le(p, 0x38),
+                    hierarchy_offset,
+                    trajectory_bone_index,
+                    character_root_bone_index,
+                    bone_name_map_offset,
+                    bind_pose_offset,
+                    parent_indices,
+                    bone_names,
                 });
+            } else if asset_type == 2 && data_size >= 0x4A {
+                let p = &data[payload_start..payload_end];
+                let map_type = read_u32_le(p, 0x00);
+                if map_type == 1 {
+                    let num_anim = read_u32_le(p, 0x38) as usize;
+                    let rel = read_u64_le(p, 0x40) as usize;
+                    let start = 0x38usize.saturating_add(rel);
+                    if num_anim > 0
+                        && num_anim <= 1024
+                        && start.saturating_add(num_anim.saturating_mul(2)) <= p.len()
+                    {
+                        let mut map = Vec::with_capacity(num_anim);
+                        for i in 0..num_anim {
+                            map.push(read_u16_le(p, start + i * 2));
+                        }
+                        anim_to_rig_maps.push(map);
+                    }
+                }
             }
 
             chunks.push(MorphemeBundleChunk {
@@ -186,8 +258,141 @@ impl MorphemeBundle {
             });
         }
 
-        Ok(Self { chunks, rigs })
+        Ok(Self {
+            chunks,
+            rigs,
+            anim_to_rig_maps,
+        })
     }
+}
+
+fn parse_rig_parent_indices(p: &[u8], hoff: usize) -> Vec<i32> {
+    if hoff.saturating_add(0x10) > p.len() {
+        return Vec::new();
+    }
+    let nb = read_u32_le(p, hoff) as usize;
+    if nb == 0 || nb > 1024 {
+        return Vec::new();
+    }
+    let start = hoff + 0x10;
+    let end = start.saturating_add(nb.saturating_mul(4));
+    if end > p.len() {
+        return Vec::new();
+    }
+    let mut parents = Vec::with_capacity(nb);
+    for i in 0..nb {
+        let off = start + i * 4;
+        parents.push(i32::from_le_bytes([
+            p[off],
+            p[off + 1],
+            p[off + 2],
+            p[off + 3],
+        ]));
+    }
+    parents
+}
+
+fn parse_nmp_string_table(p: &[u8], nmap: usize) -> Vec<String> {
+    if nmap.saturating_add(0x20) > p.len() {
+        return Vec::new();
+    }
+    let num_entries = read_u32_le(p, nmap) as usize;
+    if num_entries == 0 || num_entries > 1024 {
+        return Vec::new();
+    }
+    let ids_rel = read_u64_le(p, nmap + 8) as usize;
+    let offs_rel = read_u64_le(p, nmap + 0x10) as usize;
+    let data_rel = read_u64_le(p, nmap + 0x18) as usize;
+
+    let ids_start = nmap.saturating_add(ids_rel);
+    let offs_start = nmap.saturating_add(offs_rel);
+    let data_start = nmap.saturating_add(data_rel);
+    let table_bytes = num_entries.saturating_mul(4);
+    if ids_start.saturating_add(table_bytes) > p.len()
+        || offs_start.saturating_add(table_bytes) > p.len()
+        || data_start >= p.len()
+    {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::with_capacity(num_entries);
+    let mut all_valid_ids = true;
+    for i in 0..num_entries {
+        let id = read_u32_le(p, ids_start + i * 4) as usize;
+        if id >= num_entries {
+            all_valid_ids = false;
+        }
+        let off = read_u32_le(p, offs_start + i * 4) as usize;
+        let str_pos = data_start.saturating_add(off);
+        let name = if str_pos < p.len() {
+            let tail = &p[str_pos..];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            String::from_utf8_lossy(&tail[..end]).into_owned()
+        } else {
+            String::new()
+        };
+        entries.push((id, name));
+    }
+
+    if all_valid_ids {
+        let mut out = vec![String::new(); num_entries];
+        for (id, name) in entries {
+            out[id] = name;
+        }
+        out
+    } else {
+        entries.into_iter().map(|(_, name)| name).collect()
+    }
+}
+
+/// Evaluates a Morpheme `.nsa` clip onto a `FLVER2` skeleton by matching channel bone names
+/// through `rig` (and optional `anim_to_rig` map) rather than raw numeric indices.
+pub fn evaluate_morpheme_clip_on_flver(
+    flver: &Flver2,
+    rig: &MorphemeRig,
+    anim_to_rig: Option<&[u16]>,
+    clip: &NsaAnimationClip,
+    time_sec: f32,
+    looping: bool,
+) -> Vec<Mat4> {
+    let mut locals: Vec<Mat4> = flver.bones.iter().map(FlverBone::local_matrix).collect();
+    for track in &clip.tracks {
+        let Some(bone_name) =
+            rig.channel_bone_name(anim_to_rig, track.bone_index, clip.rig_bone_count)
+        else {
+            continue;
+        };
+        let Some(flver_idx) = flver
+            .bones
+            .iter()
+            .position(|b| b.name == bone_name)
+            .or_else(|| {
+                flver
+                    .bones
+                    .iter()
+                    .position(|b| b.name.eq_ignore_ascii_case(bone_name))
+            })
+        else {
+            continue;
+        };
+        let Some((pos, rot)) = clip.sample_bone_local_mode(track.bone_index, time_sec, looping)
+        else {
+            continue;
+        };
+        let bone = &flver.bones[flver_idx];
+        let final_pos = if track.translations.is_empty() {
+            bone.translation
+        } else {
+            pos
+        };
+        let final_rot = if track.rotations.is_empty() {
+            bone.local_rotation_quat()
+        } else {
+            rot
+        };
+        locals[flver_idx] = Mat4::from_scale_rotation_translation(bone.scale, final_rot, final_pos);
+    }
+    flver.compute_world_bones_from_local(&locals)
 }
 
 /// Decoded local translation/rotation track for a single bone in `FLVER` LH Y-Up space.
@@ -202,6 +407,7 @@ pub struct NsaBoneTrack {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NsaAnimationClip {
     pub name: String,
+    pub clip_id: Option<i32>,
     pub duration: f32,
     pub sample_frequency: f32,
     pub rig_bone_count: u32,
@@ -211,6 +417,12 @@ pub struct NsaAnimationClip {
 }
 
 impl NsaAnimationClip {
+    /// Attaches an archive entry / Morpheme clip ID to this decoded clip.
+    pub fn with_clip_id(mut self, id: i32) -> Self {
+        self.clip_id = Some(id);
+        self
+    }
+
     /// Constructs a synthetic clip for CI-safe unit tests and runtime fallback poses.
     pub fn from_synthetic_tracks(
         name: impl Into<String>,
@@ -222,6 +434,7 @@ impl NsaAnimationClip {
     ) -> Self {
         Self {
             name: name.into(),
+            clip_id: None,
             duration: duration.max(0.0),
             sample_frequency: sample_frequency.max(1.0),
             rig_bone_count,
@@ -484,30 +697,74 @@ impl NsaAnimationClip {
             }
         }
 
+        let tracks: Vec<NsaBoneTrack> = track_map.into_values().collect();
+        let max_track_samples = tracks
+            .iter()
+            .map(|t| t.translations.len().max(t.rotations.len()))
+            .chain(std::iter::once(root_motion.len()))
+            .max()
+            .unwrap_or(0);
+        let resolved_duration =
+            if duration <= 1e-4 && max_track_samples > 1 && sample_frequency > 0.0 {
+                (max_track_samples - 1) as f32 / sample_frequency
+            } else {
+                duration
+            };
+
         Ok(Self {
             name: name.into(),
-            duration,
+            clip_id: None,
+            duration: resolved_duration,
             sample_frequency,
             rig_bone_count,
-            tracks: track_map.into_values().collect(),
+            tracks,
             root_motion,
         })
     }
 
-    /// Samples a bone's local `(translation, rotation)` at `time_sec` (clamped/looped into `[0, duration]`).
+    /// Wraps (when `looping`) or clamps (when non-looping) `time_sec` into `[0, self.duration]`.
+    pub fn resolve_sample_time(&self, time_sec: f32, looping: bool) -> f32 {
+        if self.duration <= 0.0 {
+            return 0.0;
+        }
+        if looping {
+            time_sec.rem_euclid(self.duration)
+        } else {
+            time_sec.clamp(0.0, self.duration)
+        }
+    }
+
+    /// Samples a bone's local `(translation, rotation)` at `time_sec` (clamped into `[0, duration]`).
     pub fn sample_bone_local(&self, bone_index: usize, time_sec: f32) -> Option<(Vec3, Quat)> {
+        self.sample_bone_local_mode(bone_index, time_sec, false)
+    }
+
+    /// Samples a bone's local `(translation, rotation)` at `time_sec` with explicit looping mode.
+    pub fn sample_bone_local_mode(
+        &self,
+        bone_index: usize,
+        time_sec: f32,
+        looping: bool,
+    ) -> Option<(Vec3, Quat)> {
         let track = self.tracks.iter().find(|t| t.bone_index == bone_index)?;
-        let pos = sample_vec3_track(&track.translations, self.duration, time_sec);
-        let rot = sample_quat_track(&track.rotations, self.duration, time_sec);
+        let t = self.resolve_sample_time(time_sec, looping);
+        let pos = sample_vec3_track(&track.translations, self.duration, t);
+        let rot = sample_quat_track(&track.rotations, self.duration, t);
         Some((pos, rot))
     }
 
-    /// Samples the root-motion translation in `FLVER` space at `time_sec`.
+    /// Samples the root-motion translation in `FLVER` space at `time_sec` (clamped).
     pub fn sample_root_motion(&self, time_sec: f32) -> Vec3 {
+        self.sample_root_motion_mode(time_sec, false)
+    }
+
+    /// Samples the root-motion translation in `FLVER` space at `time_sec` with explicit looping mode.
+    pub fn sample_root_motion_mode(&self, time_sec: f32, looping: bool) -> Vec3 {
         if self.root_motion.is_empty() {
             return Vec3::ZERO;
         }
-        sample_vec3_track(&self.root_motion, self.duration, time_sec)
+        let t = self.resolve_sample_time(time_sec, looping);
+        sample_vec3_track(&self.root_motion, self.duration, t)
     }
 
     /// Converts clip duration to discrete 60 Hz frame count.
@@ -814,5 +1071,116 @@ mod tests {
 
         let rm_end = clip.sample_root_motion(1.0);
         assert!((rm_end - Vec3::new(0.0, 0.0, 3.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn remaps_morpheme_channels_by_bone_name_across_mismatched_flver_bone_orders() {
+        use crate::flver::{FlverBone, FlverHeader, FlverMesh, FlverVertex};
+        use glam::Mat4;
+
+        // Morpheme rig has extra bone 0 ("CharacterWorldSpaceTM") and reversed order for Pelvis/Head.
+        let rig = MorphemeRig::from_bone_names(vec![
+            "CharacterWorldSpaceTM".to_owned(),
+            "Character".to_owned(),
+            "Head".to_owned(),
+            "Pelvis".to_owned(),
+        ]);
+        // anim_to_rig maps channel 0 -> rig[1], 1 -> rig[2] ("Head"), 2 -> rig[3] ("Pelvis").
+        let anim_to_rig = [1u16, 2, 3];
+
+        // Master FLVER has completely different bone indices: [0]=Character, [1]=Pelvis, [2]=Head.
+        let make_bone = |name: &str, parent_index: i16, translation: Vec3| FlverBone {
+            name: name.to_owned(),
+            parent_index,
+            child_index: -1,
+            next_sibling_index: -1,
+            prev_sibling_index: -1,
+            translation,
+            rotation: Vec3::ZERO,
+            scale: Vec3::ONE,
+        };
+        let master = Flver2 {
+            header: FlverHeader {
+                big_endian: false,
+                version: 0x20010,
+                data_offset: 0,
+                data_size: 0,
+                dummy_count: 0,
+                material_count: 0,
+                bone_count: 3,
+                mesh_count: 0,
+                vertex_buffer_count: 0,
+                bounding_min: Vec3::NEG_ONE,
+                bounding_max: Vec3::ONE,
+            },
+            unicode: true,
+            dummies: vec![],
+            materials: vec![],
+            bones: vec![
+                make_bone("Character", -1, Vec3::ZERO),
+                make_bone("Pelvis", 0, Vec3::new(0.0, 1.0, 0.0)),
+                make_bone("Head", 1, Vec3::new(0.0, 0.5, 0.0)),
+            ],
+            meshes: vec![],
+        };
+
+        // Clip moves channel 1 ("Head") up by +0.25 relative to Pelvis (local y=0.75).
+        let clip = NsaAnimationClip::from_synthetic_tracks(
+            "mismatched_order_test",
+            1.0,
+            60.0,
+            3,
+            vec![NsaBoneTrack {
+                bone_index: 1, // rig[2] == "Head", NOT master[1] == "Pelvis"!
+                translations: vec![Vec3::new(0.0, 0.75, 0.0)],
+                rotations: vec![Quat::IDENTITY],
+            }],
+            vec![],
+        );
+
+        let master_world =
+            evaluate_morpheme_clip_on_flver(&master, &rig, Some(&anim_to_rig), &clip, 0.0, false);
+        // Pelvis stays at bind y=1.0; Head moves to y=1.75.
+        assert!((master_world[1].transform_point3(Vec3::ZERO).y - 1.0).abs() < 1e-5);
+        assert!((master_world[2].transform_point3(Vec3::ZERO).y - 1.75).abs() < 1e-5);
+
+        // Armor part FLVER has reordered bones plus an extra child bone ("Face_Nose") under Head.
+        let part = Flver2 {
+            header: FlverHeader {
+                bone_count: 3,
+                ..master.header
+            },
+            unicode: true,
+            dummies: vec![],
+            materials: vec![],
+            bones: vec![
+                make_bone("Head", -1, Vec3::new(0.0, 1.5, 0.0)),
+                make_bone("Face_Nose", 0, Vec3::new(0.0, 0.0, -0.1)),
+                make_bone("Pelvis", -1, Vec3::new(0.0, 1.0, 0.0)),
+            ],
+            meshes: vec![],
+        };
+        let palette = part.retarget_skinning_from_master(&master.bones, &master_world);
+        // Head and its extra child Face_Nose both translate by +0.25 along Y.
+        let head_disp = palette[0].transform_point3(Vec3::new(0.0, 1.5, 0.0));
+        assert!((head_disp.y - 1.75).abs() < 1e-5);
+        let nose_disp = palette[1].transform_point3(Vec3::new(0.0, 1.5, -0.1));
+        assert!((nose_disp.y - 1.75).abs() < 1e-5);
+        assert!((nose_disp.z - (-0.1)).abs() < 1e-5);
+        // Pelvis stays at identity skin matrix.
+        assert!((palette[2] - Mat4::IDENTITY).abs_diff_eq(Mat4::ZERO, 1e-5));
+
+        // Rigid/unweighted submesh falls back to default_bone_index.
+        let rigid = FlverMesh {
+            is_dynamic: false,
+            material_index: 0,
+            default_bone_index: 2,
+            bone_indices: vec![],
+            vertices: vec![],
+            face_sets: vec![],
+        };
+        let (ridx, rw) = rigid.resolve_vertex_skinning(&FlverVertex::default());
+        assert_eq!(ridx, [2, 0, 0, 0]);
+        assert_eq!(rw, [1.0, 0.0, 0.0, 0.0]);
     }
 }

@@ -324,7 +324,7 @@ impl Default for FlverVertex {
             uv1: Vec2::ZERO,
             color: Vec4::ONE,
             bone_indices: [0; 4],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
+            bone_weights: [0.0, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -359,22 +359,43 @@ pub struct FlverMesh {
 impl FlverMesh {
     /// Remaps a vertex's compact per-mesh bone indices to global skeleton bone indices via
     /// `self.bone_indices` when populated (used by dynamic armor/weapon meshes).
+    ///
+    /// Rigid submeshes (`!self.is_dynamic`) or unweighted vertices fall back to
+    /// `self.default_bone_index`.
     pub fn resolve_vertex_skinning(&self, vertex: &FlverVertex) -> ([u16; 4], [f32; 4]) {
-        if self.bone_indices.is_empty() {
-            return (vertex.bone_indices, vertex.bone_weights);
+        let w_sum: f32 = vertex
+            .bone_weights
+            .iter()
+            .copied()
+            .filter(|&w| w > 0.0)
+            .sum();
+        let fallback = u16::try_from(self.default_bone_index.max(0)).unwrap_or(0);
+        if !self.is_dynamic || w_sum <= 1e-5 {
+            return ([fallback, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
         }
+
         let mut out_idx = [0u16; 4];
+        let mut out_w = [0.0f32; 4];
         for i in 0..4 {
-            let local = vertex.bone_indices[i] as usize;
-            let mapped = self
-                .bone_indices
-                .get(local)
-                .copied()
-                .filter(|&b| b >= 0)
-                .unwrap_or(0);
-            out_idx[i] = mapped as u16;
+            let w = vertex.bone_weights[i].max(0.0);
+            if w <= 0.0 {
+                out_idx[i] = 0;
+                out_w[i] = 0.0;
+                continue;
+            }
+            out_idx[i] = if !self.bone_indices.is_empty() {
+                let local = vertex.bone_indices[i] as usize;
+                self.bone_indices
+                    .get(local)
+                    .copied()
+                    .and_then(|b| u16::try_from(b).ok())
+                    .unwrap_or(fallback)
+            } else {
+                vertex.bone_indices[i]
+            };
+            out_w[i] = w / w_sum;
         }
-        (out_idx, vertex.bone_weights)
+        (out_idx, out_w)
     }
 }
 
@@ -898,22 +919,74 @@ impl Flver2 {
 
     /// Builds a skinning palette for a part skeleton (e.g. armor piece) retargeted onto a master
     /// character skeleton (e.g. `c0001.flv`) by matching bone names.
+    ///
+    /// Extra child bones present only on the part (e.g. face or cloth bones) inherit the animated
+    /// world transform of their nearest matched ancestor via memoized hierarchy traversal.
     pub fn retarget_skinning_from_master(
         &self,
         master_bones: &[FlverBone],
         master_animated_world: &[Mat4],
     ) -> Vec<Mat4> {
-        let inv_bind = self.compute_inverse_bind_pose_matrices();
-        let part_bind = self.compute_bind_pose_matrices();
-        let mut out = Vec::with_capacity(self.bones.len());
-        for (i, bone) in self.bones.iter().enumerate() {
-            let anim = master_bones
+        let find_master_world = |name: &str| -> Option<Mat4> {
+            master_bones
                 .iter()
-                .position(|mb| mb.name == bone.name)
+                .position(|mb| mb.name == name)
+                .or_else(|| {
+                    master_bones
+                        .iter()
+                        .position(|mb| mb.name.eq_ignore_ascii_case(name))
+                })
                 .and_then(|mi| master_animated_world.get(mi).copied())
-                .unwrap_or_else(|| part_bind.get(i).copied().unwrap_or(Mat4::IDENTITY));
+        };
+
+        let n = self.bones.len();
+        let mut part_world: Vec<Option<Mat4>> = vec![None; n];
+        let mut visiting = vec![false; n];
+
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_part_world(
+            idx: usize,
+            bones: &[FlverBone],
+            find_master: &impl Fn(&str) -> Option<Mat4>,
+            part_world: &mut [Option<Mat4>],
+            visiting: &mut [bool],
+        ) -> Mat4 {
+            if let Some(m) = part_world[idx] {
+                return m;
+            }
+            if let Some(m) = find_master(&bones[idx].name) {
+                part_world[idx] = Some(m);
+                return m;
+            }
+            if visiting[idx] {
+                return bones[idx].local_matrix();
+            }
+            visiting[idx] = true;
+            let local = bones[idx].local_matrix();
+            let parent = bones[idx].parent_index;
+            let world = if parent >= 0 && (parent as usize) < bones.len() {
+                resolve_part_world(parent as usize, bones, find_master, part_world, visiting)
+                    * local
+            } else {
+                local
+            };
+            visiting[idx] = false;
+            part_world[idx] = Some(world);
+            world
+        }
+
+        let inv_bind = self.compute_inverse_bind_pose_matrices();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let world = resolve_part_world(
+                i,
+                &self.bones,
+                &find_master_world,
+                &mut part_world,
+                &mut visiting,
+            );
             let inv = inv_bind.get(i).copied().unwrap_or(Mat4::IDENTITY);
-            out.push(anim * inv);
+            out.push(world * inv);
         }
         out
     }
@@ -1600,7 +1673,10 @@ mod tests {
             ..Default::default()
         };
         let (idx, weights) = mesh.resolve_vertex_skinning(&vert);
-        assert_eq!(idx, [51, 27, 12, 12]);
-        assert_eq!(weights, [0.7, 0.3, 0.0, 0.0]);
+        assert_eq!(idx, [51, 27, 0, 0]);
+        assert!((weights[0] - 0.7).abs() < 1e-5);
+        assert!((weights[1] - 0.3).abs() < 1e-5);
+        assert_eq!(weights[2], 0.0);
+        assert_eq!(weights[3], 0.0);
     }
 }
