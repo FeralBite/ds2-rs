@@ -1,5 +1,6 @@
 //! `mod.toml` manifest and `mods/load_order.toml` configuration parsers.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -104,68 +105,63 @@ impl LoadOrder {
             detail: e.to_string(),
         })?;
 
-        let section = match root.get("load_order") {
-            Some(TomlValue::Table(tbl)) => tbl,
-            _ => &root,
+        let invalid = |detail: String| VfsError::LoadOrderParse {
+            path: "<load_order.toml>".to_owned(),
+            detail,
         };
-
-        let raw_list = if let Some(val) = section.get("mods") {
-            val
-        } else if let Some(val) = section.get("order") {
-            val
-        } else if let Some(val) = root.get("load_order") {
-            val
-        } else {
-            return Err(VfsError::LoadOrderParse {
-                path: "<load_order.toml>".to_owned(),
-                detail: "missing 'mods' (or 'load_order') array".to_owned(),
-            });
+        let mut lists = ["mods", "order", "load_order"]
+            .into_iter()
+            .filter_map(|key| root.get(key));
+        let list = lists
+            .next()
+            .ok_or_else(|| invalid("missing 'mods' or 'load_order' array".into()))?;
+        if lists.next().is_some() {
+            return Err(invalid("multiple load order lists".into()));
+        }
+        let list = match list {
+            TomlValue::Table(section) if root.contains_key("load_order") => {
+                match (section.get("mods"), section.get("order")) {
+                    (Some(list), None) | (None, Some(list)) => list,
+                    _ => {
+                        return Err(invalid(
+                            "expected one 'mods' or 'order' array in [load_order]".into(),
+                        ));
+                    }
+                }
+            }
+            other => other,
         };
-
-        let TomlValue::Array(items) = raw_list else {
-            return Err(VfsError::LoadOrderParse {
-                path: "<load_order.toml>".to_owned(),
-                detail: "'mods' must be an array of mod folder names or tables".to_owned(),
-            });
+        let TomlValue::Array(items) = list else {
+            return Err(invalid(
+                "'mods' must be an array of mod folder names or tables".into(),
+            ));
         };
 
         let mut mods = Vec::new();
-        for item in items {
-            match item {
-                TomlValue::String(name) => {
-                    validate_mod_folder_name(name)?;
-                    mods.push(name.clone());
-                }
+        let mut seen = HashSet::new();
+        for (index, item) in items.iter().enumerate() {
+            let error = |reason: &str| invalid(format!("mods[{index}] {reason}"));
+            let (name, enabled) = match item {
+                TomlValue::String(name) => (name, true),
                 TomlValue::Table(tbl) => {
+                    let Some(TomlValue::String(name)) = tbl.get("name") else {
+                        return Err(error("requires a string 'name'"));
+                    };
                     let enabled = match tbl.get("enabled") {
                         Some(TomlValue::Boolean(b)) => *b,
-                        Some(_) => {
-                            return Err(VfsError::LoadOrderParse {
-                                path: "<load_order.toml>".to_owned(),
-                                detail: "[[mods]].enabled must be a boolean".to_owned(),
-                            });
-                        }
+                        Some(_) => return Err(error("'enabled' must be a boolean")),
                         None => true,
                     };
-                    if !enabled {
-                        continue;
-                    }
-                    let Some(TomlValue::String(name)) = tbl.get("name") else {
-                        return Err(VfsError::LoadOrderParse {
-                            path: "<load_order.toml>".to_owned(),
-                            detail: "[[mods]] entry missing string 'name'".to_owned(),
-                        });
-                    };
-                    validate_mod_folder_name(name)?;
-                    mods.push(name.clone());
+                    (name, enabled)
                 }
-                _ => {
-                    return Err(VfsError::LoadOrderParse {
-                        path: "<load_order.toml>".to_owned(),
-                        detail: "'mods' elements must be strings or { name = \"...\" } tables"
-                            .to_owned(),
-                    });
-                }
+                _ => return Err(error("must be a string or table")),
+            };
+            validate_mod_folder_name(name)?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(error(&format!("duplicates mod folder '{name}'")));
+            }
+            if enabled {
+                mods.push(name.clone());
             }
         }
 
@@ -198,15 +194,89 @@ pub struct LoadedMod {
     pub manifest: Option<ModManifest>,
 }
 
+/// Both folder names and manifest names are valid dependency IDs.
+pub(crate) fn validate_dependencies(mods: &[LoadedMod]) -> Result<(), VfsError> {
+    let mut ids = HashMap::new();
+    for (index, loaded) in mods.iter().enumerate() {
+        let aliases =
+            std::iter::once(&loaded.folder_name).chain(loaded.manifest.iter().map(|m| &m.name));
+        for alias in aliases {
+            if let Some(previous) = ids.insert(alias.to_ascii_lowercase(), index)
+                && previous != index
+            {
+                return Err(VfsError::DuplicateModId(alias.clone()));
+            }
+        }
+    }
+
+    let mut edges = vec![Vec::new(); mods.len()];
+    let mut order_error = None;
+    for (index, loaded) in mods.iter().enumerate() {
+        let Some(manifest) = &loaded.manifest else {
+            continue;
+        };
+        for dep in &manifest.dependencies {
+            let missing = || VfsError::MissingDependency {
+                mod_name: manifest.name.clone(),
+                dependency: dep.name.clone(),
+            };
+            let &target = ids
+                .get(&dep.name.to_ascii_lowercase())
+                .ok_or_else(missing)?;
+            edges[index].push(target);
+            if target >= index {
+                order_error.get_or_insert_with(missing);
+            }
+        }
+    }
+
+    // Only a forward edge or self-reference can close a cycle. Check these
+    // before reporting a load-order error, without recursing on user input.
+    let Some(error) = order_error else {
+        return Ok(());
+    };
+    let mut done = vec![false; mods.len()];
+    let mut active = vec![false; mods.len()];
+    for start in 0..mods.len() {
+        if done[start] {
+            continue;
+        }
+        let mut stack = vec![(start, edges[start].iter())];
+        active[start] = true;
+        while let Some((node, children)) = stack.last_mut() {
+            let Some(&next) = children.next() else {
+                done[*node] = true;
+                active[*node] = false;
+                stack.pop();
+                continue;
+            };
+            if active[next] {
+                let chain = stack
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .skip_while(|&id| id != next)
+                    .chain(std::iter::once(next))
+                    .map(|id| {
+                        mods[id]
+                            .manifest
+                            .as_ref()
+                            .map_or(mods[id].folder_name.as_str(), |m| &m.name)
+                    })
+                    .collect::<Vec<_>>();
+                return Err(VfsError::CircularDependency(chain.join(" -> ")));
+            }
+            if !done[next] {
+                active[next] = true;
+                stack.push((next, edges[next].iter()));
+            }
+        }
+    }
+    Err(error)
+}
+
 /// Validates that a mod folder name from `load_order.toml` is a single safe directory name.
 pub(crate) fn validate_mod_folder_name(name: &str) -> Result<(), VfsError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
+    if name.trim() != name || name.contains(['/', '\\']) || VfsPath::parse(name).is_err() {
         return Err(VfsError::InvalidModName(name.to_owned()));
     }
     Ok(())
