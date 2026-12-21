@@ -23,6 +23,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera::{CameraInputState, CameraMode, FreeCamera, ThirdPersonCamera};
 use crate::map_loader::{LoadedMapScene, LoadedPlayerAssets};
+use crate::pose::PoseKind;
 use ds2_formats::NsaAnimationClip;
 
 /// Pose and trajectory share one clock. Cancel windows never rescale authored time.
@@ -359,9 +360,16 @@ impl ViewerApp {
                         }
                     };
                     let target = assets.sample_pose(clip_name, sample_time_sec, looping);
+                    let kind = if looping {
+                        PoseKind::Loop
+                    } else if matches!(self.player.playback_state, ActionState::Attack { .. }) {
+                        PoseKind::Attack
+                    } else {
+                        PoseKind::Action
+                    };
                     let pose = self.blender.update(
                         clip_name,
-                        looping,
+                        kind,
                         sample_time_sec,
                         dt.clamp(0., 0.1),
                         target,

@@ -570,8 +570,10 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 let lower = entry_name.to_ascii_lowercase();
                 if lower.ends_with(".flv") || lower.ends_with(".flver") {
                     if let Ok(raw) = bnd.entry_bytes(entry.index)
-                        && let Ok(flver) = Flver2::parse(&raw)
+                        && let Ok(mut flver) = Flver2::parse(&raw)
                     {
+                        skinning::bind_imported_cape(&mut flver);
+                        skinning::weld_manchette_weights(&mut flver);
                         info!(
                             set = "Imported Set",
                             part_id,
