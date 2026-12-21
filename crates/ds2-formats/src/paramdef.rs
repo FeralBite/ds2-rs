@@ -88,8 +88,14 @@ impl ParamFieldDef {
 
     /// Attaches a bit-width to an integer or 1-byte `dummy8` field.
     pub fn with_bit_width(mut self, bits: u8) -> Result<Self, FormatError> {
-        let max_bits = (self.field_type.storage_unit_bytes() * 8) as u8;
-        if !self.field_type.supports_bitfield() || bits == 0 || bits > max_bits {
+        self.validate_bit_width(bits)?;
+        self.bit_width = Some(bits);
+        Ok(self)
+    }
+
+    fn validate_bit_width(&self, bits: u8) -> Result<(), FormatError> {
+        let max_bits = self.field_type.storage_unit_bytes().saturating_mul(8);
+        if !self.field_type.supports_bitfield() || bits == 0 || usize::from(bits) > max_bits {
             return Err(FormatError::MalformedRecord {
                 format: "PARAMDEF",
                 detail: format!(
@@ -98,8 +104,7 @@ impl ParamFieldDef {
                 ),
             });
         }
-        self.bit_width = Some(bits);
-        Ok(self)
+        Ok(())
     }
 
     /// Parses a Paramdex-style C declaration string (e.g. `"u8 enableGuard:1 = 1"`, `"fixstr tag[16]"`).
@@ -130,23 +135,21 @@ impl ParamFieldDef {
             });
         }
 
-        let (name_and_arr, bit_width) =
-            match rest.rsplit_once(':') {
-                Some((lhs, bits_str))
-                    if !bits_str.is_empty()
-                        && !bits_str.starts_with(char::is_whitespace)
-                        && bits_str.trim().bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    let bits = bits_str.trim().parse::<u8>().map_err(|_| {
-                        FormatError::MalformedRecord {
-                            format: "PARAMDEF",
-                            detail: format!("invalid bitfield width '{bits_str}' in '{def}'"),
-                        }
+        let (name_and_arr, bit_width) = match rest.rsplit_once(':') {
+            Some((lhs, bits_str))
+                if bits_str.starts_with(['-', '+'])
+                    || bits_str.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                let bits = bits_str
+                    .parse::<u8>()
+                    .map_err(|_| FormatError::MalformedRecord {
+                        format: "PARAMDEF",
+                        detail: format!("invalid bitfield width '{bits_str}' in '{def}'"),
                     })?;
-                    (lhs.trim(), Some(bits))
-                }
-                _ => (rest, None),
-            };
+                (lhs.trim(), Some(bits))
+            }
+            _ => (rest, None),
+        };
 
         let (name, array_len) = if let Some(open) = name_and_arr.rfind('[') {
             if !name_and_arr.ends_with(']') {
@@ -168,6 +171,16 @@ impl ParamFieldDef {
         } else {
             (name_and_arr, None)
         };
+
+        if name.is_empty()
+            || array_len == Some(0)
+            || (array_len.is_some() && !matches!(type_tok, "dummy8" | "fixstr" | "fixstrW"))
+        {
+            return Err(FormatError::MalformedRecord {
+                format: "PARAMDEF",
+                detail: format!("invalid field name or array in '{def}'"),
+            });
+        }
 
         let field_type = match type_tok {
             "u8" => ParamFieldType::U8,
@@ -566,6 +579,16 @@ impl ParamDef {
             });
         }
 
+        if usize::from(header_size) < cursor.offset()
+            || usize::from(header_size) > bytes.len()
+            || usize::from(field_count)
+                > (bytes.len() - usize::from(header_size)) / usize::from(field_size)
+        {
+            return Err(FormatError::MalformedRecord {
+                format: "PARAMDEF",
+                detail: "invalid field table extent".to_owned(),
+            });
+        }
         let mut fields = Vec::with_capacity(field_count as usize);
         for idx in 0..field_count as usize {
             let entry_off = header_size as usize + idx * field_size as usize;
@@ -643,8 +666,9 @@ impl ParamDef {
     }
 
     /// Computes the total byte size of a single row governed by this schema.
+    /// Returns `usize::MAX` for invalid layouts. Decoding reports the layout error.
     pub fn row_byte_size(&self) -> usize {
-        self.compute_layouts().1
+        self.compute_layouts().map_or(usize::MAX, |(_, size)| size)
     }
 
     /// Decodes a raw row byte slice into a [`DecodedParamRow`].
@@ -654,7 +678,7 @@ impl ParamDef {
         name: Option<String>,
         row_bytes: &[u8],
     ) -> Result<DecodedParamRow, FormatError> {
-        let (layouts, total_size) = self.compute_layouts();
+        let (layouts, total_size) = self.compute_layouts()?;
         if row_bytes.len() < total_size {
             return Err(FormatError::UnexpectedEof {
                 context: "PARAM row data",
@@ -690,22 +714,35 @@ impl ParamDef {
             });
         }
 
-        let (layouts, total_size) = self.compute_layouts();
-        let mut buf = vec![0u8; total_size];
+        let (layouts, total_size) = self.compute_layouts()?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(total_size)
+            .map_err(|_| FormatError::MalformedRecord {
+                format: "PARAMDEF",
+                detail: "row too large to allocate".to_owned(),
+            })?;
+        buf.resize(total_size, 0);
         for ((field, layout), value) in self.fields.iter().zip(layouts.iter()).zip(values.iter()) {
             encode_field_value(&mut buf, field, *layout, value, self.big_endian)?;
         }
         Ok(buf)
     }
 
-    fn compute_layouts(&self) -> (Vec<ParamFieldLayout>, usize) {
+    fn compute_layouts(&self) -> Result<(Vec<ParamFieldLayout>, usize), FormatError> {
         let mut layouts = Vec::with_capacity(self.fields.len());
         let mut cursor = 0usize;
         let mut active_bits: Option<(usize, usize, u8)> = None;
 
         for field in &self.fields {
             let unit_bytes = field.field_type.storage_unit_bytes();
+            if unit_bytes == 0 || unit_bytes > isize::MAX as usize {
+                return Err(FormatError::MalformedRecord {
+                    format: "PARAMDEF",
+                    detail: format!("invalid size for {}", field.name),
+                });
+            }
             if let Some(bits) = field.bit_width {
+                field.validate_bit_width(bits)?;
                 let unit_bits = (unit_bytes * 8) as u8;
                 if let Some((container_off, container_bytes, next_bit)) = active_bits
                     && container_bytes == unit_bytes
@@ -724,28 +761,24 @@ impl ParamDef {
                     continue;
                 }
 
-                let container_off = cursor;
-                cursor += unit_bytes;
-                layouts.push(ParamFieldLayout {
-                    byte_offset: container_off,
-                    bit_offset: Some((0, bits)),
-                });
-                active_bits = if bits == unit_bits {
-                    None
-                } else {
-                    Some((container_off, unit_bytes, bits))
-                };
+                active_bits = (bits < unit_bits).then_some((cursor, unit_bytes, bits));
             } else {
                 active_bits = None;
-                layouts.push(ParamFieldLayout {
-                    byte_offset: cursor,
-                    bit_offset: None,
-                });
-                cursor += unit_bytes;
             }
+            layouts.push(ParamFieldLayout {
+                byte_offset: cursor,
+                bit_offset: field.bit_width.map(|bits| (0, bits)),
+            });
+            cursor = cursor
+                .checked_add(unit_bytes)
+                .filter(|&end| end <= isize::MAX as usize)
+                .ok_or_else(|| FormatError::MalformedRecord {
+                    format: "PARAMDEF",
+                    detail: "row size overflow".to_owned(),
+                })?;
         }
 
-        (layouts, cursor)
+        Ok((layouts, cursor))
     }
 }
 
@@ -1093,6 +1126,98 @@ fn extract_xml_attr(tag_head: &str, attr: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_definitions_do_not_shift_following_fields() {
+        for field in [
+            "dummy8 pad[0]",
+            "u8 a:0",
+            "s8 b:-1",
+            "s16 c:17",
+            "dummy8 pad[2]:1",
+            "u32 array[2]",
+        ] {
+            assert!(ParamFieldDef::parse_def_str(field).is_err(), "{field}");
+        }
+        let mut binary = ParamDef::new("T", 1)
+            .with_def_str("s8 a")
+            .unwrap()
+            .to_binary();
+        assert!(ParamDef::from_binary(&binary[..binary.len() - 1]).is_err());
+        binary[4..6].fill(0);
+        assert!(ParamDef::from_binary(&binary).is_err());
+    }
+
+    #[test]
+    fn signed_bitfields_roll_over_change_width_and_flush_before_padding() {
+        for big in [false, true] {
+            let mut def = ParamDef::new("T", 1);
+            def.big_endian = big;
+            for field in [
+                "u8 a:7",
+                "s8 b:2",
+                "dummy8 pad:6",
+                "u8 c:1",
+                "s16 d:4",
+                "dummy8 pad[2]",
+                "s32 e:32",
+                "s8 f",
+                "s16 g",
+                "s32 h",
+            ] {
+                def = def.with_def_str(field).unwrap();
+            }
+            let mut bytes = if big {
+                vec![0xfe, 0xbf, 0x80, 0x80, 0]
+            } else {
+                vec![0x7f, 0xfe, 1, 8, 0]
+            };
+            bytes.extend([0xaa, 0x55]);
+            bytes.extend(if big {
+                i32::MIN.to_be_bytes()
+            } else {
+                i32::MIN.to_le_bytes()
+            });
+            bytes.extend([0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+            assert_eq!(def.row_byte_size(), bytes.len());
+            assert!(
+                def.decode_row_slice(1, None, &bytes[..bytes.len() - 1])
+                    .is_err()
+            );
+            let row = def.decode_row_slice(1, None, &bytes).unwrap();
+            assert_eq!(row.req_u8("a").unwrap(), 127);
+            assert_eq!(row.req_i8("b").unwrap(), -2);
+            assert_eq!(row.req_u8("pad").unwrap(), 63);
+            assert_eq!(row.req_u8("c").unwrap(), 1);
+            assert_eq!(row.req_i16("d").unwrap(), -8);
+            assert_eq!(
+                row.get_nth("pad", 1),
+                Some(&ParamValue::Bytes(vec![0xaa, 0x55]))
+            );
+            assert_eq!(row.req_i32("e").unwrap(), i32::MIN);
+            assert_eq!(row.req_i8("f").unwrap(), i8::MIN);
+            assert_eq!(row.req_i16("g").unwrap(), -1);
+            assert_eq!(row.req_i32("h").unwrap(), -1);
+            assert!(row.req_u32("h").is_err());
+            assert_eq!(row.get("h").unwrap().as_u64(), None);
+        }
+    }
+
+    #[test]
+    fn invalid_public_field_layouts_return_errors() {
+        for (ty, width) in [
+            (ParamFieldType::U8, Some(0)),
+            (ParamFieldType::I32, Some(33)),
+            (ParamFieldType::F32, Some(1)),
+            (ParamFieldType::Dummy8 { len: usize::MAX }, None),
+        ] {
+            let mut field = ParamFieldDef::new("bad", ty);
+            field.bit_width = width;
+            let def = ParamDef::new("T", 1).with_field(field);
+            assert!(def.decode_row_slice(0, None, &[0; 8]).is_err());
+            assert!(def.encode_row_values(&[ParamValue::U8(0)]).is_err());
+        }
+    }
 
     #[test]
     fn parses_xml_and_binary_paramdef_with_all_primitive_types_and_bitfields() {

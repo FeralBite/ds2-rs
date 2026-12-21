@@ -91,7 +91,7 @@ impl ParamTable {
         let _paramdef_format_version = cursor.read_u8("PARAM paramdef_format_version")?;
 
         let param_type = if (format_2d & 0x80) != 0 {
-            let type_off = u64::from_le_bytes([
+            let type_bytes = [
                 raw_type[4],
                 raw_type[5],
                 raw_type[6],
@@ -100,12 +100,17 @@ impl ParamTable {
                 raw_type[9],
                 raw_type[10],
                 raw_type[11],
-            ]);
+            ];
+            let type_off = if big_endian {
+                u64::from_be_bytes(type_bytes)
+            } else {
+                u64::from_le_bytes(type_bytes)
+            };
             let off = usize::try_from(type_off).map_err(|_| FormatError::MalformedRecord {
                 format: "PARAM",
                 detail: "param_type offset exceeds addressable memory".to_owned(),
             })?;
-            if off == 0 || off >= data.len() {
+            if off == 0 {
                 String::new()
             } else {
                 cursor.read_cstring_at(off, "PARAM")?
@@ -123,30 +128,47 @@ impl ParamTable {
             let _header_ext = cursor.read_bytes(16, "PARAM 64-bit header extension")?;
         }
 
+        let index_end = cursor.offset() + usize::from(row_count) * if is_64bit { 24 } else { 12 };
+        let invalid = || FormatError::MalformedRecord {
+            format: "PARAM",
+            detail: "invalid descriptor or string table offset".to_owned(),
+        };
+        if index_end > data.len()
+            || (strings_offset != 0
+                && !(index_end..=data.len()).contains(&(strings_offset as usize)))
+        {
+            return Err(invalid());
+        }
+        let data_start = index_end.max(usize::from(short_data_offset));
         let mut rows = Vec::with_capacity(row_count as usize);
         for _ in 0..row_count {
+            let id = read_u32(&mut cursor, big_endian, "PARAM row id")?;
             if is_64bit {
-                let id = read_u32(&mut cursor, big_endian, "PARAM row id")?;
-                let _pad = read_u32(&mut cursor, big_endian, "PARAM row pad")?;
-                let data_offset =
-                    read_u64(&mut cursor, big_endian, "PARAM row data_offset")? as u32;
-                let param_offset =
-                    read_u64(&mut cursor, big_endian, "PARAM row param_offset")? as u32;
-                rows.push(ParamRowDescriptor {
-                    id,
-                    data_offset,
-                    param_offset,
-                });
-            } else {
-                let id = read_u32(&mut cursor, big_endian, "PARAM row id")?;
-                let data_offset = read_u32(&mut cursor, big_endian, "PARAM row data_offset")?;
-                let param_offset = read_u32(&mut cursor, big_endian, "PARAM row param_offset")?;
-                rows.push(ParamRowDescriptor {
-                    id,
-                    data_offset,
-                    param_offset,
-                });
+                read_u32(&mut cursor, big_endian, "PARAM row pad")?;
             }
+            let mut read_offset = |context| {
+                if is_64bit {
+                    u32::try_from(read_u64(&mut cursor, big_endian, context)?)
+                        .map_err(|_| invalid())
+                } else {
+                    read_u32(&mut cursor, big_endian, context)
+                }
+            };
+            let data_offset = read_offset("PARAM row data_offset")?;
+            let param_offset = read_offset("PARAM row param_offset")?;
+            if !(data_start..data.len()).contains(&(data_offset as usize))
+                || (strings_offset != 0 && data_offset >= strings_offset)
+                || (param_offset != 0
+                    && (param_offset < strings_offset
+                        || !(data_start..data.len()).contains(&(param_offset as usize))))
+            {
+                return Err(invalid());
+            }
+            rows.push(ParamRowDescriptor {
+                id,
+                data_offset,
+                param_offset,
+            });
         }
 
         Ok(Self {
@@ -181,7 +203,7 @@ impl ParamTable {
         row: &ParamRowDescriptor,
     ) -> Result<Option<String>, FormatError> {
         let off = row.param_offset as usize;
-        if off == 0 || off >= data.len() {
+        if off == 0 {
             return Ok(None);
         }
         let cursor = BinaryCursor::new(data);
@@ -208,13 +230,51 @@ impl ParamTable {
         id: u32,
         row_size: usize,
     ) -> Result<&'a [u8], FormatError> {
-        let (_, row) = self
-            .find_row(id)
+        let row = self.require_row(id)?;
+        self.slice_row(data, row, row_size)
+    }
+
+    fn require_row(&self, id: u32) -> Result<&ParamRowDescriptor, FormatError> {
+        self.find_row(id)
+            .map(|(_, row)| row)
             .ok_or_else(|| FormatError::EntryNotFound {
                 format: "PARAM",
                 entry: format!("row {id}"),
-            })?;
-        slice_row_bytes(data, row, row_size)
+            })
+    }
+
+    fn slice_row<'a>(
+        &self,
+        data: &'a [u8],
+        row: &ParamRowDescriptor,
+        row_size: usize,
+    ) -> Result<&'a [u8], FormatError> {
+        let end = self
+            .rows
+            .iter()
+            .map(|r| r.data_offset)
+            .filter(|&offset| offset > row.data_offset)
+            .min()
+            .unwrap_or(u32::MAX);
+        slice_row_bytes(self.row_data(data)?, row, row_size, end)
+    }
+
+    fn row_data<'a>(&self, data: &'a [u8]) -> Result<&'a [u8], FormatError> {
+        let end = if self.strings_offset == 0 {
+            self.rows
+                .iter()
+                .map(|r| r.param_offset)
+                .filter(|&off| off != 0)
+                .min()
+                .map_or(data.len(), |off| off as usize)
+        } else {
+            self.strings_offset as usize
+        };
+        data.get(..end).ok_or(FormatError::UnexpectedEof {
+            context: "PARAM row data",
+            offset: 0,
+            needed: end,
+        })
     }
 
     /// Decodes a single row by `id` using `def`.
@@ -225,13 +285,8 @@ impl ParamTable {
         def: &ParamDef,
     ) -> Result<DecodedParamRow, FormatError> {
         self.validate_schema(def)?;
-        let (_, row) = self
-            .find_row(id)
-            .ok_or_else(|| FormatError::EntryNotFound {
-                format: "PARAM",
-                entry: format!("row {id}"),
-            })?;
-        let slice = slice_row_bytes(data, row, def.row_byte_size())?;
+        let row = self.require_row(id)?;
+        let slice = self.slice_row(data, row, def.row_byte_size())?;
         let name = self.row_name(data, row)?;
         def.decode_row_slice(row.id, name, slice)
     }
@@ -244,9 +299,18 @@ impl ParamTable {
     ) -> Result<Vec<DecodedParamRow>, FormatError> {
         self.validate_schema(def)?;
         let row_size = def.row_byte_size();
+        let payload = self.row_data(data)?;
+        // Descriptor order need not match physical row order.
+        let mut offsets: Vec<_> = self.rows.iter().map(|r| r.data_offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
         let mut out = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
-            let slice = slice_row_bytes(data, row, row_size)?;
+            let end = offsets
+                .get(offsets.partition_point(|&off| off <= row.data_offset))
+                .copied()
+                .unwrap_or(u32::MAX);
+            let slice = slice_row_bytes(payload, row, row_size, end)?;
             let name = self.row_name(data, row)?;
             out.push(def.decode_row_slice(row.id, name, slice)?);
         }
@@ -348,6 +412,7 @@ fn slice_row_bytes<'a>(
     data: &'a [u8],
     row: &ParamRowDescriptor,
     row_size: usize,
+    next_offset: u32,
 ) -> Result<&'a [u8], FormatError> {
     let start = row.data_offset as usize;
     let end = start
@@ -357,6 +422,12 @@ fn slice_row_bytes<'a>(
             offset: start,
             needed: row_size,
         })?;
+    if end > next_offset as usize {
+        return Err(FormatError::MalformedRecord {
+            format: "PARAM",
+            detail: "row overlaps next row".to_owned(),
+        });
+    }
     if end > data.len() {
         return Err(FormatError::UnexpectedEof {
             context: "PARAM row slice",
@@ -411,6 +482,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_slices_stop_at_next_payload_and_strings() {
+        let def = ParamDef::new("T", 1).with_def_str("u32 value").unwrap();
+        for wide in [false, true] {
+            let mut data = encode_param_table(
+                "T",
+                1,
+                wide,
+                false,
+                &[(2, None, &[1, 2]), (1, Some("name"), &[3, 4])],
+            );
+            let table = ParamTable::parse(&data).unwrap();
+            for id in [1, 2] {
+                assert!(table.row_bytes(&data, id, 2).is_ok());
+                assert!(table.row_bytes(&data, id, usize::MAX).is_err());
+                assert!(table.decode_row(&data, id, &def).is_err());
+            }
+            assert!(table.decode_all_rows(&data, &def).is_err());
+            let pos = if wide { 0x48 } else { 0x34 };
+            assert!(ParamTable::parse(&data[..pos]).is_err());
+            if wide {
+                for high in [pos + 4, pos + 12] {
+                    data[high] = 1;
+                    assert!(ParamTable::parse(&data).is_err());
+                    data[high] = 0;
+                }
+            }
+            for invalid in [1, data.len() as u32, u32::MAX] {
+                data[pos..pos + 4].copy_from_slice(&invalid.to_le_bytes());
+                assert!(ParamTable::parse(&data).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn parses_param_table_and_row_descriptors() {
         let mut buf = Vec::new();
         buf.extend_from_slice(&128u32.to_le_bytes()); // strings_offset
@@ -432,6 +537,7 @@ mod tests {
         buf.extend_from_slice(&104u32.to_le_bytes());
         buf.extend_from_slice(&140u32.to_le_bytes());
 
+        buf.resize(142, 0);
         let table = ParamTable::parse(&buf).unwrap();
         assert_eq!(table.param_type, "WEAPON_PARAM_ST");
         assert_eq!(table.rows.len(), 2);

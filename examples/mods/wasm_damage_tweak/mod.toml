@@ -1,0 +1,5 @@
+name = "WASM Damage Tweak"
+version = "1.0.0"
+author = "ds2-rs"
+script_entry_point = "scripts/wasm_damage_tweak.wat"
+capabilities = ["DamageHook"]

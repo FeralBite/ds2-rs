@@ -2,10 +2,12 @@
 
 pub mod archive;
 pub mod crypto;
+#[cfg(test)]
+mod hardening_tests;
 pub mod manifest;
 mod toml_lite;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -96,6 +98,14 @@ pub enum VfsError {
     #[error("mod '{name}' listed in load_order.toml was not found at '{}'", path.display())]
     ModNotFound { name: String, path: PathBuf },
 
+    /// Two distinct mods claim the same folder or manifest name.
+    #[error("duplicate mod ID '{0}'")]
+    DuplicateModId(String),
+
+    /// A dependency chain leads back to a mod already in the chain.
+    #[error("circular mod dependency: {0}")]
+    CircularDependency(String),
+
     /// A mod's declared dependency was missing or loaded after the dependent mod.
     #[error("mod '{mod_name}' requires dependency '{dependency}' to be loaded before it")]
     MissingDependency {
@@ -152,12 +162,22 @@ pub fn resolve_game_dir_from_env() -> Result<PathBuf, VfsError> {
 
 /// Normalized, case-insensitive virtual asset path using forward slashes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct VfsPath(String);
+
+impl TryFrom<String> for VfsPath {
+    type Error = VfsError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
 
 impl VfsPath {
     /// Normalizes a raw DS2-style asset path (`\` -> `/`, trims leading `/`, ASCII-lowercased).
     ///
-    /// Rejects empty paths and `.` / `..` traversal components.
+    /// Collapses repeated separators. Rejects empty paths, traversal components,
+    /// Windows drive prefixes, alternate data streams and trailing dots/spaces.
     pub fn parse(raw: &str) -> Result<Self, VfsError> {
         let replaced = raw.trim().replace('\\', "/");
         let trimmed = replaced.trim_matches('/');
@@ -166,8 +186,8 @@ impl VfsPath {
         }
 
         let mut parts = Vec::new();
-        for segment in trimmed.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
+        for segment in trimmed.split('/').filter(|part| !part.is_empty()) {
+            if segment.ends_with(['.', ' ']) || segment.contains([':', '\0']) {
                 return Err(VfsError::InvalidPath(raw.to_owned()));
             }
             parts.push(segment.to_ascii_lowercase());
@@ -551,22 +571,7 @@ impl VirtualFileSystem {
 
     /// Verifies that every loaded mod's declared dependencies were loaded before it.
     pub fn validate_mod_dependencies(&self) -> Result<(), VfsError> {
-        let mut seen = HashSet::new();
-        for loaded in &self.loaded_mods {
-            if let Some(mod_manifest) = &loaded.manifest {
-                for dep in &mod_manifest.dependencies {
-                    if !seen.contains(dep.name.as_str()) {
-                        return Err(VfsError::MissingDependency {
-                            mod_name: mod_manifest.name.clone(),
-                            dependency: dep.name.clone(),
-                        });
-                    }
-                }
-                seen.insert(mod_manifest.name.as_str());
-            }
-            seen.insert(loaded.folder_name.as_str());
-        }
-        Ok(())
+        manifest::validate_dependencies(&self.loaded_mods)
     }
 
     /// Returns the number of mounted layers.
@@ -601,20 +606,38 @@ impl VirtualFileSystem {
         Err(VfsError::NotFound(path.to_string()))
     }
 
-    /// Reads an asset by [`VfsPath`] and transparently decompresses it if wrapped in `DCX\0`.
-    ///
-    /// If `path` is not found verbatim and does not end in `.dcx`, also probes `<path>.dcx`
-    /// so callers can open both unpacked and `.dcx`-compressed retail assets uniformly.
-    pub fn read_decompressed(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
-        let bytes = match self.read_path(path) {
-            Ok(bytes) => bytes,
-            Err(VfsError::NotFound(_)) if !path.as_str().ends_with(".dcx") => {
-                let dcx_path = VfsPath::parse(&format!("{}.dcx", path.as_str()))?;
-                self.read_path(&dcx_path)?
-            }
-            Err(err) => return Err(err),
-        };
+    /// Returns the original regulation bytes for the caller's regulation decoder.
+    pub fn read_regulation(&self) -> Result<Vec<u8>, VfsError> {
+        self.read("enc_regulation.bnd.dcx")
+    }
 
+    /// Reads a localized FMG or text archive relative to `menu/text/<language>/`.
+    /// Nested paths such as `bloodmes/m10_04_00_00.fmg` are supported.
+    pub fn read_localized_text(&self, language: &str, asset: &str) -> Result<Vec<u8>, VfsError> {
+        if language.contains(['/', '\\']) {
+            return Err(VfsError::InvalidPath(language.to_owned()));
+        }
+        let language = VfsPath::parse(language)?;
+        let asset = VfsPath::parse(asset)?;
+        self.read_decompressed(&VfsPath::parse(&format!("menu/text/{language}/{asset}"))?)
+    }
+
+    /// Tries the exact name then its optional `.dcx` variant within each layer,
+    /// so compressed overrides take priority over unpacked retail files.
+    pub fn read_decompressed(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
+        let dcx = (!path.as_str().ends_with(".dcx")).then(|| VfsPath(format!("{path}.dcx")));
+        for layer in &self.layers {
+            for candidate in std::iter::once(path).chain(dcx.as_ref()) {
+                if layer.source.exists(candidate) {
+                    let bytes = layer.source.read_bytes(candidate)?;
+                    return Self::decompress(candidate, bytes);
+                }
+            }
+        }
+        Err(VfsError::NotFound(path.to_string()))
+    }
+
+    fn decompress(path: &VfsPath, bytes: Vec<u8>) -> Result<Vec<u8>, VfsError> {
         if ds2_formats::dcx::is_dcx(&bytes) {
             ds2_formats::dcx::decompress_dcx(&bytes).map_err(|source| VfsError::Decompression {
                 path: path.to_string(),

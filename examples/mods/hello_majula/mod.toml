@@ -1,0 +1,5 @@
+name = "Hello Majula"
+version = "1.0.0"
+author = "ds2-rs"
+script_entry_point = "scripts/hello_majula.lua"
+capabilities = ["Log", "MapHook", "DamageHook"]

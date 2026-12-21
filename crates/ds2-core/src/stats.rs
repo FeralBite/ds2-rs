@@ -209,7 +209,7 @@ pub fn compute_equip_load_state(
         .fold(base_max, |acc, &mult| acc * mult.max(0.0));
     let weight = equipped_weight.max(0.0);
     let load_percent = if max_equip_load > 0.0 {
-        (weight * 100.0) / max_equip_load
+        (weight / max_equip_load) * 100.0
     } else {
         120.0
     };
@@ -226,7 +226,7 @@ pub fn compute_equip_load_state(
 
     let roll_distance_multiplier = compute_roll_distance_multiplier(load_percent);
     let stamina_regen_per_sec =
-        compute_stamina_regen_rate(load_percent) * (1.0 + stamina_regen_bonus_ratio.max(-0.9));
+        compute_stamina_regen_rate(load_percent) * (1.0 + stamina_regen_bonus_ratio.max(-1.0));
 
     EquipLoadState {
         equipped_weight: weight,
