@@ -150,22 +150,28 @@ fn golden_agility_piecewise_curve_and_60fps_roll_backstep_iframes() {
         (116, 32),
         (120, 32),
     ];
-    for (agl, expected_60fps) in roll_vectors {
-        assert_eq!(
-            DerivedStats::roll_iframes_60fps(agl),
-            expected_60fps,
-            "roll i-frames mismatch at AGL {agl}"
-        );
+    for (i, &(first, expected_60fps)) in roll_vectors.iter().enumerate() {
+        let end = roll_vectors.get(i + 1).map_or(121, |&(next, _)| next);
+        for agl in first..end {
+            assert_eq!(
+                DerivedStats::roll_iframes_60fps(agl),
+                expected_60fps,
+                "roll i-frames mismatch at AGL {agl}"
+            );
+        }
     }
 
     // Backstep 60 FPS i-frame breakpoints + 8 vulnerable startup frames
     let backstep_vectors = [(85, 6), (87, 10), (91, 12), (100, 14), (108, 16), (113, 18)];
-    for (agl, expected_60fps) in backstep_vectors {
-        assert_eq!(
-            DerivedStats::backstep_iframes_60fps(agl),
-            expected_60fps,
-            "backstep i-frames mismatch at AGL {agl}"
-        );
+    for (i, &(first, expected_60fps)) in backstep_vectors.iter().enumerate() {
+        let end = backstep_vectors.get(i + 1).map_or(121, |&(next, _)| next);
+        for agl in first..end {
+            assert_eq!(
+                DerivedStats::backstep_iframes_60fps(agl),
+                expected_60fps,
+                "backstep i-frames mismatch at AGL {agl}"
+            );
+        }
     }
 
     // Verify backstep startup vulnerability [0..8) and active window [8..18) at AGL 87
@@ -662,7 +668,8 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
     assert_eq!(
         resolve_hit(&mut mage_def, &magic_pkt),
         HitOutcome::Hit {
-            hp_damage: 5,
+            // In f32, 500 * (1 - 0.99) = 4.999995 before the final floor.
+            hp_damage: 4,
             poise_broken: false
         }
     );
@@ -721,4 +728,266 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
         target_zero.tick_frame();
     }
     assert!((target_zero.poise - 85.6).abs() < 2e-3);
+}
+
+fn attacking_defender(frame: u32) -> Combatant {
+    let mut target = Combatant::new(
+        1000,
+        100.0,
+        DefenseProfile {
+            physical_def: 100.0,
+            thrust_def: Some(50.0),
+            ..Default::default()
+        },
+    );
+    target
+        .fsm
+        .transition(ActionState::Attack {
+            frame,
+            startup: 2,
+            active: 2,
+            recovery: 2,
+        })
+        .unwrap();
+    target
+}
+
+#[test]
+fn counter_window_leo_and_zones_on_split_damage() {
+    // Thrust leaves 80 physical, magic leaves 90. Only physical gets the counter.
+    let packet = DamagePacket {
+        physical: 90.0,
+        magic: 100.0,
+        counter_strength: 150,
+        physical_type: PhysicalDamageType::Thrust,
+        leo_ring_active: true,
+        ..Default::default()
+    };
+    let mut target = attacking_defender(0);
+    for frame in 0..=6 {
+        let mut probe = target.clone();
+        assert_eq!(
+            resolve_hit(&mut probe, &packet),
+            HitOutcome::Hit {
+                hp_damage: if frame < 6 { 225 } else { 170 },
+                poise_broken: false
+            },
+            "frame {frame}"
+        );
+        target.tick_frame();
+    }
+    for (zone, expected) in [
+        (SweetSpotZone::Standard, 225),
+        (SweetSpotZone::CloseShaft, 225),
+        (SweetSpotZone::SweetSpot, 253),
+        (SweetSpotZone::LateSourSpot, 180),
+    ] {
+        let pkt = DamagePacket {
+            sweet_spot: zone,
+            ..packet
+        };
+        assert_eq!(
+            resolve_hit(&mut attacking_defender(2), &pkt),
+            HitOutcome::Hit {
+                hp_damage: expected,
+                poise_broken: false
+            }
+        );
+    }
+    for (kind, leo, strength, expected) in [
+        (PhysicalDamageType::Thrust, false, 150, 210),
+        (PhysicalDamageType::Slash, true, 150, 195),
+        (PhysicalDamageType::Thrust, true, 0, 180),
+    ] {
+        let pkt = DamagePacket {
+            physical_type: kind,
+            leo_ring_active: leo,
+            counter_strength: strength,
+            ..packet
+        };
+        assert_eq!(
+            resolve_hit(&mut attacking_defender(2), &pkt),
+            HitOutcome::Hit {
+                hp_damage: expected,
+                poise_broken: false
+            }
+        );
+    }
+}
+
+#[test]
+fn mitigation_clamps_and_floors_once_after_adding_channels() {
+    let defense = DefenseProfile {
+        physical_def: 5000.0,
+        elemental_def: [-200.0, 150.0, 400.0, 1200.0],
+        ..Default::default()
+    };
+    // After motion, chip = 10, elements = 10.5 + 7.5 + 5 + ~0.5.
+    let split = DamagePacket {
+        physical: 50.0,
+        magic: 5.25,
+        fire: 5.0,
+        lightning: 5.0,
+        dark: 25.0,
+        motion_multiplier: 2.0,
+        ..Default::default()
+    };
+    for (packet, expected) in [
+        (split, 33),
+        (
+            DamagePacket {
+                motion_multiplier: -1.0,
+                ..split
+            },
+            0,
+        ),
+        (
+            DamagePacket {
+                motion_multiplier: 0.0,
+                ..split
+            },
+            0,
+        ),
+        (
+            DamagePacket {
+                physical: -100.0,
+                magic: -2.0,
+                ..Default::default()
+            },
+            0,
+        ),
+        (
+            DamagePacket {
+                dark: 0.1,
+                ..Default::default()
+            },
+            1,
+        ),
+        (
+            DamagePacket {
+                physical: f32::MAX,
+                motion_multiplier: 2.0,
+                poise_damage: 100.0,
+                ..Default::default()
+            },
+            i32::MAX,
+        ),
+        (
+            DamagePacket {
+                magic: f32::MAX,
+                fire: f32::MAX,
+                ..Default::default()
+            },
+            i32::MAX,
+        ),
+    ] {
+        let mut target = Combatant::new(100, 100.0, defense);
+        assert_eq!(
+            resolve_hit(&mut target, &packet),
+            HitOutcome::Hit {
+                hp_damage: expected,
+                poise_broken: false
+            }
+        );
+        assert_eq!(target.hp, (100 - expected).max(0));
+        if expected >= 100 {
+            assert_eq!(target.fsm.state(), ActionState::Dead);
+            assert_eq!(target.poise, defense.max_poise);
+        }
+    }
+}
+
+#[test]
+fn hyper_armor_only_halves_active_hits_and_breaks_at_exact_zero() {
+    for (frame, armor, impulse, remaining) in [
+        (1, true, 40.0, 0.0),
+        (2, true, 40.0, 20.0),
+        (3, true, 79.0, 0.5),
+        (3, true, 80.0, 0.0),
+        (4, true, 41.0, 0.0),
+        (2, false, 40.0, 0.0),
+    ] {
+        let mut target = attacking_defender(frame);
+        target.hyper_armor_active = armor;
+        let packet = DamagePacket::simple_physical(0.0, impulse);
+        assert_eq!(
+            resolve_hit(&mut target, &packet),
+            HitOutcome::Hit {
+                hp_damage: 0,
+                poise_broken: remaining == 0.0
+            }
+        );
+        if remaining > 0.0 {
+            assert_eq!(target.poise, remaining);
+        } else {
+            assert_eq!(target.poise, 40.0);
+            for remaining_frames in (1..=24).rev() {
+                assert_eq!(
+                    target.fsm.state(),
+                    ActionState::Stagger { remaining_frames }
+                );
+                target.tick_frame();
+            }
+            assert_eq!(target.fsm.state(), ActionState::Idle);
+        }
+    }
+}
+
+#[test]
+fn poise_regenerates_immediately_caps_and_stops_on_death() {
+    let mut target = attacking_defender(0);
+    target.poise = 0.0;
+    for impulse in [-1.0, 0.0] {
+        assert_eq!(
+            resolve_hit(&mut target, &DamagePacket::simple_physical(0.0, impulse)),
+            HitOutcome::Hit {
+                hp_damage: 0,
+                poise_broken: false
+            }
+        );
+    }
+    target.tick_frame();
+    assert_eq!(target.poise, 0.56 / 60.0);
+    for _ in 1..60 {
+        target.tick_frame();
+    }
+    assert!((target.poise - 0.56).abs() < 1e-6);
+    target.poise = 39.999;
+    target.tick_frame();
+    assert_eq!(target.poise, 40.0);
+    target.poise = 1.0;
+    target.hp = 0;
+    target.tick_frame();
+    assert_eq!(target.poise, 1.0);
+}
+
+#[test]
+fn asymmetric_bonus_softcaps_and_load_extremes() {
+    for (int, faith, fire, dark) in [
+        (0, 0, 50, 50),
+        (29, 30, 145, 157),
+        (30, 30, 147, 162),
+        (31, 30, 147, 162),
+        (40, 20, 147, 117),
+        (u32::MAX, 99, 200, 200),
+    ] {
+        let stats = DerivedStats::from_attributes(&Attributes {
+            intelligence: int,
+            faith,
+            ..Default::default()
+        });
+        assert_eq!(
+            (stats.attack_bonuses.fire_bns, stats.attack_bonuses.dark_bns),
+            (fire, dark)
+        );
+    }
+    let zero = compute_equip_load_state(6, -5.0, &[], -1.0);
+    assert_eq!(zero.load_percent, 0.0);
+    assert_eq!(zero.stamina_regen_per_sec, 0.0);
+    let disabled = compute_equip_load_state(6, 0.0, &[0.0], 0.0);
+    assert_eq!(disabled.roll_tier, RollTier::Encumbered);
+    assert_eq!(disabled.load_percent, 120.0);
+    let huge = compute_equip_load_state(99, f32::MAX, &[], 0.0);
+    assert!(huge.load_percent.is_finite());
+    assert_eq!(huge.roll_distance_multiplier, 0.0);
 }

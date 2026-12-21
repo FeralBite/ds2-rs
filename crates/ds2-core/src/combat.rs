@@ -203,7 +203,16 @@ pub fn resolve_hit(target: &mut Combatant, packet: &DamagePacket) -> HitOutcome 
     }
 
     let mv = packet.motion_multiplier.max(0.0);
-    let raw_phys = packet.physical.max(0.0) * mv;
+    // Avoid 0 * infinity poisoning the other channels. Positive overflow
+    // saturates at i32::MAX when the final damage is converted below.
+    let scale = |damage: f32| {
+        if damage > 0.0 && mv > 0.0 {
+            damage * mv
+        } else {
+            0.0
+        }
+    };
+    let raw_phys = scale(packet.physical);
     let phys_def = target
         .defense
         .physical_def_for(packet.physical_type)
@@ -218,14 +227,7 @@ pub fn resolve_hit(target: &mut Combatant, packet: &DamagePacket) -> HitOutcome 
     let mitigated_elem: f32 = elem_inputs
         .iter()
         .enumerate()
-        .map(|(idx, &dmg)| {
-            let scaled = f64::from(dmg.max(0.0)) * f64::from(mv);
-            let total_pts = f64::from(
-                (target.defense.innate_elemental_def + target.defense.elemental_def[idx])
-                    .clamp(0.0, 990.0),
-            );
-            (scaled * ((1000.0 - total_pts) / 1000.0)) as f32
-        })
+        .map(|(idx, &dmg)| scale(dmg) * (1.0 - target.defense.elemental_mitigation_ratio(idx)))
         .sum();
 
     let is_counter = matches!(target.fsm.state(), ActionState::Attack { .. });

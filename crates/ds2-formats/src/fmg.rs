@@ -34,7 +34,14 @@ impl FmgTable {
             });
         }
 
-        let _file_size = cursor.read_u32_le("FMG file_size")?;
+        let file_size = cursor.read_u32_le("FMG file_size")? as usize;
+        let malformed = |detail: &str| FormatError::MalformedRecord {
+            format: "FMG",
+            detail: detail.to_owned(),
+        };
+        if version > 2 || file_size != data.len() {
+            return Err(malformed("invalid version or file size"));
+        }
         let _unk08 = cursor.read_u8("FMG unk08")?;
         let _unk09 = cursor.read_u8("FMG unk09")?;
         let _unk0a = cursor.read_u8("FMG unk0a")?;
@@ -53,53 +60,62 @@ impl FmgTable {
             let _pad14 = cursor.read_u32_le("FMG v2 alignment pad")?;
             let off = cursor.read_u64_le("FMG string_offsets_offset")?;
             let _unk20 = cursor.read_u64_le("FMG unk20")?;
-            off as usize
+            usize::try_from(off).map_err(|_| malformed("offset table out of range"))?
         } else {
             let off = cursor.read_u32_le("FMG string_offsets_offset")?;
             let _unk18 = cursor.read_u32_le("FMG unk18")?;
             off as usize
         };
 
+        let stride = if wide { 8 } else { 4 };
+        let group_size = if wide { 16 } else { 12 };
+        let string_count = string_count as usize;
+        if string_offsets_offset < cursor.offset()
+            || string_offsets_offset > data.len()
+            || group_count as usize > (string_offsets_offset - cursor.offset()) / group_size
+            || string_count > (data.len() - string_offsets_offset) / stride
+        {
+            return Err(malformed("invalid group or offset table extent"));
+        }
+        let strings_start = string_offsets_offset + string_count * stride;
+        let mut entries = BinaryCursor::new(data);
         let mut strings = BTreeMap::new();
+        let mut remaining = string_count;
         for _ in 0..group_count {
-            let offset_index = cursor.read_i32_le("FMG group offset_index")?;
-            let first_id = cursor.read_i32_le("FMG group first_id")?;
-            let last_id = cursor.read_i32_le("FMG group last_id")?;
+            let index = cursor.read_u32_le("FMG group offset_index")? as usize;
+            let first = cursor.read_u32_le("FMG group first_id")?;
+            let last = cursor.read_u32_le("FMG group last_id")?;
             if wide {
-                let _pad = cursor.read_u32_le("FMG group pad")?;
+                cursor.read_u32_le("FMG group pad")?;
             }
-            if offset_index < 0 || last_id < first_id {
-                return Err(FormatError::MalformedRecord {
-                    format: "FMG",
-                    detail: format!(
-                        "invalid ID range: offset_index={offset_index}, first={first_id}, last={last_id}"
-                    ),
-                });
+            // Compare the inclusive range without adding one to u32::MAX.
+            if last < first
+                || index >= string_count
+                || (last - first) as usize >= string_count - index
+            {
+                return Err(malformed("invalid ID range or offset index"));
             }
-
-            let count = (last_id - first_id + 1) as usize;
-            let stride = if wide { 8 } else { 4 };
-            for i in 0..count {
-                let idx = offset_index as usize + i;
-                if idx >= string_count as usize {
-                    return Err(FormatError::MalformedRecord {
-                        format: "FMG",
-                        detail: "group offset index exceeds string_count".to_owned(),
-                    });
-                }
-                let entry_pos = string_offsets_offset + idx * stride;
-                let mut entry_cursor = BinaryCursor::new(data);
-                entry_cursor.seek(entry_pos, "FMG string offset entry")?;
-                let str_offset = if wide {
-                    entry_cursor.read_u64_le("FMG string offset")? as usize
+            remaining = remaining
+                .checked_sub((last - first) as usize + 1)
+                .ok_or_else(|| malformed("group lengths exceed string count"))?;
+            entries.seek(
+                string_offsets_offset + index * stride,
+                "FMG string offset entry",
+            )?;
+            for id in first..=last {
+                let offset = if wide {
+                    usize::try_from(entries.read_u64_le("FMG string offset")?)
+                        .map_err(|_| malformed("string offset out of range"))?
                 } else {
-                    entry_cursor.read_u32_le("FMG string offset")? as usize
+                    entries.read_u32_le("FMG string offset")? as usize
                 };
-
-                if str_offset != 0 {
-                    let text = entry_cursor.read_utf16le_at(str_offset, "FMG")?;
-                    strings.insert((first_id + i as i32) as u32, text);
+                if offset == 0 {
+                    continue;
                 }
+                if offset < strings_start || offset % 2 != 0 {
+                    return Err(malformed("invalid UTF-16 string offset"));
+                }
+                strings.insert(id, entries.read_utf16le_at(offset, "FMG")?);
             }
         }
 
@@ -267,19 +283,18 @@ fn encode_fmg(entries: &[(u32, &str)], wide: bool) -> Vec<u8> {
     sorted.sort_by_key(|(id, _)| *id);
     sorted.dedup_by_key(|(id, _)| *id);
 
-    let mut groups: Vec<(i32, i32, i32, Vec<&str>)> = Vec::new();
+    let mut groups: Vec<(i32, u32, u32, Vec<&str>)> = Vec::new();
     let mut string_count = 0i32;
     for (id, text) in sorted {
-        let id_i32 = id as i32;
         if let Some((_, _, last_id, texts)) = groups.last_mut()
-            && id_i32 == *last_id + 1
+            && last_id.checked_add(1) == Some(id)
         {
-            *last_id = id_i32;
+            *last_id = id;
             texts.push(text);
             string_count += 1;
             continue;
         }
-        groups.push((string_count, id_i32, id_i32, vec![text]));
+        groups.push((string_count, id, id, vec![text]));
         string_count += 1;
     }
 
@@ -344,6 +359,77 @@ mod tests {
     use crate::dcx::encode_dcx_dflt;
 
     use super::*;
+
+    #[test]
+    fn sparse_ids_distinguish_null_offsets_from_empty_strings() {
+        for wide in [false, true] {
+            let mut data = encode_fmg(
+                &[
+                    (3, ""),
+                    (4, "unused"),
+                    (17, "水🌙"),
+                    (i32::MAX as u32, "a"),
+                    (1 << 31, "b"),
+                    (u32::MAX, "end"),
+                ],
+                wide,
+            );
+            let (table, stride) = if wide {
+                (40 + 4 * 16, 8)
+            } else {
+                (28 + 4 * 12, 4)
+            };
+            data[table + stride..table + 2 * stride].fill(0);
+            let decoded = FmgTable::parse(&data).unwrap();
+            assert_eq!(decoded.lookup(3), Some(""));
+            assert_eq!(decoded.lookup(4), None);
+            assert_eq!(decoded.lookup(16), None);
+            assert_eq!(decoded.lookup(17), Some("水🌙"));
+            assert_eq!(decoded.lookup(1 << 31), Some("b"));
+            assert_eq!(decoded.lookup(u32::MAX), Some("end"));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_ranges_offsets_and_utf16() {
+        for wide in [false, true] {
+            let data = encode_fmg(&[(0, "A"), (1, "B")], wide);
+            let (header, table, stride, pointer) = if wide {
+                (40, 56, 8, 24)
+            } else {
+                (28, 40, 4, 20)
+            };
+            for end in 0..data.len() {
+                let mut truncated = data[..end].to_vec();
+                if end >= 8 {
+                    truncated[4..8].copy_from_slice(&(end as u32).to_le_bytes());
+                }
+                assert!(FmgTable::parse(&truncated).is_err(), "length {end}");
+            }
+            for (pos, len) in [
+                (header, 4),
+                (header + 8, 4),
+                (pointer, stride),
+                (table, stride),
+            ] {
+                let mut bad = data.clone();
+                bad[pos..pos + len].fill(0xff);
+                assert!(FmgTable::parse(&bad).is_err());
+            }
+            for offset in [2u32, (table + 2 * stride + 1) as u32] {
+                let mut bad = data.clone();
+                bad[table..table + 4].copy_from_slice(&offset.to_le_bytes());
+                assert!(FmgTable::parse(&bad).is_err());
+            }
+            let mut bad = data;
+            let start = table + 2 * stride;
+            bad[start..start + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+            assert!(matches!(
+                FmgTable::parse(&bad),
+                Err(FormatError::InvalidEncoding { .. })
+            ));
+        }
+    }
 
     #[test]
     fn parses_fmg_v2_utf16le_table() {
