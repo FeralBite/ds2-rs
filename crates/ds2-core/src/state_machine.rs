@@ -35,6 +35,11 @@ pub enum ActionState {
         iframes: u32,
         total_frames: u32,
     },
+    Jump {
+        frame: u32,
+        clip_frames: u32,
+        landed_at: Option<u32>,
+    },
     Attack {
         frame: u32,
         startup: u32,
@@ -69,7 +74,8 @@ impl ActionState {
                     .saturating_add(active)
                     .saturating_add(recovery.div_ceil(2)),
             ),
-            ActionState::Idle
+            ActionState::Jump { .. }
+            | ActionState::Idle
             | ActionState::Locomotion
             | ActionState::Stagger { .. }
             | ActionState::Dead => None,
@@ -81,6 +87,7 @@ impl ActionState {
         match *self {
             ActionState::Roll { frame, .. }
             | ActionState::Backstep { frame, .. }
+            | ActionState::Jump { frame, .. }
             | ActionState::Attack { frame, .. } => frame,
             _ => 0,
         }
@@ -134,7 +141,7 @@ impl CharacterStateMachine {
             | ActionState::Attack { frame, .. } => self
                 .cancel_window_start()
                 .is_some_and(|start| frame >= start),
-            ActionState::Stagger { .. } | ActionState::Dead => false,
+            ActionState::Jump { .. } | ActionState::Stagger { .. } | ActionState::Dead => false,
         }
     }
 
@@ -178,9 +185,21 @@ impl CharacterStateMachine {
                         Err(StateTransitionError::ActionLocked)
                     }
                 }
-                ActionState::Stagger { .. } => Err(StateTransitionError::ActionLocked),
+                ActionState::Jump { .. } | ActionState::Stagger { .. } => {
+                    Err(StateTransitionError::ActionLocked)
+                }
                 ActionState::Dead => Err(StateTransitionError::CharacterDead),
             },
+        }
+    }
+
+    /// Record the first capsule touchdown. Falling off a ledge extends the jump lock.
+    pub(crate) fn land_jump(&mut self) {
+        if let ActionState::Jump {
+            frame, landed_at, ..
+        } = &mut self.state
+        {
+            landed_at.get_or_insert(*frame);
         }
     }
 
@@ -188,6 +207,27 @@ impl CharacterStateMachine {
     pub fn tick_frame(&mut self) {
         self.state = match self.state {
             ActionState::Idle => ActionState::Idle,
+            ActionState::Jump {
+                frame,
+                clip_frames,
+                landed_at,
+            } => {
+                const LANDING_RECOVERY: u32 = 15;
+                let next = frame.saturating_add(1);
+                if next >= clip_frames
+                    && landed_at
+                        .is_some_and(|landing| next > landing.saturating_add(LANDING_RECOVERY))
+                {
+                    self.cancel_start_override = None;
+                    ActionState::Idle
+                } else {
+                    ActionState::Jump {
+                        frame: next,
+                        clip_frames,
+                        landed_at,
+                    }
+                }
+            }
             ActionState::Locomotion => ActionState::Locomotion,
             ActionState::Roll {
                 frame,

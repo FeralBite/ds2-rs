@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ds2_core::{
-    ActionState, ColliderKind, CollisionWorld, DodgeSprintInput, FIXED_DT_60HZ, LocomotionGait,
-    LocomotionInput, PlayerCharacterController, RollTier, compute_equip_load_state,
+    ActionState, ColliderKind, CollisionWorld, FIXED_DT_60HZ, LocomotionGait, LocomotionInput,
+    PlayerCharacterController, RollTier, compute_equip_load_state,
 };
 use ds2_render::{
     AttachedItemInput, DebugAabbInput, GpuScene, Renderer, SkinnedMeshInput,
     compose_attached_weapon_matrix,
 };
-use gilrs::{Axis, Button, Gilrs};
+use gilrs::{Axis, Button, EventType, Gilrs};
 use glam::{Mat4, Vec2, Vec3};
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;
@@ -57,12 +57,9 @@ struct ViewerApp {
     sim_accumulator: f32,
     active_loop_clip: Option<String>,
     loop_anim_time_sec: f32,
-    dodge_input: DodgeSprintInput,
+    queued: LocomotionInput,
     space_held: bool,
     gamepad_east_held: bool,
-    gamepad_sprint_held: bool,
-    backstep_queued: bool,
-    attack_queued: bool,
     t_pose_enabled: bool,
     collision_debug_enabled: bool,
     input: CameraInputState,
@@ -88,7 +85,10 @@ impl ViewerApp {
 
         let collision_world = scene.build_collision_world();
         let equip_load = compute_equip_load_state(12, 22.0, &[], 0.0);
-        let player = PlayerCharacterController::new(MAJULA_PLAYER_SPAWN, 100.0, equip_load);
+        let mut player = PlayerCharacterController::new(MAJULA_PLAYER_SPAWN, 100.0, equip_load);
+        if let Some(assets) = &scene.player_assets {
+            player.clip_frames = assets.action_clip_frames();
+        }
 
         Self {
             scene,
@@ -103,12 +103,9 @@ impl ViewerApp {
             sim_accumulator: 0.0,
             active_loop_clip: None,
             loop_anim_time_sec: 0.0,
-            dodge_input: DodgeSprintInput::default(),
+            queued: LocomotionInput::default(),
             space_held: false,
             gamepad_east_held: false,
-            gamepad_sprint_held: false,
-            backstep_queued: false,
-            attack_queued: false,
             t_pose_enabled,
             collision_debug_enabled: false,
             input: CameraInputState::default(),
@@ -139,7 +136,19 @@ impl ViewerApp {
         let Some(gilrs) = &mut self.gilrs else {
             return;
         };
-        while let Some(_ev) = gilrs.next_event() {}
+        while let Some(event) = gilrs.next_event() {
+            if self.camera_mode == CameraMode::ThirdPerson
+                && let EventType::ButtonPressed(button, _) = event.event
+            {
+                match button {
+                    Button::East => self.queued.dodge_pressed = true,
+                    Button::LeftThumb => self.queued.jump_pressed = true,
+                    Button::RightTrigger => self.queued.attack_pressed = true,
+                    Button::RightTrigger2 => self.queued.heavy_attack_pressed = true,
+                    _ => {}
+                }
+            }
+        }
 
         let mut move_x = 0.0f32;
         let mut move_y = 0.0f32;
@@ -147,7 +156,6 @@ impl ViewerApp {
         let mut look_y = 0.0f32;
         let mut vert = 0.0f32;
         let mut east_held = false;
-        let mut sprint_held = false;
 
         for (_id, gamepad) in gilrs.gamepads() {
             if !gamepad.is_connected() {
@@ -169,13 +177,9 @@ impl ViewerApp {
             if gamepad.is_pressed(Button::LeftTrigger2) {
                 vert -= 1.0;
             }
-            if gamepad.is_pressed(Button::LeftThumb) {
-                sprint_held = true;
-            }
         }
 
         self.gamepad_east_held = east_held;
-        self.gamepad_sprint_held = sprint_held;
         self.input.analog_move = Vec2::new(move_x.clamp(-1.0, 1.0), move_y.clamp(-1.0, 1.0));
         self.input.analog_look = Vec2::new(look_x.clamp(-1.0, 1.0), look_y.clamp(-1.0, 1.0));
         self.input.analog_vertical = vert.clamp(-1.0, 1.0);
@@ -209,9 +213,6 @@ impl ViewerApp {
                 }
                 while self.sim_accumulator >= FIXED_DT_60HZ {
                     let dodge_down = self.space_held || self.gamepad_east_held;
-                    let (roll_triggered, hold_sprint) =
-                        self.dodge_input.update(dodge_down, FIXED_DT_60HZ);
-
                     let roll_root_motion_speed = if let ActionState::Roll { frame, .. } =
                         self.player.state_machine.state()
                         && let Some(assets) = &self.scene.player_assets
@@ -250,12 +251,9 @@ impl ViewerApp {
                     let loc_input = LocomotionInput {
                         move_stick: move_vec,
                         camera_yaw: self.third_person_camera.yaw,
-                        sprint: hold_sprint || self.input.sprint || self.gamepad_sprint_held,
-                        strafe: false,
-                        roll_pressed: roll_triggered,
-                        backstep_pressed: std::mem::take(&mut self.backstep_queued),
-                        attack_pressed: std::mem::take(&mut self.attack_queued),
+                        dodge_down,
                         roll_root_motion_speed,
+                        ..std::mem::take(&mut self.queued)
                     };
                     self.player.step_frame(&self.collision_world, &loc_input);
                     self.sim_accumulator -= FIXED_DT_60HZ;
@@ -280,11 +278,7 @@ impl ViewerApp {
                 let (_wb, palettes, right_sock) = if self.t_pose_enabled {
                     assets.evaluate_t_pose()
                 } else {
-                    let (clip_name, sample_time_sec, looping) = match self
-                        .player
-                        .state_machine
-                        .state()
-                    {
+                    let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
                         ActionState::Roll { frame, .. } => {
                             let roll_clip = if self.player.equip_load.roll_tier == RollTier::Fat {
                                 assets
@@ -306,10 +300,27 @@ impl ViewerApp {
                                 false,
                             )
                         }
+                        ActionState::Jump { frame, .. } => {
+                            self.active_loop_clip = None;
+                            let clips = &assets.resolved_clips;
+                            (
+                                clips
+                                    .jump
+                                    .as_deref()
+                                    .or(clips.sprint.as_deref())
+                                    .or(clips.idle.as_deref()),
+                                frame as f32 * FIXED_DT_60HZ,
+                                false,
+                            )
+                        }
                         ActionState::Attack { frame, .. } => {
                             self.active_loop_clip = None;
                             (
-                                assets.resolved_clips.attack.as_deref(),
+                                assets
+                                    .resolved_clips
+                                    .attack
+                                    .as_deref()
+                                    .or(assets.resolved_clips.idle.as_deref()),
                                 frame as f32 * FIXED_DT_60HZ,
                                 false,
                             )
@@ -490,8 +501,8 @@ impl ApplicationHandler for ViewerApp {
                 self.right_mouse_held = false;
                 self.space_held = false;
                 self.gamepad_east_held = false;
-                self.gamepad_sprint_held = false;
-                self.dodge_input.reset();
+                self.queued = LocomotionInput::default();
+                self.player.reset_buttons();
                 self.input = CameraInputState::default();
             }
             WindowEvent::Resized(new_size) => {
@@ -500,6 +511,18 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => match button {
+                MouseButton::Left | MouseButton::Right
+                    if self.camera_mode == CameraMode::ThirdPerson =>
+                {
+                    if state == ElementState::Pressed {
+                        if button == MouseButton::Right || self.input.sprint {
+                            self.queued.heavy_attack_pressed = true;
+                        } else {
+                            self.queued.attack_pressed = true;
+                        }
+                        self.set_cursor_grab(true);
+                    }
+                }
                 MouseButton::Left if state == ElementState::Pressed => {
                     self.set_cursor_grab(!self.cursor_grabbed);
                 }
@@ -519,6 +542,12 @@ impl ApplicationHandler for ViewerApp {
                         KeyCode::Space => {
                             self.input.up = pressed;
                             self.space_held = pressed;
+                            if self.camera_mode == CameraMode::ThirdPerson
+                                && pressed
+                                && !event.repeat
+                            {
+                                self.queued.dodge_pressed = true;
+                            }
                         }
                         KeyCode::KeyT if pressed && !event.repeat => {
                             self.t_pose_enabled = !self.t_pose_enabled;
@@ -538,35 +567,20 @@ impl ApplicationHandler for ViewerApp {
                                 "toggled F2 collision wireframe bounds"
                             );
                         }
-                        KeyCode::KeyE => {
-                            self.input.up = pressed;
+                        KeyCode::KeyF
                             if self.camera_mode == CameraMode::ThirdPerson
                                 && pressed
-                                && !event.repeat
-                            {
-                                self.attack_queued = true;
-                            }
+                                && !event.repeat =>
+                        {
+                            self.queued.jump_pressed = true;
                         }
-                        KeyCode::KeyR => {
-                            if self.camera_mode == CameraMode::ThirdPerson
-                                && pressed
-                                && !event.repeat
-                            {
-                                self.attack_queued = true;
-                            }
-                        }
-                        KeyCode::ControlLeft => self.input.down = pressed,
-                        KeyCode::KeyQ => {
-                            self.input.down = pressed;
-                            if self.camera_mode == CameraMode::ThirdPerson
-                                && pressed
-                                && !event.repeat
-                            {
-                                self.backstep_queued = true;
-                            }
-                        }
+                        KeyCode::KeyE => self.input.up = pressed,
+                        KeyCode::ControlLeft | KeyCode::KeyQ => self.input.down = pressed,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => self.input.sprint = pressed,
-                        KeyCode::Tab if pressed => {
+                        KeyCode::Tab if pressed && !event.repeat => {
+                            self.player.reset_buttons();
+                            self.queued = LocomotionInput::default();
+                            self.right_mouse_held = false;
                             self.camera_mode = match self.camera_mode {
                                 CameraMode::FreeCam => CameraMode::ThirdPerson,
                                 CameraMode::ThirdPerson => CameraMode::FreeCam,
