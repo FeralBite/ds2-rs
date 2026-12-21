@@ -4,6 +4,8 @@ use ds2_core::CollisionWorld;
 use ds2_render::CameraUniform;
 use glam::{Mat4, Vec2, Vec3};
 
+// Allow a view across Majula's entire m0990 dome (6,841.5 m radius).
+const MAP_FAR_PLANE: f32 = 15_000.0;
 const STICK_DEADZONE: f32 = 0.15;
 
 /// Active camera mode toggled via `Tab` inside the viewer.
@@ -39,7 +41,7 @@ impl Default for ThirdPersonCamera {
             target_offset: Vec3::new(0.0, 1.45, 0.0),
             fov_y_rad: 60.0f32.to_radians(),
             z_near: 0.2,
-            z_far: 5000.0,
+            z_far: MAP_FAR_PLANE,
             mouse_sensitivity: 0.0025,
             stick_look_speed: 2.4,
             eye: Vec3::new(0.0, 2.0, -4.0),
@@ -150,7 +152,7 @@ impl FreeCamera {
             pitch,
             fov_y_rad: 60.0f32.to_radians(),
             z_near: 0.2,
-            z_far: 5000.0,
+            z_far: MAP_FAR_PLANE,
             base_speed: 18.0,
             sprint_multiplier: 3.5,
             mouse_sensitivity: 0.0025,
@@ -254,6 +256,25 @@ pub fn apply_radial_deadzone(raw: Vec2, deadzone: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_cameras_project_across_majulas_sky_dome() {
+        let free = FreeCamera::majula_spawn();
+        let follow = ThirdPersonCamera::default();
+        for (camera, eye, forward) in [
+            (free.view_proj_matrix(1.0), free.position, free.forward()),
+            (
+                follow.view_proj_matrix(1.0),
+                follow.eye,
+                (follow.target - follow.eye).normalize(),
+            ),
+        ] {
+            for distance in [6841.5, 2.0 * 6841.5] {
+                let clip = camera * (eye + forward * distance).extend(1.);
+                assert!(clip.z > 0. && clip.z < clip.w, "{clip:?}");
+            }
+        }
+    }
 
     #[test]
     fn wasd_and_analog_stick_move_camera_in_lh_space() {
