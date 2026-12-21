@@ -56,14 +56,16 @@ Player movement stick input `(raw_x, raw_y)` is processed before world-space pro
 
 | Action State | Total Frames (60 Hz) | Cancel Window Start | Allowed Cancel Window | Notes |
 | --- | --- | --- | --- | --- |
-| Fast Roll (`<= 70%` equip load) | `46` | `32` | `32..46` | Matches `a00_12_0021` roll family baseline |
-| Fat Roll (`> 70%` equip load) | `58` | `46` | `46..58` | Heavier recovery lock |
+| Fast Roll (`<= 70%` equip load) | `92` | `64` | `64..92` | Matches `a00_12_0021` (`1.5333 s` = `92` frames @ 60 Hz; active travel `0..64`) |
+| Fat Roll (`> 70%` equip load) | `108` | `80` | `80..108` | Heavier recovery lock |
 | Backstep | `38` | `24` | `24..38` | Brief i-frame/momentum commitment |
 | Attack | `startup + active + recovery` | `startup + active + ceil(recovery / 2)` | `start..total` | Half-recovery cancel window |
 
 - `cancel_start_override: Option<u32>` allows an explicit override per transition (for clip-driven windows).
 - Returning to `Idle` clears `cancel_start_override` back to `None`.
 - Exhausted/insufficient stamina or Phase 2 `EquipLoadState` restrictions return `StateTransitionError::InsufficientStamina` or `StateTransitionError::EquipLoadBlocked`.
+- Character models (`FLVER2`) face `-Z` in bind space; `PlayerCharacterController::world_matrix()` applies a `PI` yaw offset so `yaw = 0` aligns the rendered character with `+Z` world movement.
+- Shared dodge/dash input (`Space` / gamepad `Button::East`): short tap-release (`< 250 ms`) triggers Roll; hold (`>= 250 ms`) latches Sprint without rolling on release.
 
 ---
 
@@ -136,10 +138,15 @@ Each chunk in a `SimpleBundle` begins with a 48-byte header:
 
 - `payload_start = align_up(chunk_pos + 0x30, alignment)`
 - `next_chunk = align_up(payload_start + data_size, 4)`
-- For `asset_type == 1` (`AnimRigDef`):
-  - `hierarchy_offset` at `payload + 0x20`
-  - `bone_name_map_offset` at `payload + 0x30`
+- For `asset_type == 1` (`AnimRigDef`, 59 bones in `c0001.nmb`):
+  - `hierarchy_offset` at `payload + 0x20` (`num_bones` at `+0x00`, inline `i32` parent indices starting at `+0x10`)
+  - `trajectory_bone_index` (`u32`) at `payload + 0x28`, `character_root_bone_index` (`u32`) at `payload + 0x2C`
+  - `bone_name_map_offset` (`NMP::StringTable`) at `payload + 0x30` (`rig[0] = "CharacterWorldSpaceTM"`, `rig[1] = "Character"`, ...)
   - `bind_pose_offset` at `payload + 0x38`
+- For `asset_type == 2` (`RigToAnimMap`, `map_type == 1`):
+  - Maps 58 `.nsa` animation channels (`0..57`) to `AnimRigDef` bone indices `1..58` (`anim_to_rig` table).
+- Because `c0001.nmb` (59 bones) and `c0001.flv` (73 bones) differ in bone count and order, `.nsa` channels are resolved **by bone name** via `MorphemeRig` + `RigToAnimMap` before writing `FLVER2` local transforms.
+- Prologue starter equipment mounted on `c0001` is the **Imported Set**: `hd_1100_m` (`21100100`), `bd_1100_m` (`21100101`), `am_1100_m` (`21100102`), `lg_1100_m` (`21100103`), plus optional base face `fg_1001_m` (`1001`).
 
 ### 4.3 `.nsa` (`AnimSourceNSA`) Track Decoding
 Key header fields inside `AnimSourceNSA`:
@@ -155,13 +162,15 @@ Key header fields inside `AnimSourceNSA`:
 - `+0xB8`: `TrajectorySourceNSA` (`11-11-10` packed `u32` root-motion deltas/positions)
 
 ### 4.4 Measured Retail Clip Durations (`c0001`)
-| Clip | Duration (`s`) | Frames @ 60 Hz | Root Motion Dist (`m`) | Mean Speed (`m/s`) |
-| --- | --- | --- | --- | --- |
-| `a00_00_0000_Idle` | `2.000` | `120` | `0.000` | `0.00` |
-| `a00_03_5010_Walk_Female` | `1.067` | `64` | `1.823` | `1.71` |
-| `a00_04_5010_Jog_Female` | `0.767` | `46` | `3.300` | `4.30` |
-| `a00_05_5010_Dash_Female` | `0.600` | `36` | `3.600` | `6.00` |
-| `a00_12_0021_DodgeRollingLong` | `1.533` | `92` | `6.000` | — |
+| Role | Clip ID | Clip Name | Duration (`s`) | Frames @ 60 Hz | Root Motion Dist (`m`) | Mean Speed (`m/s`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Idle | `5` | `a00_00_0000_Idle` | `2.000` | `120` | `0.000` | `0.00` |
+| Walk | `47` | `a00_03_0010_Walk` | `1.067` | `64` | `1.823` | `1.71` |
+| Jog | `46` | `a00_04_0010_Jog` | `0.767` | `46` | `3.300` | `4.30` |
+| Sprint | `43` | `a00_05_0010_Dash` | `0.600` | `36` | `3.600` | `6.00` |
+| Fast Roll | `593` | `a00_12_0021_DodgeRollingLong` | `1.533` | `92` | `6.000` | — |
+| Fat Roll | `594` | `a00_12_0020_DodgeRollingShort` | `1.533` | `92` | `3.200` | — |
+| Backstep | `767` | `a00_11_0031_StepBackRightLong` | `1.167` | `70` | `2.304` | — |
 
 ### 4.5 Coordinate Basis Conversion (Morpheme -> `FLVER`)
 Morpheme stores transforms in **right-handed Z-up** space; `FLVER` uses **left-handed Y-up**:
@@ -176,15 +185,20 @@ q_flver = (-qx, -qz, -qy, qw)
 
 ### 5.1 `.msb` Model & Part Types
 In both `MODEL_PARAM_ST` and `PARTS_PARAM_ST`:
+- `type == 1`: **`Object`** (placed props/boulders/rocks; intact `<key>_h.hkx` loaded from `model/obj/<key>.bnd`)
 - `type == 3`: **`Collision`** (solid map collision geometry; `h99_*` entries are killplanes/triggers and excluded from walkable colliders)
 - `type == 4`: **`Navmesh`**
+- `type == 5`: **`ConnectCollision`** (secondary map collision parts, deduplicated against `type == 3`)
 
 ### 5.2 Havok Collision Archive & Packfile Layout
 - Map collision archives live at `model/map/h<stem>.hkxbhd` + `.hkxbdt` (e.g. `h10_04_00_00.hkxbhd` / `.hkxbdt` for Majula `m10_04_00_00`).
-- Each `.hkxbdt` entry is a `DCX`-compressed Havok Packfile (`0x57E0E057, 0x10C0C010`), `file_version = 11`, SDK `hk_2014.1.0-r1`, layout `[8, 1, 0, 1]`, 3 sections (`__classnames__`, `__types__`, `__data__`), section headers starting at `0x50` (stride `64`).
-- Mesh geometry lives in `hkpStorageExtendedMeshShapeMeshSubpartStorage`:
-  - `vertices` `hkArray` at `obj + 0x10` (count at `+0x18`, 16-byte `Vec4` entries resolved via `local_fixups`)
-  - `indices8` at `+0x20`, `indices16` at `+0x30`, `indices32` at `+0x40` (stored as 4-element quads `(i0, i1, i2, pad)`).
+- Object collision packfiles live inside `model/obj/<obj_model>.bnd` (preferring `<obj_model>_h.hkx` over fractured `*_1_h.hkx` variants).
+- Each `.hkx` is a `DCX`-compressed Havok Packfile (`0x57E0E057, 0x10C0C010`), `file_version = 11`, SDK `hk_2014.1.0-r1`, layout `[8, 1, 0, 1]`, 3 sections (`__classnames__`, `__types__`, `__data__`).
+- The parser resolves `local_fixups`, `global_fixups`, and `virtual_fixups`, traversing every `hkpRigidBody` (`m_transform` @ `+0x170`) and compound/leaf shape:
+  - `hkpMoppBvTreeShape`, `hkpListShape`, `hkpConvexTranslateShape`, `hkpConvexTransformShape`, `hkpTransformShape`
+  - `CustomParamStorageExtendedMeshShape`, `hkpStorageExtendedMeshShape`, `hkpExtendedMeshShape`
+  - `hkpStorageExtendedMeshShapeMeshSubpartStorage` (`vertices` @ `+0x10`, `indices8` @ `+0x20`, `indices16` @ `+0x30`, `indices32` @ `+0x40`)
+  - `hkpConvexVerticesShape` (`m_rotatedVertices` `hkFourTransposedPoints` @ `+0x50`, `num_verts` @ `+0x60`), `hkpBoxShape` (`half_extents` @ `+0x30`), `hkpCylinderShape`, `hkpCapsuleShape`.
 
 ### 5.3 Alignment with `FLVER` World Space
 Havok collision vertices are already authored **1:1 in left-handed Y-up meters** matching `FLVER` `MapPiece` space once transformed by `MsbCollisionPart::world_matrix()`. No axis swap or scale conversion is required.
