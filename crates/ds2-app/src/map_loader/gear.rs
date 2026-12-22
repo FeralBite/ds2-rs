@@ -246,16 +246,16 @@ impl LoadedPlayerAssets {
             &self.resolved_clips.attacks
         };
         for (&kind, name) in clips {
-            // Keep the measured Phase 5 dagger opener and its queue window.
-            if w.class == WeaponClass::Knife
+            // Preserve the measured dagger contacts, including its opener.
+            if !(w.class == WeaponClass::Knife
                 && stance == WeaponStance::OneHanded
-                && !matches!(kind, AttackKind::Heavy(1))
+                && !matches!(kind, AttackKind::Heavy(1)))
+                && let Some(&peak) = self.kit.peaks.get(&(w.model, name.clone()))
             {
-                continue;
-            }
-            if let Some(&peak) = self.kit.peaks.get(&(w.model, name.clone())) {
                 result.fit_clip(kind, self.clips[name].duration_frames_60hz(), peak);
             }
+            let id = self.clips[name].clip_id.unwrap_or(-1);
+            result.bind_handoffs(kind, id, self.clips[name].duration_frames_60hz());
         }
         result
     }
@@ -320,18 +320,36 @@ impl LoadedPlayerAssets {
         self.shield = l.left[0]
             .filter(|_| !l.two_handed())
             .map(|w| self.kit.mesh(w));
-        let grip = |item: &Option<Mesh>, weapon: Option<EquippedWeapon>, right| {
+        let shield_poses = || {
+            let socket = |id| {
+                let key = self.clips_by_id.get(&id)?;
+                let pose = self.sample_pose(Some(key), self.clips.get(key)?.duration, false);
+                let (bones, _, right) = self.skin_pose(&pose);
+                if l.two_handed() {
+                    right
+                } else {
+                    self.skeleton
+                        .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &bones)
+                }
+            };
+            Some([
+                socket(l.stance_clip().unwrap_or(CLIP_ID_IDLE))?,
+                socket(l.guard_clips()?.0)?,
+            ])
+        };
+        let grip = |item: &Option<Mesh>, weapon: Option<EquippedWeapon>| {
             item.as_ref()
                 .and_then(|(_, m)| m.socket_world_matrix(1, &m.compute_bind_pose_matrices()))
-                .map_or(Mat4::IDENTITY, |g| match weapon {
-                    Some(w) if w.class == WeaponClass::Shield => {
-                        shield_grip(g, right, w.model == 1010)
-                    }
-                    _ => dagger_grip(g),
+                .map_or(Mat4::IDENTITY, |g| {
+                    let shield = weapon.is_some_and(|w| w.class == WeaponClass::Shield);
+                    let poses = if shield { shield_poses() } else { None };
+                    rigid_grip(g, poses, l.two_handed())
                 })
         };
-        self.weapon_grip = grip(&self.right_weapon, Some(primary), true);
-        self.shield_grip = grip(&self.shield, l.left[0], false);
+        (self.weapon_grip, self.shield_grip) = (
+            grip(&self.right_weapon, Some(primary)),
+            grip(&self.shield, l.left[0]),
+        );
         use AttackKind::*;
         let resolve = |code: u32| {
             let prefix = format!(
@@ -431,6 +449,23 @@ fn retail_kit() {
     );
     assert_eq!(a.action_clip_frames().fast_roll, Some(92));
     assert_eq!(a.action_clip_frames().fat_roll, Some(108));
+    assert_eq!(a.action_clip_frames().fat_backstep, Some(90));
+    for (id, ticks) in [
+        (5, 120),
+        (29, 20),
+        (24, 30),
+        (116, 30),
+        (117, 30),
+        (101, 30),
+        (99, 40),
+        (47, 64),
+        (46, 46),
+        (43, 36),
+        (767, 70),
+        (766, 90),
+    ] {
+        assert_eq!(a.clips[&a.clips_by_id[&id]].duration_frames_60hz(), ticks);
+    }
     for (stance, guard) in [(85, 952), (86, 953)] {
         if stance == 86 {
             a.kit.loadout.cycle(true);
@@ -460,8 +495,16 @@ fn retail_kit() {
                     let socket = a.skin_pose(&pose).2.unwrap();
                     let transform = socket * a.weapon_grip;
                     let face = transform.transform_vector3(glam::Vec3::NEG_Z);
+                    if gait == 5 && t == 0. {
+                        println!(
+                            "clip {id} socket {:.3?} grip {:.3?} emblem {:.3?}",
+                            socket.to_cols_array(),
+                            a.weapon_grip.to_cols_array(),
+                            face
+                        );
+                    }
                     assert!(face.z < -0.5, "stance {id} gait {gait} t={t} face={face:?}");
-                    assert!((transform * handle).w_axis.z < socket.w_axis.z);
+                    assert!((transform * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
                 }
             }
         }

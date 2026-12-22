@@ -67,6 +67,7 @@ pub struct ResolvedPlayerClips {
     pub fast_roll: Option<String>,
     pub fat_roll: Option<String>,
     pub backstep: Option<String>,
+    pub fat_backstep: Option<String>,
     pub attacks: HashMap<AttackKind, String>,
     pub dual: HashMap<AttackKind, String>,
     pub jump: Option<String>,
@@ -456,6 +457,7 @@ impl LoadedPlayerAssets {
             fast_roll: frames(&clips.fast_roll),
             fat_roll: frames(&clips.fat_roll),
             backstep: frames(&clips.backstep),
+            fat_backstep: frames(&clips.fat_backstep),
             landing: frames(&clips.landing),
             ..Default::default()
         }
@@ -546,18 +548,27 @@ impl LoadedPlayerAssets {
     }
 
     pub fn skin_pose(&self, pose: &[LocalPose]) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
-        let Some(delta) = self
-            .rig
-            .as_ref()
-            .and_then(|rig| rig.deltas(pose, &self.rig_inverse_bind))
-        else {
+        let Some(world) = self.rig.as_ref().and_then(|rig| rig.world(pose)) else {
             return self.evaluate_t_pose();
         };
+        // Morpheme rotations and translations were converted to FLVER
+        // coordinates on decode. Keep raw weapon frames out of the skin palette.
+        let delta: Vec<_> = world
+            .iter()
+            .zip(&self.rig_inverse_bind)
+            .map(|(m, inv)| *m * *inv)
+            .collect();
         let world_bones: Vec<_> = self
             .skeleton_slots
             .iter()
             .zip(&self.bind_pose)
-            .map(|(slot, &bind)| slot.map_or(bind, |i| delta[i] * bind))
+            .zip(&self.skeleton.bones)
+            .map(|((slot, &bind), bone)| {
+                slot.map_or(bind, |i| match bone.name.as_str() {
+                    "R_Weapon" | "L_Weapon" => world[i],
+                    _ => delta[i] * bind,
+                })
+            })
             .collect();
         let palettes = self
             .part_skins
@@ -583,32 +594,6 @@ impl LoadedPlayerAssets {
             .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &self.bind_pose);
         (self.bind_pose.clone(), palettes, right_socket)
     }
-}
-
-// Dummy 1 centers the fist. The blade runs down -Y (160 to 161).
-// Bias toward socket +Z to keep the point forward in battle stance 73.
-fn dagger_grip(handle: Mat4) -> Mat4 {
-    Mat4::from_rotation_x(-25_f32.to_radians()) * handle.inverse()
-}
-
-#[test]
-fn dagger_grip_keeps_hit_sockets_along_forward_blade() {
-    use glam::Vec3;
-    let handle = Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2);
-    let world = Mat4::from_rotation_y(std::f32::consts::PI);
-    // Sampled Dummy 20 basis in WalkStay_Battle.
-    let socket = Mat4::from_cols(
-        Vec3::new(0.75, 0.66, -0.02).extend(0.),
-        Vec3::new(0.59, -0.66, 0.47).extend(0.),
-        Vec3::new(0.30, -0.37, -0.88).extend(0.),
-        Vec3::new(-0.28, 0.81, 0.25).extend(1.),
-    );
-    let weapon = ds2_render::compose_attached_weapon_matrix(world, socket * dagger_grip(handle));
-    let [base, tip] = [0.073956, 0.38211].map(|y| weapon.transform_point3(Vec3::NEG_Y * y));
-    assert!(weapon.w_axis.abs_diff_eq((world * socket).w_axis, 1e-5));
-    let axis = (tip - base).normalize();
-    assert!(axis.z > 0.78 && axis.x > 0.);
-    assert!(axis.abs_diff_eq(weapon.transform_vector3(Vec3::NEG_Y).normalize(), 1e-5));
 }
 
 /// Loads the player character skeleton (`c0001.bnd`), optional armor/weapon parts, and Morpheme
@@ -897,11 +882,8 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         sprint: resolve_and_log("Sprint", CLIP_ID_SPRINT, &["a00_05_0010", "a00_05_5010"]),
         fast_roll: resolve_and_log("FastRoll", CLIP_ID_FAST_ROLL, &["a00_12_0021"]),
         fat_roll: resolve_and_log("FatRoll", CLIP_ID_FAT_ROLL, &["a00_12_0030"]),
-        backstep: resolve_and_log(
-            "Backstep",
-            CLIP_ID_BACKSTEP,
-            &["a00_11_0031", "a00_11_0051"],
-        ),
+        backstep: resolve_and_log("Backstep", CLIP_ID_BACKSTEP, &["a00_11_0031"]),
+        fat_backstep: resolve_and_log("FatBackstep", 766, &["a00_11_0051"]),
         attacks: Default::default(),
         dual: Default::default(),
         jump: named("JumpTakeoff", "a00_13_0020_", 947),

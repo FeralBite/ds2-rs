@@ -1,7 +1,7 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
 mod encounter;
-use ds2_core::equipment::WeaponStance;
+use ds2_core::equipment::{GearChange, WeaponStance};
 use encounter::Encounter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,6 +43,9 @@ fn action_sample<'a>(
         ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fast => {
             clips.fast_roll.as_ref()
         }
+        ActionState::Backstep { .. } if player.equip_load.roll_tier == RollTier::Fat => {
+            clips.fat_backstep.as_ref()
+        }
         ActionState::Backstep { .. } => clips.backstep.as_ref(),
         ActionState::Attack { .. } if player.dual_attack => clips.dual.get(&player.attack_kind),
         ActionState::Attack { .. } => clips.attacks.get(&player.attack_kind),
@@ -62,19 +65,7 @@ fn battle_clip(locked: bool, gait: LocomotionGait, stick: Vec2) -> Option<i32> {
         LocomotionGait::Strafe => {}
         _ => return None,
     }
-    let direction = if stick.x.abs() > stick.y.abs() {
-        if stick.x > 0. { 3 } else { 2 }
-    } else if stick.y > 0. {
-        0
-    } else {
-        1
-    };
-    let ids = if ds2_core::apply_sotfs_analog_deadzone(stick).length() >= 0.5 {
-        [55, 58, 57, 54]
-    } else {
-        [70, 72, 71, 69]
-    };
-    Some(ids[direction])
+    Some(ds2_core::equipment::strafe_clip(stick))
 }
 
 fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController) -> Option<Vec3> {
@@ -272,21 +263,30 @@ impl ViewerApp {
             return;
         }
         match key {
-            KeyCode::Digit1 => a.kit.loadout.cycle(false),
-            KeyCode::Digit2 => a.kit.loadout.cycle(true),
             KeyCode::F6 => a.swap_armor(),
             KeyCode::F7 => a.toggle_ring(),
             KeyCode::F8 => a.kit.loadout.cycle_test_vitality(),
-            _ => a.kit.loadout.toggle(hold),
-        }
-        if !matches!(key, KeyCode::F6 | KeyCode::F7 | KeyCode::F8) {
-            a.bind_gear();
+            _ => {
+                let change = match key {
+                    KeyCode::Digit1 | KeyCode::Digit2 => GearChange::Cycle {
+                        left: key == KeyCode::Digit2,
+                    },
+                    _ => GearChange::Toggle { hold },
+                };
+                let action = a.kit.loadout.switch_action(change);
+                let _ = self.player.state_machine.transition(action);
+                return;
+            }
         }
         self.encounter.equip(a, &mut self.player);
         self.update_player_pose(Vec2::ZERO);
-        if !matches!(key, KeyCode::F7 | KeyCode::F8)
-            && let Some(mut scene) = self.gpu_scene.take()
-        {
+        if key == KeyCode::F6 {
+            self.refresh_player_mesh();
+        }
+    }
+
+    fn refresh_player_mesh(&mut self) {
+        if let Some(mut scene) = self.gpu_scene.take() {
             if let Some(renderer) = &self.renderer
                 && let Err(e) = self.upload_player(renderer, &mut scene)
             {
@@ -395,6 +395,10 @@ impl ViewerApp {
                     )
                 };
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
+                    ActionState::StanceSwitch { frame, clip, .. } => {
+                        self.active_loop_clip = None;
+                        action(clip, frame as f32 * dt)
+                    }
                     ActionState::Parry { frame, .. } => action(505, frame as f32 * dt),
                     ActionState::GuardRecoil { frame } => action(
                         assets.kit.loadout.guard_clips().map_or(976, |c| c.1),
@@ -475,22 +479,24 @@ impl ViewerApp {
                         )
                     }
                     _ => {
-                        let loop_clip = battle_clip(
-                            self.encounter.locked().is_some()
-                                && (self.player.gait != LocomotionGait::Idle
-                                    || assets.kit.loadout.stance() == WeaponStance::OneHanded),
-                            self.player.gait,
-                            stick,
-                        )
-                        .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
-                        .or(match self.player.gait {
-                            LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
-                            LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
-                            LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
-                            LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
-                            LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
-                            _ => assets.resolved_clips.idle.as_deref(),
-                        });
+                        let loop_clip = if let Some((base, _)) =
+                            assets.kit.loadout.stance_gait(self.player.gait, stick)
+                        {
+                            assets.clips_by_id.get(&base).map(String::as_str)
+                        } else {
+                            battle_clip(self.encounter.locked().is_some(), self.player.gait, stick)
+                                .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
+                                .or(match self.player.gait {
+                                    LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
+                                    LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
+                                    LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
+                                    LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
+                                    LocomotionGait::Sprint => {
+                                        assets.resolved_clips.sprint.as_deref()
+                                    }
+                                    _ => assets.resolved_clips.idle.as_deref(),
+                                })
+                        };
                         if self.active_loop_clip.as_deref() != loop_clip {
                             self.active_loop_clip = loop_clip.map(str::to_owned);
                             self.loop_anim_time_sec = 0.0;
@@ -501,7 +507,14 @@ impl ViewerApp {
                     }
                 };
                 let mut target = assets.sample_pose(clip_name, sample_time_sec, looping);
-                if matches!(self.player.playback_state, ActionState::Parry { .. }) {
+                if matches!(
+                    self.player.playback_state,
+                    ActionState::Parry { .. }
+                        | ActionState::StanceSwitch {
+                            change: GearChange::Cycle { left: false },
+                            ..
+                        }
+                ) {
                     assets.mirror_parry(&mut target);
                 }
                 if let Some(rig) = &assets.rig {
@@ -511,7 +524,14 @@ impl ViewerApp {
                         && let Some(id) = loadout.stance_clip()
                         && let Some(key) = assets.clips_by_id.get(&id)
                     {
-                        let stance = assets.upper_pose(Some(key), sample_time_sec, true, &target);
+                        // _43_ is a static two-hand pose. _45_ includes the
+                        // entire entry, so hold its final sample over the gait.
+                        let stance = assets.upper_pose(
+                            Some(key),
+                            assets.clips[key].duration,
+                            false,
+                            &target,
+                        );
                         crate::pose::PoseBlender::upper_body(
                             &rig.bone_names,
                             &mut target,
@@ -604,6 +624,20 @@ impl ViewerApp {
             }
             return;
         }
+        if let ActionState::StanceSwitch {
+            frame,
+            duration,
+            change,
+            ..
+        } = self.player.state_machine.state()
+            && frame == duration / 2
+            && let Some(a) = &mut self.scene.player_assets
+        {
+            a.kit.loadout.apply_change(change);
+            a.bind_gear();
+            self.encounter.equip(a, &mut self.player);
+            self.refresh_player_mesh();
+        }
         let previous_foot = self.player.foot_position();
         let lock = self.encounter.locked();
         let yaw = lock
@@ -649,7 +683,17 @@ impl ViewerApp {
         ) {
             encounter::log_load(&self.player, false);
         }
+        if let ActionState::Backstep { frame: 0, .. } = self.player.playback_state {
+            let tier = self.player.equip_load.roll_tier;
+            if let Some(spec) = tier.backstep() {
+                println!(
+                    "[Backstep] tier={tier:?} clip={} frames={}",
+                    spec.clip, spec.frames
+                );
+            }
+        }
         self.update_player_pose(move_vec);
+        self.encounter.attachments = [self.weapon, self.shield];
         self.encounter.guard_item = if (self.encounter.blocking
             && ds2_core::defense::free(self.player.playback_state))
             || matches!(self.player.playback_state, ActionState::Parry { .. })

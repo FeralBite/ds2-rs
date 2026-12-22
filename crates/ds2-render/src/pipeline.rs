@@ -1190,6 +1190,11 @@ impl GpuScene {
         let circle = |i: usize| (i as f32 * std::f32::consts::TAU / 32.).sin_cos();
         if self.debug_wireframe_visible {
             for &([a, b], r, color) in capsules {
+                // A zero-radius capsule is a single debug segment.
+                if r == 0. {
+                    line(a, b, color);
+                    continue;
+                }
                 let axis = (b - a).normalize_or(Vec3::Y);
                 let (u, v) = axis.any_orthonormal_pair();
                 for i in 0..32 {
