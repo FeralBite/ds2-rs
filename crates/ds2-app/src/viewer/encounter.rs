@@ -299,17 +299,7 @@ struct Reach {
 impl Reach {
     fn for_action(state: ActionState, foot: Vec3, yaw: f32) -> Option<Self> {
         let (parry, active, offset, radius) = match state {
-            ActionState::Parry {
-                frame,
-                startup,
-                active,
-                ..
-            } => (
-                true,
-                (startup..startup + active).contains(&frame),
-                0.85,
-                0.75,
-            ),
+            ActionState::Parry { .. } => (true, state.is_parry_active(), 0.85, 0.75),
             ActionState::BackstabAttempt { frame, confirm } => (
                 false,
                 (confirm..=defense::GRAB_END).contains(&frame),
@@ -483,7 +473,7 @@ impl Encounter {
         });
         player.left_moveset = assets.left_moveset();
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
-        player.parry_spec = l.guard().filter(|_| !l.two_handed());
+        player.parry_spec = l.parry_spec();
         self.shield = l.guard().unwrap_or_default();
         self.packets = [
             w.packet(l.attrs, l.two_handed()),
@@ -609,8 +599,11 @@ impl Encounter {
         }
         // A confirmed parry can reserve its contextual riposte, but cannot
         // skip the shield recovery. Recheck range and victim at handoff.
-        if let ActionState::Parry { frame, .. } = state {
-            if frame >= 50 {
+        if let ActionState::Parry {
+            frame, weapon_clip, ..
+        } = state
+        {
+            if weapon_clip.is_none() && frame >= 50 {
                 input.attack_pressed |= std::mem::take(&mut self.riposte_requested);
             } else if input.attack_pressed
                 && self.enemies.iter().any(|e| e.ai.state == AiState::Parried)
@@ -619,7 +612,9 @@ impl Encounter {
                 input.attack_pressed = false;
             }
         } else {
-            self.riposte_requested = false;
+            // Weapon parries reserve a confirmed riposte until the first free tick.
+            input.attack_pressed |=
+                std::mem::take(&mut self.riposte_requested) && defense::free(state);
         }
         if input.attack_pressed && !input.dual_pressed && !input.left_pressed && player.stamina > 0.
         {
@@ -1649,6 +1644,51 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     }
     assert_eq!(app.encounter.enemies[0].ai.state, AiState::Dead);
     assert_eq!(app.encounter.enemies[0].fighter.hp, 0);
+
+    // Two-handed Dagger: reserve R1 on deflect, then wait out the full commitment.
+    app.respawn();
+    for _ in 0..40 {
+        app.tick(Vec2::ZERO);
+    }
+    app.camera_mode = CameraMode::ThirdPerson;
+    app.gear(KeyCode::KeyX, false);
+    for _ in 0..31 {
+        app.tick(Vec2::ZERO);
+    }
+    app.player.facing_yaw = 0.;
+    let e = &mut app.encounter.enemies[0];
+    e.foot = app.player.foot_position() + Vec3::Z * 1.25;
+    e.yaw = std::f32::consts::PI;
+    e.ai.state = AiState::Windup;
+    e.ai.frame = 42;
+    app.collision_world.place_opponent(e.body, e.foot);
+    app.queued.parry_pressed = true;
+    for frame in 0..62 {
+        app.tick(Vec2::ZERO);
+        assert!(
+            matches!(app.player.playback_state, ActionState::Parry { weapon_clip: Some(508), frame: f, .. } if f == frame)
+        );
+        assert_eq!(
+            app.encounter.reach.unwrap().active,
+            (12..20).contains(&frame)
+        );
+        while app.encounter.hitstop > 0 {
+            app.tick(Vec2::ZERO);
+        }
+        if frame == 20 {
+            assert_eq!(app.encounter.enemies[0].ai.state, AiState::Parried);
+            app.queued.attack_pressed = true;
+        }
+    }
+    app.tick(Vec2::ZERO);
+    assert!(matches!(
+        app.player.playback_state,
+        ActionState::Critical {
+            kind: CriticalKind::Riposte,
+            frame: 0,
+            ..
+        }
+    ));
     Ok(())
 }
 

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum AttackKind {
     Light(usize),
     Heavy(usize),
+    ShieldBash,
     RollingAttack,
     BackstepAttack,
     RunningAttack,
@@ -34,6 +35,8 @@ pub struct AttackStepSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MovesetSpec {
     pub r1_chain: Vec<AttackStepSpec>,
+    #[serde(default)]
+    pub shield_bash: Option<AttackStepSpec>,
     pub r2_chain: Vec<AttackStepSpec>,
     pub rolling_attack: AttackStepSpec,
     pub backstep_attack: AttackStepSpec,
@@ -145,6 +148,7 @@ impl MovesetSpec {
                     ..light
                 },
             ],
+            shield_bash: None,
             r2_chain: vec![
                 heavy,
                 AttackStepSpec {
@@ -198,6 +202,7 @@ impl MovesetSpec {
         match kind {
             Light(i) => self.r1_chain.get_mut(i),
             Heavy(i) => self.r2_chain.get_mut(i),
+            ShieldBash => self.shield_bash.as_mut(),
             RunningAttack => Some(&mut self.running_attack),
             BackstepAttack => Some(&mut self.backstep_attack),
             RollingAttack => Some(&mut self.rolling_attack),
@@ -299,6 +304,7 @@ impl MovesetSpec {
         match kind {
             Light(i) => self.r1_chain.get(i).copied(),
             Heavy(i) => self.r2_chain.get(i).copied(),
+            ShieldBash => self.shield_bash,
             RollingAttack => Some(self.rolling_attack),
             BackstepAttack => Some(self.backstep_attack),
             RunningAttack => Some(self.running_attack),

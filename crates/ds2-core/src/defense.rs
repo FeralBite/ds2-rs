@@ -15,6 +15,7 @@ pub struct ShieldSpec {
     pub elemental_percent: f32,
     pub stability: f32,
     pub arc_degrees: f32,
+    pub weapon_parry_clip: Option<i32>,
     pub startup: u32,
     pub active: u32,
     pub recovery: u32,
@@ -27,6 +28,7 @@ impl Default for ShieldSpec {
             elemental_percent: 50.,
             stability: 50.,
             arc_degrees: 140.,
+            weapon_parry_clip: None,
             startup: 12,
             active: 12,
             recovery: 66,
@@ -51,15 +53,18 @@ impl ShieldSpec {
         }
         *fsm = CharacterStateMachine::for_playback(ActionState::Parry {
             frame: 0,
+            weapon_clip: self.weapon_parry_clip,
             startup: self.startup,
             active: self.active,
             recovery: self.recovery,
         });
-        fsm.set_windows(crate::state_machine::CancelFrames {
-            combo: 50,
-            dodge: 60,
-            movement: 66,
-        });
+        if self.weapon_parry_clip.is_none() {
+            fsm.set_windows(crate::state_machine::CancelFrames {
+                combo: 50,
+                dodge: 60,
+                movement: 66,
+            });
+        }
         *stamina -= self.stamina_cost.max(0.);
         true
     }
@@ -74,14 +79,7 @@ impl ShieldSpec {
     ) -> ContactResult {
         let state = defender.fsm.state();
         if defender.hp > 0 && facing_dot >= (self.arc_degrees.to_radians() * 0.5).cos() {
-            if let ActionState::Parry {
-                frame,
-                startup,
-                active,
-                ..
-            } = state
-                && (startup..startup.saturating_add(active)).contains(&frame)
-            {
+            if state.is_parry_active() {
                 enemy.state = AiState::Parried;
                 enemy.frame = 0;
                 enemy.running = false;
@@ -206,7 +204,14 @@ impl CriticalSpec {
         let confirming = self.kind == CriticalKind::Backstab
             && matches!(player.state(), ActionState::BackstabAttempt { frame, confirm } if (confirm..=GRAB_END).contains(&frame));
         let follow_up = self.kind == CriticalKind::Riposte
-            && matches!(player.state(), ActionState::Parry { frame: 50.., .. });
+            && matches!(
+                player.state(),
+                ActionState::Parry {
+                    weapon_clip: None,
+                    frame: 50..,
+                    ..
+                }
+            );
         if !free(player.state()) && !confirming && !follow_up {
             return false;
         }
