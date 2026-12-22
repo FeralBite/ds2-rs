@@ -83,7 +83,7 @@ pub struct LoadedMapModel {
 }
 
 /// Complete decoded map scene loaded from `DS2_GAME_DIR` + mods via `ds2-vfs`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LoadedMapScene {
     pub map_id: String,
     pub models: Vec<LoadedMapModel>,
@@ -94,6 +94,7 @@ pub struct LoadedMapScene {
     pub connect_collision_parts_loaded: usize,
     pub object_collision_parts_loaded: usize,
     pub player_assets: Option<LoadedPlayerAssets>,
+    pub navmesh: Option<ds2_core::navmesh::NavMesh>,
     pub enemy_assets: Option<EnemyAssets>,
 }
 
@@ -1173,7 +1174,17 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         "loaded map scene"
     );
 
+    let navmesh = (|| -> anyhow::Result<_> {
+        let bytes =
+            vfs.read_decompressed(&VfsPath::parse(&format!("map/{map_id}/{map_id}.ngp"))?)?;
+        let data = ds2_formats::ngp::Ngp::parse(&bytes)?;
+        info!(faces = data.faces.len(), "loaded NVG2 navigation");
+        Ok(ds2_core::navmesh::NavMesh::new(data))
+    })()
+    .map_err(|error| warn!(%error,"navigation unavailable"))
+    .ok();
     Ok(LoadedMapScene {
+        navmesh,
         map_id: map_id.to_owned(),
         models,
         textures,

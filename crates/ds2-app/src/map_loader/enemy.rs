@@ -6,6 +6,9 @@ use glam::Vec3;
 pub struct EnemyAssets {
     pub mesh: Flver2,
     pub textures: HashMap<String, DdsImage>,
+    pub walk: NsaAnimationClip,
+    pub attack: NsaAnimationClip,
+    hand: usize,
     pub idle: NsaAnimationClip,
     pub stagger: NsaAnimationClip,
     pub death: NsaAnimationClip,
@@ -77,6 +80,13 @@ impl EnemyAssets {
             Ok(clip.with_clip_id(id))
         };
         Ok(Self {
+            walk: clip(93, "0010_Walk_")?,
+            attack: clip(105, "Attack_10_")?,
+            hand: rig
+                .bone_names
+                .iter()
+                .position(|n| n == "R_Hand")
+                .context("missing c1000 hand")?,
             idle: clip(94, "0000_Idle")?,
             stagger: clip(26, "DmgStagger_B")?,
             death: clip(19, "DieNormalSlash_F")?,
@@ -92,6 +102,11 @@ impl EnemyAssets {
     pub fn sample(&self, clip: &NsaAnimationClip, time: f32, looping: bool) -> Vec<LocalPose> {
         self.rig
             .sample_pose(Some(&self.channels), clip, time, looping)
+    }
+    pub fn hand(&self, pose: &[LocalPose]) -> Vec3 {
+        self.rig.world(pose).expect("validated c1000 rig")[self.hand]
+            .w_axis
+            .truncate()
     }
     pub fn skin_pose(&self, pose: &[LocalPose]) -> (Vec<Mat4>, Vec3) {
         let deltas = self

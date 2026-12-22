@@ -296,7 +296,7 @@ impl CollisionWorld {
         ))
     }
 
-    /// Stationary opponents use separate movement and damage volumes.
+    /// Opponents use separate movement and damage volumes.
     pub fn add_opponent(&mut self, foot: Vec3) -> OpponentCollider {
         let center = foot + Vec3::Y * 0.94;
         OpponentCollider(
@@ -306,6 +306,41 @@ impl CollisionWorld {
                     .build(),
             ),
         )
+    }
+
+    pub fn place_opponent(&mut self, handle: OpponentCollider, foot: Vec3) {
+        self.world.colliders[handle.0]
+            .set_translation(Vector::from_array((foot + Vec3::Y * 0.94).to_array()));
+    }
+
+    /// Sweep against the level and other opponents, refusing unsupported steps.
+    pub fn move_opponent(&mut self, handle: OpponentCollider, foot: Vec3, delta: Vec3) -> Vec3 {
+        use rapier3d::pipeline::QueryFilter;
+        let queries = self
+            .world
+            .query_pipeline_with_filter(QueryFilter::default().exclude_collider(handle.0));
+        let controller = KinematicCharacterController {
+            offset: CharacterLength::Absolute(0.015),
+            snap_to_ground: Some(CharacterLength::Absolute(0.22)),
+            max_slope_climb_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
+            ..Default::default()
+        };
+        let pos = Pose::from_translation(Vector::from_array((foot + Vec3::Y * 0.94).to_array()));
+        let desired = Vector::from_array((delta - Vec3::Y * 0.04).to_array());
+        let moved = controller.move_shape(
+            FIXED_DT_60HZ,
+            &queries,
+            &Capsule::new_y(0.62, 0.32),
+            &pos,
+            desired,
+            |_| {},
+        );
+        if !moved.grounded {
+            return foot;
+        }
+        let next = foot + Vec3::from_array(moved.translation.to_array());
+        self.place_opponent(handle, next);
+        next
     }
 
     pub fn set_opponent_alive(&mut self, handle: OpponentCollider, alive: bool) {

@@ -1036,7 +1036,23 @@ impl GpuScene {
 
     /// Uploads axis-aligned wireframe bounding boxes for `F2` collision debug visualization.
     pub fn set_debug_aabbs(&mut self, renderer: &Renderer, aabbs: &[DebugAabbInput]) {
+        self.set_debug_geometry(renderer, aabbs, std::iter::empty());
+    }
+    pub fn set_debug_geometry(
+        &mut self,
+        renderer: &Renderer,
+        aabbs: &[DebugAabbInput],
+        triangles: impl Iterator<Item = [glam::Vec3; 3]>,
+    ) {
         let mut verts = Vec::with_capacity(aabbs.len() * 24);
+        for [a, b, c] in triangles {
+            for p in [a, b, b, c, c, a] {
+                verts.push(DebugLineVertex {
+                    position: (p + glam::Vec3::Y * 0.04).to_array(),
+                    color: [0.15, 0.75, 1., 1.],
+                });
+            }
+        }
         for box_in in aabbs {
             let min = box_in.min;
             let max = box_in.max;

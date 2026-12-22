@@ -1,10 +1,12 @@
 //! Clean-room core gameplay mechanics: SotFS RPG math, `PARAM`-backed equipment records,
 //! state machines, and combat resolution.
 
+pub mod ai;
 pub mod combat;
 pub mod equipment;
 pub mod melee;
 pub mod moveset;
+pub mod navmesh;
 pub use moveset::{AttackKind, AttackStepSpec, MovesetSpec};
 pub mod physics;
 pub mod state_machine;

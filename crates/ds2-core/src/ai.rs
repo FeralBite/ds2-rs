@@ -1,0 +1,137 @@
+//! Fixed-tick perception and attack decisions. The caller owns collision and poses.
+use crate::ActionState;
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AiBehaviorSpec {
+    pub aggro: f32,
+    pub cone_cos: f32,
+    pub leash: f32,
+    pub reach: f32,
+    pub speed: f32,
+    pub spacing: u32,
+    pub startup: u32,
+    pub active: u32,
+    pub recovery: u32,
+    pub damage: f32,
+    pub poise_damage: f32,
+}
+impl Default for AiBehaviorSpec {
+    fn default() -> Self {
+        Self {
+            aggro: 12.,
+            cone_cos: 0.,
+            leash: 24.,
+            reach: 1.75,
+            speed: 1.83,
+            spacing: 8,
+            startup: 54,
+            active: 9,
+            recovery: 137,
+            damage: 145.,
+            poise_damage: 25.,
+        }
+    }
+}
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiState {
+    #[default]
+    Idle,
+    Chase,
+    CombatSpacing,
+    Windup,
+    Attack,
+    Recover,
+    Staggered,
+    Dead,
+    Leash,
+}
+#[derive(Default)]
+pub struct EnemyAiStateMachine {
+    pub spec: AiBehaviorSpec,
+    pub state: AiState,
+    pub frame: u32,
+    pub swing: u64,
+}
+impl EnemyAiStateMachine {
+    pub fn interrupt(&mut self, dead: bool) {
+        self.state = if dead {
+            AiState::Dead
+        } else {
+            AiState::Staggered
+        };
+        self.frame = 0;
+    }
+    pub fn tick(&mut self, action: ActionState, distance: f32, facing: f32, home: f32) {
+        use AiState::*;
+        let s = self.spec;
+        self.frame = self.frame.saturating_add(1);
+        let next = match self.state {
+            Dead => Dead,
+            _ if action == ActionState::Dead => Dead,
+            _ if matches!(action, ActionState::Stagger { .. }) => Staggered,
+            Leash if home < 0.15 => Idle,
+            Leash => Leash,
+            _ if home > s.leash => Leash,
+            Idle if distance <= s.aggro && facing >= s.cone_cos => Chase,
+            Chase if distance <= s.reach => CombatSpacing,
+            CombatSpacing if distance > s.reach => Chase,
+            CombatSpacing if self.frame >= s.spacing && facing > 0.95 => Windup,
+            Windup if self.frame >= s.startup => Attack,
+            Attack if self.frame >= s.active => Recover,
+            Recover if self.frame >= s.recovery => Chase,
+            Staggered => Chase,
+            state => state,
+        };
+        if next != self.state {
+            self.state = next;
+            self.frame = 0;
+            if next == Windup {
+                self.swing = self.swing.wrapping_add(1)
+            }
+        }
+    }
+    pub fn attack_frame(&self) -> u32 {
+        self.frame
+            + match self.state {
+                AiState::Attack => self.spec.startup,
+                AiState::Recover => self.spec.startup + self.spec.active,
+                _ => 0,
+            }
+    }
+}
+#[test]
+fn pursuit_interruption_and_return() {
+    use AiState::*;
+    let mut ai = EnemyAiStateMachine::default();
+    ai.tick(ActionState::Idle, 5., -1., 0.);
+    assert_eq!(ai.state, Idle);
+    ai.tick(ActionState::Idle, 5., 1., 0.);
+    assert_eq!(ai.state, Chase);
+    for i in 0..72 {
+        ai.tick(ActionState::Idle, 1., 1., 3.);
+        assert_eq!(
+            ai.state,
+            match i {
+                0..8 => CombatSpacing,
+                8..62 => Windup,
+                62..71 => Attack,
+                _ => Recover,
+            }
+        );
+    }
+    ai.tick(
+        ActionState::Stagger {
+            remaining_frames: 24,
+        },
+        1.,
+        1.,
+        3.,
+    );
+    assert_eq!(ai.state, Staggered);
+    ai.tick(ActionState::Idle, 1., 1., 25.);
+    assert_eq!(ai.state, Leash);
+    ai.tick(ActionState::Idle, 1., 1., 0.);
+    assert_eq!(ai.state, Idle);
+    ai.tick(ActionState::Dead, 1., 1., 0.);
+    assert_eq!(ai.state, Dead);
+}
