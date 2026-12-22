@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use ds2_formats::{
-    DdsImage, DdsPixelFormat, Flver2, FlverMaterial, flver::normalized_diffuse_stem,
+    DdsImage, DdsPixelFormat, Flver2, FlverMaterial, FlverVertex, flver::normalized_diffuse_stem,
 };
 use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -131,7 +131,7 @@ pub fn compose_attached_weapon_matrix(character_world: Mat4, socket_local: Mat4)
     character_world * socket_local
 }
 
-/// Packed GPU vertex matching `VertexInput` in `shader.wgsl` (80 bytes).
+/// Packed GPU vertex matching `VertexInput` in `shader.wgsl` (88 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuVertex {
@@ -141,16 +141,18 @@ pub struct GpuVertex {
     pub color: [f32; 4],
     pub bone_indices: [u32; 4],
     pub bone_weights: [f32; 4],
+    pub secondary_uv: [f32; 2],
 }
 
 impl GpuVertex {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x2,
         3 => Float32x4,
         11 => Uint32x4,
         12 => Float32x4,
+        13 => Float32x2,
     ];
 
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -1328,6 +1330,7 @@ fn upload_flver_submeshes(
             continue;
         }
 
+        let secondary_uv = secondary_uv_mapper(mat.filter(|_| secondary.is_some()));
         let gpu_verts: Vec<GpuVertex> = mesh
             .vertices
             .iter()
@@ -1350,6 +1353,7 @@ fn upload_flver_submeshes(
                     position: v.position.to_array(),
                     normal: v.normal.to_array(),
                     uv0: v.uv0.to_array(),
+                    secondary_uv: secondary_uv(v),
                     color: v.color.to_array(),
                     bone_indices,
                     bone_weights,
@@ -1443,6 +1447,15 @@ enum AlphaMode {
     Opaque,
     Cutout,
     Blend,
+}
+
+// Majula m0990 maps its panorama and overlay independently. At the pole
+// only UV1 is continuous across the panorama seam. Terrain shares UV0.
+fn secondary_uv_mapper(mat: Option<&FlverMaterial>) -> impl Fn(&FlverVertex) -> [f32; 2] {
+    let use_uv1 = mat
+        .and_then(|m| m.mtd_path.rsplit(['/', '\\']).next())
+        .is_some_and(|file| file.eq_ignore_ascii_case("NoLit[D][M].mtd"));
+    move |v| if use_uv1 { v.uv1 } else { v.uv0 }.to_array()
 }
 
 fn material_properties(mat: Option<&FlverMaterial>) -> (AlphaMode, bool) {
@@ -1702,6 +1715,37 @@ mod tests {
             assert!(map.resolve("prop", miss.into()).is_none());
         }
         assert!(map.resolve("prop", "candle_d".into()).is_some());
+    }
+
+    #[test]
+    fn majula_zenith_clouds_share_one_uv_across_the_panorama_seam() {
+        let mut map = crate::tests::synthetic_map();
+        let mat = &mut map.materials[0];
+        mat.mtd_path = r"common\NoLit[D][M].mtd".into();
+        let overlay = secondary_uv_mapper(Some(mat));
+        // Packed coordinates of coincident m0990 cap vertices.
+        for u in [-4229.0, -130.0] {
+            let pole = FlverVertex {
+                uv0: glam::Vec2::new(u, 1.0) / 2048.0,
+                uv1: glam::Vec2::new(1022.0, 1044.0) / 2048.0,
+                ..Default::default()
+            };
+            assert_eq!(overlay(&pole), [0.49902344, 0.5097656]);
+        }
+    }
+
+    #[test]
+    fn terrain_secondary_layer_keeps_primary_uv_even_with_a_second_channel() {
+        let map = crate::tests::synthetic_map();
+        let vertex = FlverVertex {
+            uv0: glam::Vec2::new(-0.25, 1.5),
+            uv1: glam::Vec2::new(0.5, 0.125),
+            ..Default::default()
+        };
+        assert_eq!(
+            secondary_uv_mapper(Some(&map.materials[0]))(&vertex),
+            [-0.25, 1.5]
+        );
     }
 
     #[test]
