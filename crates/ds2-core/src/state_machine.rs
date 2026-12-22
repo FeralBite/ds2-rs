@@ -80,9 +80,9 @@ impl ActionState {
         match *self {
             ActionState::Roll { total_frames, .. } => {
                 if total_frames >= 100 {
-                    Some(80.min(total_frames))
+                    Some(crate::FAT_ROLL_CANCEL_FRAME.min(total_frames))
                 } else {
-                    Some(64.min(total_frames))
+                    Some(crate::FAST_ROLL_CANCEL_FRAME.min(total_frames))
                 }
             }
             ActionState::Backstep { total_frames, .. } => Some(24.min(total_frames)),
@@ -328,6 +328,7 @@ impl CharacterStateMachine {
                 let next = frame.saturating_add(1);
                 if next >= total_frames {
                     self.cancel_start_override = None;
+                    self.windows = None;
                     ActionState::Idle
                 } else {
                     ActionState::Roll {

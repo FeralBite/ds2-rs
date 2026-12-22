@@ -362,6 +362,7 @@ pub(super) struct Encounter {
     pub player: Combatant,
     pub shield: ShieldSpec,
     pub blocking: bool,
+    pub guard_item: Option<Mat4>,
     pub guard_riposte: bool,
     paired: Option<usize>,
     pub death_ticks: u32,
@@ -383,6 +384,7 @@ impl Default for Encounter {
             player: player_fighter(),
             shield: Default::default(),
             blocking: false,
+            guard_item: None,
             guard_riposte: false,
             paired: None,
             death_ticks: 0,
@@ -433,6 +435,26 @@ fn blade_points(weapon: &ds2_formats::Flver2) -> Option<[Vec3; 2]> {
     Some([base, tip])
 }
 
+pub(super) fn log_load(p: &PlayerCharacterController, guard: bool) {
+    let l = p.equip_load;
+    let tier = match l.roll_tier {
+        ds2_core::RollTier::Fast => "FastRoll",
+        ds2_core::RollTier::Fat => "FatRoll",
+        _ => "Overencumbered",
+    };
+    println!(
+        "Load {:.1}/{:.1} ({:.1}%) {tier} clip {:?} | recovery {:.2}/s after {} ticks | stamina {:.1} | roll cost {}",
+        l.equipped_weight,
+        l.max_equip_load,
+        l.load_percent,
+        l.roll_tier.clip_id(),
+        p.recovery_rate(guard),
+        p.stamina_delay_frames,
+        p.stamina,
+        ds2_core::physics::ROLL_STAMINA_COST
+    );
+}
+
 impl Encounter {
     pub fn equip(
         &mut self,
@@ -445,7 +467,8 @@ impl Encounter {
         self.player.poise = (self.player.poise + def.max_poise - self.player.defense.max_poise)
             .clamp(0., def.max_poise);
         self.player.defense = def;
-        self.player.stamina_regen_per_sec = load.stamina_regen_per_sec;
+        // The controller owns player recovery. This combat snapshot only ticks poise.
+        self.player.stamina_regen_per_sec = 0.;
         player.equip_load = load;
         let w = l.primary().unwrap();
         let stance = l.stance();
@@ -468,7 +491,7 @@ impl Encounter {
         self.active = None;
         self.second = None;
         println!(
-            "{} / {} | {} | {} | {stance:?} | AR {} | poise {:.1} | load {:.1}% ({:?})",
+            "{} / {} | {} | {} | {stance:?} | AR {} | poise {:.1} | VIT {} | Powerstance eligible={} STR/DEX shortfall {:?}",
             l.right[0].unwrap().name,
             l.left[0].unwrap().name,
             if l.armor[0].unwrap().0.id == 11100100 {
@@ -483,9 +506,11 @@ impl Encounter {
             },
             w.rating(l.attrs, l.two_handed()).total_display(),
             def.max_poise,
-            load.load_percent,
-            load.roll_tier
+            l.attrs.vitality,
+            l.eligible(),
+            l.powerstance_shortfall()
         );
+        log_load(player, self.blocking && l.guard().is_some());
     }
     pub fn spawn(scene: &LoadedMapScene, world: &mut CollisionWorld) -> Self {
         let mut result = Self::default();
@@ -542,6 +567,7 @@ impl Encounter {
         self.player = player_fighter();
         self.paired = None;
         self.blocking = false;
+        self.guard_item = None;
         self.guard_riposte = false;
         self.death_ticks = 0;
         self.lock = Default::default();
@@ -573,7 +599,7 @@ impl Encounter {
         ) {
             self.paired = None;
         }
-        if input.attack_pressed && !input.dual_pressed {
+        if input.attack_pressed && !input.dual_pressed && player.stamina > 0. {
             for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
                 let spec = kind.spec();
                 let ready = player.grounded
@@ -920,6 +946,7 @@ impl Encounter {
             hud.bar(track, secondary, color);
         };
         let tired = player.exhausted
+            || player.stamina_delay_frames > 0
             || player.stamina < 0.
             || matches!(
                 player.state_machine.state(),
@@ -928,8 +955,14 @@ impl Encounter {
         bars(
             0.025,
             self.player.hp as f32 / PLAYER_HP as f32,
-            player.stamina / player.max_stamina,
-            if tired { amber } else { green },
+            player.stamina.abs() / player.max_stamina,
+            if player.stamina < 0. {
+                crimson
+            } else if tired {
+                amber
+            } else {
+                green
+            },
             false,
         );
         if let Some(e) = self
@@ -949,6 +982,18 @@ impl Encounter {
                 true,
             );
         }
+        let load = player.equip_load.load_percent;
+        hud.bar(
+            [0.028, 0.091, 0.23, 0.005],
+            (load / 100.).min(1.),
+            if load > 100. {
+                crimson
+            } else if load >= 70. {
+                amber
+            } else {
+                green
+            },
+        );
         hud.bar(
             [0.028, 0.08, 0.23, 0.006],
             self.player.poise / self.player.defense.max_poise.max(0.01),
@@ -962,6 +1007,14 @@ impl Encounter {
         camera: &ds2_render::CameraUniform,
     ) {
         let mut shapes = Vec::new();
+        // Draw the animated attachment in addition to the gameplay reach.
+        if let Some(item) = self.guard_item {
+            shapes.push((
+                [-0.20, 0.20].map(|y| item.transform_point3(Vec3::Y * y)),
+                0.14,
+                [0.3, 0.8, 1., 1.],
+            ));
+        }
         if let Some(r) = self.reach {
             let color = if !r.active {
                 [0.36, 0.34, 0.12, 1.]
@@ -1389,7 +1442,7 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         assert!(
             (shield_pose * handle)
                 .w_axis
-                .abs_diff_eq(socket.w_axis, 1e-5)
+                .abs_diff_eq(socket.w_axis + socket.z_axis * 0.025, 1e-5)
         );
         assert!((-shield_pose.z_axis).dot(socket.z_axis) > 0.98);
         if id == 5 {

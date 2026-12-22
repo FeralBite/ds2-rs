@@ -38,9 +38,11 @@ fn action_sample<'a>(
     let tick = FIXED_DT_60HZ;
     let name = match state {
         ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fat => {
-            clips.fat_roll.as_ref().or(clips.fast_roll.as_ref())
+            clips.fat_roll.as_ref()
         }
-        ActionState::Roll { .. } => clips.fast_roll.as_ref(),
+        ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fast => {
+            clips.fast_roll.as_ref()
+        }
         ActionState::Backstep { .. } => clips.backstep.as_ref(),
         ActionState::Attack { .. } if player.dual_attack => clips.dual.get(&player.attack_kind),
         ActionState::Attack { .. } => clips.attacks.get(&player.attack_kind),
@@ -189,7 +191,7 @@ impl ViewerApp {
             player.clip_frames = assets.action_clip_frames();
             encounter.equip(assets, &mut player);
             println!(
-                "Third person: 1/2 cycle right/left, F6 armor, F7 Royal Soldier's Ring, X or tap Y/Triangle two-hand right, Shift+X or hold Y/Triangle powerstance or two-hand left, G/L1 block or dual light, V/L2 parry or strong, F4 HUD"
+                "Third person: 1 Dagger/Longsword/Claymore, 2 Drangleic Shield/Dagger/Small Leather Shield, F6 Imported/Havel, F7 Royal Soldier's Ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
             );
         }
 
@@ -254,27 +256,35 @@ impl ViewerApp {
     }
 
     fn gear(&mut self, key: KeyCode, hold: bool) {
-        if self.camera_mode != CameraMode::ThirdPerson
-            || !ds2_core::defense::free(self.player.state_machine.state())
-        {
+        if self.camera_mode != CameraMode::ThirdPerson {
             return;
         }
         let Some(a) = &mut self.scene.player_assets else {
             return;
         };
+        if !ds2_core::defense::free(self.player.state_machine.state()) {
+            let l = &a.kit.loadout;
+            println!(
+                "Gear locked during action | Powerstance eligible={} STR/DEX shortfall {:?}",
+                l.eligible(),
+                l.powerstance_shortfall()
+            );
+            return;
+        }
         match key {
             KeyCode::Digit1 => a.kit.loadout.cycle(false),
             KeyCode::Digit2 => a.kit.loadout.cycle(true),
             KeyCode::F6 => a.swap_armor(),
             KeyCode::F7 => a.toggle_ring(),
+            KeyCode::F8 => a.kit.loadout.cycle_test_vitality(),
             _ => a.kit.loadout.toggle(hold),
         }
-        if key != KeyCode::F7 && key != KeyCode::F6 {
+        if !matches!(key, KeyCode::F6 | KeyCode::F7 | KeyCode::F8) {
             a.bind_gear();
         }
         self.encounter.equip(a, &mut self.player);
         self.update_player_pose(Vec2::ZERO);
-        if key != KeyCode::F7
+        if !matches!(key, KeyCode::F7 | KeyCode::F8)
             && let Some(mut scene) = self.gpu_scene.take()
         {
             if let Some(renderer) = &self.renderer
@@ -386,7 +396,10 @@ impl ViewerApp {
                 };
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
                     ActionState::Parry { frame, .. } => action(505, frame as f32 * dt),
-                    ActionState::GuardRecoil { frame } => action(976, frame as f32 * dt),
+                    ActionState::GuardRecoil { frame } => action(
+                        assets.kit.loadout.guard_clips().map_or(976, |c| c.1),
+                        frame as f32 * dt,
+                    ),
                     ActionState::GuardBroken { frame } => action(658, frame as f32 * dt),
                     ActionState::BackstabAttempt { frame, .. } => action(365, frame as f32 * dt),
                     ActionState::Critical { frame, kind, .. } => {
@@ -492,12 +505,28 @@ impl ViewerApp {
                     assets.mirror_parry(&mut target);
                 }
                 if let Some(rig) = &assets.rig {
+                    let loadout = &assets.kit.loadout;
+                    let free = ds2_core::defense::free(self.player.playback_state);
+                    if free
+                        && let Some(id) = loadout.stance_clip()
+                        && let Some(key) = assets.clips_by_id.get(&id)
+                    {
+                        let stance = assets.upper_pose(Some(key), sample_time_sec, true, &target);
+                        crate::pose::PoseBlender::upper_body(
+                            &rig.bone_names,
+                            &mut target,
+                            stance,
+                            true,
+                            1.,
+                        );
+                    }
                     self.blender.guard_layer(
                         self.encounter.blocking,
-                        ds2_core::defense::free(self.player.playback_state),
+                        free && loadout.guard().is_some(),
+                        loadout.two_handed(),
                         &rig.bone_names,
                         &mut target,
-                        |time| assets.sample_pose(assets.guard_clip(), time, false),
+                        |time, base| assets.upper_pose(assets.guard_clip(), time, false, base),
                     );
                 }
                 let kind = if looping {
@@ -614,7 +643,30 @@ impl ViewerApp {
             .step_with_motion(&self.collision_world, &input, |player| {
                 action_motion(self.scene.player_assets.as_ref()?, player)
             });
+        if matches!(
+            self.player.playback_state,
+            ActionState::Roll { frame: 0, .. }
+        ) {
+            encounter::log_load(&self.player, false);
+        }
         self.update_player_pose(move_vec);
+        self.encounter.guard_item = if (self.encounter.blocking
+            && ds2_core::defense::free(self.player.playback_state))
+            || matches!(self.player.playback_state, ActionState::Parry { .. })
+        {
+            if self
+                .scene
+                .player_assets
+                .as_ref()
+                .is_some_and(|a| a.kit.loadout.two_handed())
+            {
+                self.weapon
+            } else {
+                self.shield
+            }
+        } else {
+            None
+        };
         if let Some(assets) = &self.scene.enemy_assets {
             // playback_state identifies the interval just integrated. The FSM has already advanced.
             let weapon = match self.player.playback_state {
@@ -947,6 +999,7 @@ impl ApplicationHandler for ViewerApp {
                         | KeyCode::Digit2
                         | KeyCode::F6
                         | KeyCode::F7
+                        | KeyCode::F8
                             if pressed && !event.repeat =>
                         {
                             self.gear(code, self.input.sprint)
@@ -985,6 +1038,7 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::F4 if pressed && !event.repeat => {
                             self.show_hud = !self.show_hud;
+                            encounter::log_load(&self.player, self.encounter.blocking);
                             info!(visible = self.show_hud, "debug HUD");
                         }
                         KeyCode::F2 if pressed && !event.repeat => {
@@ -1189,5 +1243,30 @@ fn lock_selects_battle_stance_and_direction() {
     ] {
         assert_eq!(battle_clip(true, Strafe, stick * 0.4), Some(walk));
         assert_eq!(battle_clip(true, Strafe, stick), Some(jog));
+    }
+}
+
+#[test]
+fn roll_sampling_switches_both_ways_and_rejects_overload() {
+    let clips = crate::map_loader::ResolvedPlayerClips {
+        fast_roll: Some("long".into()),
+        fat_roll: Some("short_tired".into()),
+        ..Default::default()
+    };
+    let mut p =
+        PlayerCharacterController::new(Vec3::ZERO, 100., compute_equip_load_state(6, 0., &[], 0.));
+    let roll = ActionState::Roll {
+        frame: 3,
+        total_frames: 92,
+        iframes: 20,
+    };
+    for (weight, expected) in [
+        (33.24, Some("long")),
+        (33.25, Some("short_tired")),
+        (48., None),
+        (20., Some("long")),
+    ] {
+        p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
+        assert_eq!(action_sample(&clips, &p, roll).map(|v| v.0), expected);
     }
 }

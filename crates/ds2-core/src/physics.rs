@@ -35,6 +35,11 @@ pub const SPRINT_SPEED: f32 = 6.00;
 
 /// Sprint stamina drain per second.
 pub const SPRINT_STAMINA_PER_SEC: f32 = 13.5;
+/// Clean-room tuning. ChrEquipLoadParam row 1 contains 0/30/70/100/120,
+/// but WeaponStaminaCostParam describes attacks, not dodge or recovery.
+/// Preserve the stat curve and ring modifiers, pacing player recovery at
+/// 36 points/s unloaded and one fifth of that rate while guarding.
+pub const PLAYER_REGEN_BASE: f32 = 36.;
 /// One-shot roll stamina cost.
 pub const ROLL_STAMINA_COST: f32 = 30.0;
 /// One-shot backstep stamina cost.
@@ -48,12 +53,12 @@ pub const STAMINA_EXHAUSTED_DELAY_FRAMES: u32 = 96;
 
 /// Fast roll total duration (60 Hz frames, matches `a00_12_0021` `1.5333 s`).
 pub const FAST_ROLL_TOTAL_FRAMES: u32 = 92;
-/// Fast roll cancel window start frame (active travel completes at ~frame 64).
-pub const FAST_ROLL_CANCEL_FRAME: u32 = 64;
+/// c0001 CancelControl_Avoid ends at 0.521739 of clip 593.
+pub const FAST_ROLL_CANCEL_FRAME: u32 = 48;
 /// Fat roll total duration (60 Hz frames).
-pub const FAT_ROLL_TOTAL_FRAMES: u32 = 92;
-/// Fat roll cancel window start frame.
-pub const FAT_ROLL_CANCEL_FRAME: u32 = 80;
+pub const FAT_ROLL_TOTAL_FRAMES: u32 = 108;
+/// CancelControl_Avoid ends at 0.555556 of clip 592.
+pub const FAT_ROLL_CANCEL_FRAME: u32 = 60;
 /// Backstep total duration (60 Hz frames).
 pub const BACKSTEP_TOTAL_FRAMES: u32 = 70;
 /// Backstep cancel window start frame.
@@ -759,12 +764,18 @@ impl PlayerCharacterController {
         )
     }
 
+    pub fn recovery_rate(&self, guarding: bool) -> f32 {
+        self.equip_load.stamina_regen_per_sec
+            * (PLAYER_REGEN_BASE / crate::stats::BASE_STAMINA_REGEN_PER_SEC)
+            * if guarding { 0.2 } else { 1. }
+    }
+
     /// Attempts to spend stamina and apply normal or exhausted regeneration delay.
     pub fn spend_stamina(&mut self, amount: f32) -> Result<(), StateTransitionError> {
         if self.exhausted || self.stamina <= 0.0 {
             return Err(StateTransitionError::InsufficientStamina);
         }
-        self.stamina = (self.stamina - amount).max(0.0);
+        self.stamina -= amount;
         self.start_regen_delay();
         Ok(())
     }
@@ -803,8 +814,18 @@ impl PlayerCharacterController {
             return Err(StateTransitionError::ActionLocked);
         }
         self.spend_stamina(ROLL_STAMINA_COST)?;
-        self.state_machine
-            .transition_with_cancel_window(next, Some(cancel_frame))?;
+        self.state_machine.transition(next)?;
+        // CancelControl_Attack1L/2L ends before Avoid. Movement shares
+        // the dodge window so holding a direction cannot eat a queued roll.
+        self.state_machine.set_windows(CancelFrames {
+            combo: if self.equip_load.roll_tier == RollTier::Fast {
+                30
+            } else {
+                52
+            },
+            dodge: cancel_frame,
+            movement: cancel_frame,
+        });
         self.action_direction = if world_dir.length_squared() > 1e-4 {
             world_dir.normalize()
         } else {
@@ -842,6 +863,18 @@ impl PlayerCharacterController {
 
     fn start_attack(&mut self, heavy: bool) -> Result<(), StateTransitionError> {
         use AttackKind::*;
+        // CancelControl_Attack1H/2H ends later than the light follow-up.
+        if heavy
+            && let ActionState::Roll { frame, .. } = self.state_machine.state()
+            && frame
+                < if self.equip_load.roll_tier == RollTier::Fast {
+                    54
+                } else {
+                    68
+                }
+        {
+            return Err(StateTransitionError::ActionLocked);
+        }
         let dual = self.buffered_dual && self.dual_moveset.is_some();
         let moveset = if dual {
             self.dual_moveset.as_ref().unwrap()
@@ -994,7 +1027,10 @@ impl PlayerCharacterController {
             }
         }
         if stick_mag > 0.
-            && matches!(self.state_machine.state(), ActionState::Attack { .. })
+            && matches!(
+                self.state_machine.state(),
+                ActionState::Attack { .. } | ActionState::Roll { .. }
+            )
             && self.state_machine.pending().is_none()
         {
             let _ = self.state_machine.transition(ActionState::Locomotion);
@@ -1198,13 +1234,22 @@ impl PlayerCharacterController {
                 self.stamina_delay_frames = STAMINA_REGEN_DELAY_FRAMES;
             }
         } else if self.stamina_delay_frames > 0 {
-            self.stamina_delay_frames -= 1;
+            // Start the cooldown at recovery, not at the first windup tick.
+            if !matches!(
+                self.state_machine.state(),
+                ActionState::Roll { .. }
+                    | ActionState::Attack { .. }
+                    | ActionState::Backstep { .. }
+            ) || self.state_machine.can_enter(ActionState::Locomotion)
+            {
+                self.stamina_delay_frames -= 1;
+            }
         } else {
             let guarding =
                 input.block && self.grounded && crate::defense::free(self.state_machine.state());
-            let rate = self.equip_load.stamina_regen_per_sec * if guarding { 0.2 } else { 1. };
+            let rate = self.recovery_rate(guarding);
             self.stamina = (self.stamina + rate * dt).min(self.max_stamina);
-            if self.exhausted && self.stamina >= self.max_stamina * 0.25 {
+            if self.exhausted && self.stamina > 0. {
                 self.exhausted = false;
             }
         }
@@ -1434,7 +1479,7 @@ mod tests {
     #[test]
     fn contextual_light_attacks() {
         for (kind, cancel) in [
-            (AttackKind::RollingAttack, FAST_ROLL_CANCEL_FRAME),
+            (AttackKind::RollingAttack, 30),
             (AttackKind::BackstepAttack, BACKSTEP_CANCEL_FRAME),
             (AttackKind::RunningAttack, 1),
         ] {
@@ -1758,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn tap_routes_on_release_after_deadzone_and_locks_the_full_dodge() {
+    fn tap_routes_on_release_and_locks_movement_until_recovery() {
         for moving in [false, true] {
             let (world, mut player) = grounded_player();
             for _ in 0..14 {
@@ -1770,7 +1815,7 @@ mod tests {
                     },
                 );
             }
-            let frames = if moving { 92 } else { 70 };
+            let frames = if moving { FAST_ROLL_CANCEL_FRAME } else { 70 };
             let mut invulnerable = 0;
             for frame in 0..frames {
                 let stick = if frame > 0 {
@@ -1806,8 +1851,15 @@ mod tests {
                 );
                 invulnerable += u32::from(player.state_machine.is_invulnerable());
             }
-            assert_eq!(player.state_machine.state(), ActionState::Idle);
             if moving {
+                player.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        move_stick: Vec2::Y,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(player.gait, LocomotionGait::Jog);
                 assert!(player.position.x > 2.);
             } else {
                 assert!(player.position.z < -1.);
@@ -2011,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_lengths_override_defaults_and_held_movement_cannot_cancel_playback() {
+    fn resolved_lengths_override_defaults_without_movement_cancel() {
         for (gait, frames) in [
             (LocomotionGait::Roll, 96),
             (LocomotionGait::Backstep, 73),
@@ -2034,7 +2086,11 @@ mod tests {
                 player.step_frame(
                     &world,
                     &LocomotionInput {
-                        move_stick: Vec2::X,
+                        move_stick: if gait == LocomotionGait::Roll {
+                            Vec2::ZERO
+                        } else {
+                            Vec2::X
+                        },
                         ..Default::default()
                     },
                 );
@@ -2161,7 +2217,7 @@ mod tests {
             Err(StateTransitionError::ActionLocked)
         );
 
-        // Advance to frame 64 (cancel window open)
+        // Advance to recovery (cancel window open)
         for _ in 30..FAST_ROLL_CANCEL_FRAME {
             sm.tick_frame();
         }
@@ -2188,6 +2244,103 @@ mod tests {
     }
 
     #[test]
+    fn roll_attack_windows_follow_the_c0001_tracks() {
+        for (tier, light, strong) in [(RollTier::Fast, 30, 54), (RollTier::Fat, 52, 68)] {
+            for (heavy, start) in [(false, light), (true, strong)] {
+                let (world, mut player) = flat_jump_world();
+                player.equip_load.roll_tier = tier;
+                player.try_roll(Vec3::Z).unwrap();
+                for frame in 0..=start {
+                    player.step_frame(
+                        &world,
+                        &LocomotionInput {
+                            attack_pressed: !heavy && frame == start - 10,
+                            heavy_attack_pressed: heavy && frame == start - 10,
+                            move_stick: Vec2::Y,
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(player.gait == LocomotionGait::Attack, frame == start);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_dodges_chain_on_first_recovery_tick() {
+        for (weight, clip, cancel, total) in [(33.24, 593, 48, 92), (33.25, 592, 60, 108)] {
+            let (world, mut player) = flat_jump_world();
+            player.equip_load = compute_equip_load_state(6, weight, &[], 0.);
+            assert_eq!(player.equip_load.roll_tier.clip_id(), Some(clip));
+            player.try_roll(Vec3::Z).unwrap();
+            for frame in 0..=cancel {
+                player.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        move_stick: Vec2::X,
+                        dodge_down: (cancel - 12..cancel - 8).contains(&frame),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    matches!(player.playback_state,ActionState::Roll{frame:f,total_frames,..} if f==frame%cancel && total_frames==total)
+                );
+            }
+            assert_eq!(player.stamina, 40.);
+            assert_eq!(player.action_direction, Vec3::X);
+        }
+    }
+
+    #[test]
+    fn recovery_observes_load_guard_delay_and_debt() {
+        let (world, mut p) = flat_jump_world();
+        let recover = |weight, block| {
+            let mut player = p.clone();
+            player.equip_load = compute_equip_load_state(22, weight, &[], 0.);
+            player.spend_stamina(50.).unwrap();
+            let input = LocomotionInput {
+                block,
+                ..Default::default()
+            };
+            for _ in 0..STAMINA_REGEN_DELAY_FRAMES {
+                player.step_frame(&world, &input);
+            }
+            assert_eq!(player.stamina, 50.);
+            for _ in 0..60 {
+                player.step_frame(&world, &input);
+            }
+            player.stamina - 50.
+        };
+        let light = recover(32.6, false);
+        assert!(recover(68.5, false) < light * 0.6);
+        assert!((recover(32.6, true) - 0.2 * light).abs() < 0.001);
+        p.stamina = 10.;
+        p.try_roll(Vec3::Z).unwrap();
+        for _ in 0..FAST_ROLL_TOTAL_FRAMES {
+            p.step_frame(&world, &Default::default());
+        }
+        assert_eq!(p.stamina, -20.);
+        assert!(p.stamina_delay_frames > 0);
+        assert_eq!(
+            p.try_roll(Vec3::Z),
+            Err(StateTransitionError::InsufficientStamina)
+        );
+        assert_eq!(
+            p.try_attack(),
+            Err(StateTransitionError::InsufficientStamina)
+        );
+        for _ in 0..240 {
+            p.step_frame(&world, &Default::default());
+            if p.stamina > 0. {
+                break;
+            }
+            assert!(p.exhausted);
+        }
+        p.try_attack().unwrap();
+        assert!(p.stamina < 0.);
+    }
+
+    #[test]
     fn load_boundaries_and_overweight_sprint() {
         let (world, mut p) = grounded_player();
         let load = |weight| compute_equip_load_state(6, weight, &[], 0.);
@@ -2200,6 +2353,7 @@ mod tests {
             assert_eq!(load(weight).roll_tier, RollTier::Fat);
         }
         p.equip_load = load(47.51);
+        assert_eq!(p.equip_load.roll_tier.clip_id(), None);
         assert_eq!(
             p.try_roll(Vec3::Z),
             Err(StateTransitionError::EquipLoadBlocked)

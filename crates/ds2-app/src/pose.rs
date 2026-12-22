@@ -74,9 +74,10 @@ impl PoseBlender {
         &mut self,
         held: bool,
         locomotion: bool,
+        both: bool,
         names: &[String],
         base: &mut [LocalPose],
-        sample: impl FnOnce(f32) -> Vec<LocalPose>,
+        sample: impl FnOnce(f32, &[LocalPose]) -> Vec<LocalPose>,
     ) {
         if !locomotion {
             self.guard = GuardPhase::Down;
@@ -87,9 +88,27 @@ impl PoseBlender {
             return;
         }
         let weight = (frame as f32 / 5.).min(1.);
-        for ((bone, raised), name) in base.iter_mut().zip(sample(frame as f32 / 60.)).zip(names) {
+        Self::upper_body(names, base, sample(frame as f32 / 60., base), both, weight);
+    }
+
+    pub(crate) fn upper_body(
+        names: &[String],
+        base: &mut [LocalPose],
+        pose: Vec<LocalPose>,
+        both: bool,
+        weight: f32,
+    ) {
+        for ((bone, raised), name) in base.iter_mut().zip(pose).zip(names) {
             let mask = match name.as_str() {
-                "Spine" | "Spine1" => 0.55,
+                "Spine" | "Spine1" => {
+                    if both {
+                        1.
+                    } else {
+                        0.55
+                    }
+                }
+                "R_Clavicle" | "R_UpperArm" | "R_Forearm" | "R_Hand" | "R_Weapon" if both => 1.,
+                n if both && n.starts_with("R_Finger") => 1.,
                 "L_Clavicle" | "L_UpperArm" | "L_Forearm" | "L_Hand" | "L_Weapon" => 1.,
                 n if n.starts_with("L_Finger") => 1.,
                 _ => continue,
@@ -249,7 +268,7 @@ fn guard_reverses_without_replacing_gait() {
     let names = ["Spine", "L_Hand", "L_Thigh", "R_Hand"].map(String::from);
     for tick in 0..=42 {
         let mut pose = [LocalPose::at(Vec3::ZERO); 4];
-        b.guard_layer(tick < 22, true, &names, &mut pose, |t| {
+        b.guard_layer(tick < 22, true, false, &names, &mut pose, |t, _| {
             vec![LocalPose::at(Vec3::X * t); 4]
         });
         assert_eq!(pose[2..], [LocalPose::at(Vec3::ZERO); 2]);
@@ -263,6 +282,28 @@ fn guard_reverses_without_replacing_gait() {
             22 => assert_eq!(b.guard, GuardPhase::GuardEnd(19)),
             42 => assert_eq!(b.guard, GuardPhase::Down),
             _ => {}
+        }
+    }
+}
+
+#[test]
+fn two_hand_stance_and_guard_preserve_the_gait() {
+    use glam::Vec3;
+    let names = ["L_Hand", "R_Hand", "R_Thigh"].map(String::from);
+    let mut blender = PoseBlender::default();
+    for tick in 0..44 {
+        let mut pose = [LocalPose::at(Vec3::ZERO); 3];
+        PoseBlender::upper_body(&names, &mut pose, vec![LocalPose::at(Vec3::X); 3], true, 1.);
+        blender.guard_layer(tick < 22, true, true, &names, &mut pose, |_, _| {
+            vec![LocalPose::at(Vec3::Y); 3]
+        });
+        assert_eq!(pose[0], pose[1]);
+        assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));
+        if tick == 21 {
+            assert_eq!(pose[1], LocalPose::at(Vec3::Y));
+        }
+        if tick == 43 {
+            assert_eq!(pose[1], LocalPose::at(Vec3::X));
         }
     }
 }

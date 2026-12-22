@@ -28,8 +28,8 @@ pub const CLIP_ID_IDLE: i32 = 5;
 pub const CLIP_ID_WALK: i32 = 47;
 pub const CLIP_ID_JOG: i32 = 46;
 pub const CLIP_ID_SPRINT: i32 = 43;
-pub const CLIP_ID_FAST_ROLL: i32 = 593;
-pub const CLIP_ID_FAT_ROLL: i32 = 594;
+pub const CLIP_ID_FAST_ROLL: i32 = ds2_core::RollTier::Fast.clip_id().unwrap();
+pub const CLIP_ID_FAT_ROLL: i32 = ds2_core::RollTier::Fat.clip_id().unwrap();
 pub const CLIP_ID_BACKSTEP: i32 = 767;
 
 /// SotFS prologue starter equipment: **Imported Set** (`c0001` base rig).
@@ -454,7 +454,7 @@ impl LoadedPlayerAssets {
         let clips = &self.resolved_clips;
         ds2_core::physics::ActionClipFrames {
             fast_roll: frames(&clips.fast_roll),
-            fat_roll: frames(&clips.fat_roll).or_else(|| frames(&clips.fast_roll)),
+            fat_roll: frames(&clips.fat_roll),
             backstep: frames(&clips.backstep),
             landing: frames(&clips.landing),
             ..Default::default()
@@ -879,7 +879,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             let fallback = match role {
                 "JumpTakeoff" => "sprint or idle",
                 "Idle" | "Walk" | "Jog" | "Sprint" | "Backstep" | "FastRoll" => "bind pose",
-                "FatRoll" => "fast roll or bind pose",
+                "FatRoll" => "bind pose",
                 _ => "idle",
             };
             warn!(role, fallback, "no matching c0001 clip");
@@ -896,7 +896,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         jog: resolve_and_log("Jog", CLIP_ID_JOG, &["a00_04_0010", "a00_04_5010"]),
         sprint: resolve_and_log("Sprint", CLIP_ID_SPRINT, &["a00_05_0010", "a00_05_5010"]),
         fast_roll: resolve_and_log("FastRoll", CLIP_ID_FAST_ROLL, &["a00_12_0021"]),
-        fat_roll: resolve_and_log("FatRoll", CLIP_ID_FAT_ROLL, &["a00_12_0020", "a00_12_0021"]),
+        fat_roll: resolve_and_log("FatRoll", CLIP_ID_FAT_ROLL, &["a00_12_0030"]),
         backstep: resolve_and_log(
             "Backstep",
             CLIP_ID_BACKSTEP,

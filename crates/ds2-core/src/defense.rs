@@ -84,9 +84,13 @@ impl ShieldSpec {
             }
             if blocking && (free(state) || matches!(state, ActionState::GuardRecoil { .. })) {
                 let ratio = |v: f32| v.clamp(0., 100.) / 100.;
-                defender.stamina = (defender.stamina
-                    - base_stamina_damage.max(0.) * (1. - ratio(self.stability)))
-                .max(0.);
+                // A guard break can drain the remaining bar, but must not
+                // erase debt from the preceding swing or roll.
+                if defender.stamina > 0. {
+                    defender.stamina = (defender.stamina
+                        - base_stamina_damage.max(0.) * (1. - ratio(self.stability)))
+                    .max(0.);
+                }
                 let outcome = resolve_absorbed(
                     defender,
                     &DamagePacket {
@@ -272,12 +276,13 @@ mod tests {
             (1., 100., 475, 80.),
             (-1., 100., 400, 100.),
             (1., 19., 475, 0.),
+            (1., -8., 475, -8.),
         ] {
             let mut p = fighter();
             p.stamina = stamina;
             let result = spec.intercept(&mut p, &mut swing(), true, dot, packet(), 50.);
             assert_eq!((p.hp, p.stamina), (hp, left));
-            if left == 0. {
+            if left <= 0. {
                 assert!(matches!(result, ContactResult::GuardBroken(_)));
                 assert_eq!(p.fsm.state(), ActionState::GuardBroken { frame: 0 });
                 for _ in 0..100 {

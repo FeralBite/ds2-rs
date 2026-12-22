@@ -285,18 +285,31 @@ impl LoadedPlayerAssets {
         let slot = &mut self.kit.loadout.rings[0];
         *slot = slot.is_none().then_some(self.kit.ring);
     }
+    /// Keep the two-handed grip facing the authored direction even when
+    /// the pelvis twists underneath it during the dash and strafe cycles.
+    pub(crate) fn upper_pose(
+        &self,
+        key: Option<&str>,
+        time: f32,
+        looping: bool,
+        base: &[LocalPose],
+    ) -> Vec<LocalPose> {
+        let mut pose = self.sample_pose(key, time, looping);
+        if self.kit.loadout.stance_clip().is_some()
+            && let Some(rig) = &self.rig
+            && let Some(i) = rig.bone_names.iter().position(|n| n == "Spine")
+            && let Ok(parent) = usize::try_from(rig.parent_indices[i])
+            && let (Some(gait), Some(layer)) = (rig.world(base), rig.world(&pose))
+        {
+            let spine = gait[parent].inverse() * layer[i];
+            pose[i].rotation = glam::Quat::from_mat4(&spine).normalize();
+        }
+        pose
+    }
+
     pub(crate) fn guard_clip(&self) -> Option<&str> {
         let l = &self.kit.loadout;
-        let id = if !l.two_handed() {
-            972
-        } else {
-            match l.primary()?.motions[0][0] / 1_000_000 {
-                31 => 961,
-                44 => 959,
-                45 => 958,
-                _ => 962,
-            }
-        };
+        let (id, _) = l.guard_clips()?;
         self.clips_by_id.get(&id).map(String::as_str)
     }
 
@@ -307,30 +320,18 @@ impl LoadedPlayerAssets {
         self.shield = l.left[0]
             .filter(|_| !l.two_handed())
             .map(|w| self.kit.mesh(w));
-        let grip = |item: &Option<Mesh>, shield: bool| {
+        let grip = |item: &Option<Mesh>, weapon: Option<EquippedWeapon>, right| {
             item.as_ref()
                 .and_then(|(_, m)| m.socket_world_matrix(1, &m.compute_bind_pose_matrices()))
-                .map_or(Mat4::IDENTITY, |g| {
-                    if shield {
-                        Mat4::from_rotation_y(std::f32::consts::PI) * g.inverse()
-                    } else {
-                        dagger_grip(g)
+                .map_or(Mat4::IDENTITY, |g| match weapon {
+                    Some(w) if w.class == WeaponClass::Shield => {
+                        shield_grip(g, right, w.model == 1010)
                     }
+                    _ => dagger_grip(g),
                 })
         };
-        self.weapon_grip = grip(&self.right_weapon, primary.class == WeaponClass::Shield);
-        self.shield_grip = grip(&self.shield, l.guard().is_some());
-        // Two-handed left equipment uses the same two-hand grip as right equipment.
-        let idle = match (l.stance(), primary.class) {
-            (WeaponStance::Powerstance, _) => 101,
-            (WeaponStance::OneHanded, _) => 5,
-            (_, WeaponClass::Knife) => 94,
-            (_, WeaponClass::Shield) if primary.model == 1010 => 86,
-            (_, WeaponClass::Shield) => 85,
-            (_, WeaponClass::Greatsword) => 91,
-            _ => 92,
-        };
-        self.resolved_clips.idle = self.clips_by_id.get(&idle).cloned();
+        self.weapon_grip = grip(&self.right_weapon, Some(primary), true);
+        self.shield_grip = grip(&self.shield, l.left[0], false);
         use AttackKind::*;
         let resolve = |code: u32| {
             let prefix = format!(
@@ -428,7 +429,61 @@ fn retail_kit() {
         a.kit.loadout.defense_and_load().1.roll_tier,
         ds2_core::RollTier::Fast
     );
+    assert_eq!(a.action_clip_frames().fast_roll, Some(92));
+    assert_eq!(a.action_clip_frames().fat_roll, Some(108));
+    for (stance, guard) in [(85, 952), (86, 953)] {
+        if stance == 86 {
+            a.kit.loadout.cycle(true);
+            a.kit.loadout.cycle(true);
+        }
+        a.kit.loadout.toggle(true);
+        a.bind_gear();
+        assert!(a.shield.is_none());
+        assert_eq!(a.kit.loadout.stance_clip(), Some(stance));
+        assert_eq!(a.guard_clip(), Some(a.clips_by_id[&guard].as_str()));
+        let m = &a.right_weapon.as_ref().unwrap().1;
+        let handle = m
+            .socket_world_matrix(1, &m.compute_bind_pose_matrices())
+            .unwrap();
+        for id in [stance, guard] {
+            for gait in [5, 47, 46, 43, 70, 72, 71, 69, 55, 58, 57, 54] {
+                for t in [0., 0.2, 0.4, 0.6] {
+                    let mut pose = a.sample_pose(Some(&a.clips_by_id[&gait]), t, true);
+                    let layer = a.upper_pose(Some(&a.clips_by_id[&id]), 0.33, false, &pose);
+                    crate::pose::PoseBlender::upper_body(
+                        &a.rig.as_ref().unwrap().bone_names,
+                        &mut pose,
+                        layer,
+                        true,
+                        1.,
+                    );
+                    let socket = a.skin_pose(&pose).2.unwrap();
+                    let transform = socket * a.weapon_grip;
+                    let face = transform.transform_vector3(glam::Vec3::NEG_Z);
+                    assert!(face.z < -0.5, "stance {id} gait {gait} t={t} face={face:?}");
+                    assert!((transform * handle).w_axis.z < socket.w_axis.z);
+                }
+            }
+        }
+        a.kit.loadout.toggle(false);
+        a.bind_gear();
+        assert!(a.shield.is_some());
+    }
+    a.kit.loadout.cycle(true);
+    a.bind_gear();
     a.swap_armor();
+    let heavy = a.kit.loadout.defense_and_load().1;
+    assert_eq!((heavy.equipped_weight, heavy.max_equip_load), (68.5, 71.5));
+    a.kit.loadout.cycle_test_vitality();
+    assert!(a.kit.loadout.defense_and_load().1.load_percent > 100.);
+    a.kit.loadout.cycle_test_vitality();
+    assert!(a.kit.loadout.defense_and_load().1.load_percent >= 70.);
+    a.toggle_ring();
+    println!("ring {:?}", a.kit.loadout.defense_and_load().1);
+    assert!(a.kit.loadout.defense_and_load().1.load_percent < 70.);
+    a.toggle_ring();
+    a.kit.loadout.cycle_test_vitality();
+
     assert_eq!(
         a.kit.loadout.defense_and_load().1.roll_tier,
         ds2_core::RollTier::Fat
