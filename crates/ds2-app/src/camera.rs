@@ -51,6 +51,21 @@ impl Default for ThirdPersonCamera {
 }
 
 impl ThirdPersonCamera {
+    pub fn view_ray(&self) -> (Vec3, Vec3) {
+        (self.eye, (self.target - self.eye).normalize_or(Vec3::Z))
+    }
+
+    pub fn follow_lock(&mut self, foot: Vec3, chest: Vec3, world: &CollisionWorld, dt: f32) {
+        let delta = chest - (foot + self.target_offset);
+        let yaw = delta.x.atan2(delta.z) - self.yaw;
+        let blend = 1. - (-9. * dt.clamp(0., 0.1)).exp();
+        self.yaw += yaw.sin().atan2(yaw.cos()) * blend;
+        let pitch =
+            (0.22 - delta.y.atan2(delta.with_y(0.).length() + self.distance)).clamp(-0.35, 0.65);
+        self.pitch += (pitch - self.pitch) * blend;
+        self.update_from_player(foot, world, (0., 0.), Vec2::ZERO, dt);
+    }
+
     /// Updates orbit angles and resolves camera eye position against map collision.
     pub fn update_from_player(
         &mut self,
@@ -256,6 +271,23 @@ pub fn apply_radial_deadzone(raw: Vec2, deadzone: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_converges_without_snapping_and_frames_both_actors() {
+        let mut camera = ThirdPersonCamera::default();
+        let world = CollisionWorld::new();
+        let chest = Vec3::new(9., 1.2, 5.);
+        camera.follow_lock(Vec3::ZERO, chest, &world, 1. / 60.);
+        assert!(camera.yaw > 0. && camera.yaw < 0.25);
+        for _ in 0..60 {
+            camera.follow_lock(Vec3::ZERO, chest, &world, 1. / 60.);
+        }
+        let vp = camera.view_proj_matrix(16. / 9.);
+        for p in [Vec3::ZERO, Vec3::Y * 1.8, chest] {
+            let ndc = vp.project_point3(p);
+            assert!(ndc.x.abs() < 1. && ndc.y.abs() < 1. && (0.0..1.).contains(&ndc.z));
+        }
+    }
 
     #[test]
     fn both_cameras_project_across_majulas_sky_dome() {

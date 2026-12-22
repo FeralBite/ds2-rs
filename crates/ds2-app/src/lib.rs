@@ -173,6 +173,19 @@ pub fn render_headless_validation(
 
     let w = width.max(1);
     let h = height.max(1);
+    let cam = FreeCamera::majula_spawn().uniform(w as f32 / h as f32);
+    render_headless_frame(&renderer, &gpu_scene, &cam, w, h);
+    Ok(gpu_scene.model_count())
+}
+
+fn render_headless_frame(
+    renderer: &Renderer,
+    gpu_scene: &GpuScene,
+    cam: &ds2_render::CameraUniform,
+    w: u32,
+    h: u32,
+) {
+    let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let color_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("ds2-headless-color"),
         size: wgpu::Extent3d {
@@ -191,9 +204,7 @@ pub fn render_headless_validation(
     let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let (_depth_tex, depth_view) = create_depth_target(renderer.device(), w, h);
 
-    let cam = FreeCamera::majula_spawn().uniform(w as f32 / h as f32);
-    gpu_scene.render_to_views(&renderer, &color_view, &depth_view, &cam);
-    Ok(gpu_scene.model_count())
+    gpu_scene.render_to_views(renderer, &color_view, &depth_view, cam);
 }
 
 #[cfg(test)]

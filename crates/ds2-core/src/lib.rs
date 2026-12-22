@@ -3,6 +3,7 @@
 
 pub mod combat;
 pub mod equipment;
+pub mod melee;
 pub mod moveset;
 pub use moveset::{AttackKind, AttackStepSpec, MovesetSpec};
 pub mod physics;

@@ -1,5 +1,7 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
+mod encounter;
+use encounter::Encounter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,27 @@ fn action_sample<'a>(
     }?;
     let frame = state.current_frame();
     Some((name, frame as f32 * tick, (frame + 1) as f32 * tick))
+}
+
+/// Verified SideWalk and SideWalkJog clips in forward, back, left, right order.
+fn strafe_clip(assets: &LoadedPlayerAssets, stick: Vec2) -> Option<&str> {
+    let direction = if stick.x.abs() > stick.y.abs() {
+        if stick.x > 0. { 3 } else { 2 }
+    } else if stick.y > 0. {
+        0
+    } else {
+        1
+    };
+    let ids = if ds2_core::apply_sotfs_analog_deadzone(stick).length() >= 0.5 {
+        [55, 58, 57, 54]
+    } else {
+        [64, 60, 66, 62]
+    };
+    assets
+        .clips_by_id
+        .get(&ids[direction])
+        .map(String::as_str)
+        .or(assets.resolved_clips.walk.as_deref())
 }
 
 fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController) -> Option<Vec3> {
@@ -105,6 +128,10 @@ struct ViewerApp {
     third_person_camera: ThirdPersonCamera,
     camera_mode: CameraMode,
     player: PlayerCharacterController,
+    encounter: Encounter,
+    flick_held: bool,
+    palettes: Vec<Vec<Mat4>>,
+    weapon: Option<Mat4>,
     sim_accumulator: f32,
     active_loop_clip: Option<String>,
     blender: crate::pose::PoseBlender,
@@ -135,7 +162,8 @@ impl ViewerApp {
             }
         };
 
-        let collision_world = scene.build_collision_world();
+        let mut collision_world = scene.build_collision_world();
+        let encounter = Encounter::spawn(&scene, &mut collision_world);
         let equip_load = compute_equip_load_state(12, 22.0, &[], 0.0);
         let mut player = PlayerCharacterController::new(MAJULA_PLAYER_SPAWN, 100.0, equip_load);
         if let Some(assets) = &scene.player_assets {
@@ -152,6 +180,10 @@ impl ViewerApp {
             third_person_camera: ThirdPersonCamera::default(),
             camera_mode: CameraMode::FreeCam,
             player,
+            encounter,
+            flick_held: false,
+            palettes: vec![],
+            weapon: None,
             sim_accumulator: 0.0,
             active_loop_clip: None,
             blender: Default::default(),
@@ -185,15 +217,24 @@ impl ViewerApp {
         }
     }
 
+    fn select(&mut self, direction: i8) {
+        if self.camera_mode == CameraMode::ThirdPerson {
+            self.encounter
+                .select(self.player.position, &self.third_person_camera, direction);
+        }
+    }
+
     fn poll_gamepad(&mut self) {
         let Some(gilrs) = &mut self.gilrs else {
             return;
         };
+        let mut toggle = false;
         while let Some(event) = gilrs.next_event() {
             if self.camera_mode == CameraMode::ThirdPerson
                 && let EventType::ButtonPressed(button, _) = event.event
             {
                 match button {
+                    Button::RightThumb => toggle = true,
                     Button::East => self.queued.dodge_pressed = true,
                     Button::LeftThumb => self.queued.jump_pressed = true,
                     Button::RightTrigger => self.queued.attack_pressed = true,
@@ -232,10 +273,211 @@ impl ViewerApp {
             }
         }
 
+        if toggle {
+            self.select(0);
+        }
+        if look_x.abs() < 0.35 {
+            self.flick_held = false;
+        }
+        if !self.flick_held && look_x.abs() > 0.8 {
+            self.flick_held = true;
+            self.select(if look_x > 0. { 1 } else { -1 });
+        }
         self.gamepad_east_held = east_held;
         self.input.analog_move = Vec2::new(move_x.clamp(-1.0, 1.0), move_y.clamp(-1.0, 1.0));
         self.input.analog_look = Vec2::new(look_x.clamp(-1.0, 1.0), look_y.clamp(-1.0, 1.0));
         self.input.analog_vertical = vert.clamp(-1.0, 1.0);
+    }
+
+    fn update_player_pose(&mut self, stick: Vec2) {
+        let dt = FIXED_DT_60HZ;
+        if let Some(assets) = &self.scene.player_assets {
+            let (_wb, palettes, right_sock) = if self.t_pose_enabled {
+                assets.evaluate_t_pose()
+            } else {
+                let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
+                    state @ (ActionState::Roll { .. }
+                    | ActionState::Backstep { .. }
+                    | ActionState::Attack { .. }) => {
+                        self.active_loop_clip = None;
+                        action_sample(&assets.resolved_clips, &self.player, state)
+                            .map(|(key, t, end)| {
+                                (
+                                    Some(key),
+                                    if matches!(state, ActionState::Attack { .. }) {
+                                        end
+                                    } else {
+                                        t
+                                    },
+                                    false,
+                                )
+                            })
+                            .unwrap_or((assets.resolved_clips.idle.as_deref(), 0., false))
+                    }
+                    ActionState::Jump { .. } => {
+                        self.active_loop_clip = None;
+                        let clips = &assets.resolved_clips;
+                        let key = match self.player.jump_phase {
+                            JumpPhase::Takeoff => clips.jump.as_ref().or(clips.sprint.as_ref()),
+                            JumpPhase::Fall => clips.fall.as_ref(),
+                            JumpPhase::Land => clips.landing.as_ref(),
+                        };
+                        (
+                            key.or(clips.idle.as_ref()).map(String::as_str),
+                            self.player.phase_frame as f32 * FIXED_DT_60HZ,
+                            self.player.jump_phase == JumpPhase::Fall,
+                        )
+                    }
+                    _ if matches!(
+                        self.player.gait,
+                        LocomotionGait::WalkTurn180 | LocomotionGait::JogTurn180
+                    ) =>
+                    {
+                        self.active_loop_clip = None;
+                        let clips = &assets.resolved_clips;
+                        let key = if self.player.gait == LocomotionGait::WalkTurn180 {
+                            &clips.walk_turn
+                        } else {
+                            &clips.jog_turn
+                        };
+                        (
+                            key.as_deref().or(clips.idle.as_deref()),
+                            self.player.pivot_frame.saturating_sub(1) as f32 * FIXED_DT_60HZ,
+                            false,
+                        )
+                    }
+                    _ => {
+                        let loop_clip = match self.player.gait {
+                            LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
+                            LocomotionGait::Strafe => strafe_clip(assets, stick),
+                            LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
+                            LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
+                            LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
+                            _ => assets.resolved_clips.idle.as_deref(),
+                        };
+                        if self.active_loop_clip.as_deref() != loop_clip {
+                            self.active_loop_clip = loop_clip.map(str::to_owned);
+                            self.loop_anim_time_sec = 0.0;
+                        } else {
+                            self.loop_anim_time_sec += dt;
+                        }
+                        (loop_clip, self.loop_anim_time_sec, true)
+                    }
+                };
+                let target = assets.sample_pose(clip_name, sample_time_sec, looping);
+                let kind = if looping {
+                    PoseKind::Loop
+                } else if matches!(self.player.playback_state, ActionState::Attack { .. }) {
+                    PoseKind::Attack
+                } else {
+                    PoseKind::Action
+                };
+                let pose = self
+                    .blender
+                    .update(clip_name, kind, sample_time_sec, dt, target);
+                assets.skin_pose(pose)
+            };
+
+            self.palettes = palettes;
+            self.weapon = right_sock
+                .map(|socket| compose_attached_weapon_matrix(self.player.world_matrix(), socket));
+        }
+    }
+
+    fn tick(&mut self, move_vec: Vec2) {
+        if self.encounter.hitstop > 0 {
+            self.encounter.hitstop -= 1;
+            return;
+        }
+        let lock = self.encounter.locked();
+        let yaw = lock
+            .map(|p| {
+                let delta = p - self.player.position;
+                delta.x.atan2(delta.z)
+            })
+            .unwrap_or(self.third_person_camera.yaw);
+        let input = LocomotionInput {
+            move_stick: move_vec,
+            camera_yaw: yaw,
+            strafe: lock.is_some(),
+            dodge_down: self.space_held || self.gamepad_east_held,
+            ..std::mem::take(&mut self.queued)
+        };
+        let previous = self.weapon;
+        self.player
+            .step_with_motion(&self.collision_world, &input, |player| {
+                action_motion(self.scene.player_assets.as_ref()?, player)
+            });
+        self.update_player_pose(move_vec);
+        if let Some(assets) = &self.scene.enemy_assets {
+            // playback_state identifies the interval just integrated. The FSM has already advanced.
+            let weapon = match self.player.playback_state {
+                ActionState::Attack {
+                    frame,
+                    startup,
+                    active,
+                    ..
+                } if !self.t_pose_enabled && (startup..startup + active).contains(&frame) => {
+                    previous.zip(self.weapon).map(|(a, b)| [a, b])
+                }
+                _ => None,
+            };
+            self.encounter
+                .tick(&mut self.collision_world, assets, &self.player, weapon);
+        }
+    }
+
+    fn upload_actors(&self, renderer: &Renderer, gpu_scene: &mut GpuScene) -> anyhow::Result<()> {
+        if let Some(assets) = &self.scene.player_assets {
+            let (_wb, palettes, right_sock) = if self.t_pose_enabled {
+                assets.evaluate_t_pose()
+            } else {
+                let idle_clip = assets.resolved_clips.idle.as_deref();
+                assets.evaluate_pose_mode(idle_clip, 0.0, true)
+            };
+            let char_world = self.player.world_matrix();
+            let skinned_inputs: Vec<SkinnedMeshInput<'_>> = assets
+                .parts
+                .iter()
+                .zip(palettes.iter())
+                .map(|((name, flver), mats)| SkinnedMeshInput {
+                    name,
+                    flver,
+                    skin_matrices: mats,
+                })
+                .collect();
+            let mut attached_inputs = Vec::new();
+            if let Some((wp_name, wp_flver)) = &assets.right_weapon {
+                attached_inputs.push(AttachedItemInput {
+                    name: wp_name,
+                    flver: wp_flver,
+                    world_matrix: compose_attached_weapon_matrix(
+                        char_world,
+                        right_sock.unwrap_or(Mat4::IDENTITY),
+                    ),
+                });
+            }
+            gpu_scene.set_actor(
+                0,
+                renderer,
+                &assets.textures,
+                char_world,
+                &skinned_inputs,
+                &attached_inputs,
+            )?;
+        }
+
+        if let Some(assets) = &self.scene.enemy_assets {
+            for e in &self.encounter.enemies {
+                let part = SkinnedMeshInput {
+                    name: "c1000.flv",
+                    flver: &assets.mesh,
+                    skin_matrices: &e.palette,
+                };
+                gpu_scene.set_actor(e.id, renderer, &assets.textures, e.world(), &[part], &[])?;
+            }
+        }
+        Ok(())
     }
 
     fn render_frame(&mut self) {
@@ -265,27 +507,25 @@ impl ViewerApp {
                     move_vec.x -= 1.0;
                 }
                 while self.sim_accumulator >= FIXED_DT_60HZ {
-                    let dodge_down = self.space_held || self.gamepad_east_held;
-                    let loc_input = LocomotionInput {
-                        move_stick: move_vec,
-                        camera_yaw: self.third_person_camera.yaw,
-                        dodge_down,
-
-                        ..std::mem::take(&mut self.queued)
-                    };
-                    self.player
-                        .step_with_motion(&self.collision_world, &loc_input, |player| {
-                            action_motion(self.scene.player_assets.as_ref()?, player)
-                        });
+                    self.tick(move_vec);
                     self.sim_accumulator -= FIXED_DT_60HZ;
                 }
-                self.third_person_camera.update_from_player(
-                    self.player.foot_position(),
-                    &self.collision_world,
-                    self.input.mouse_delta,
-                    self.input.analog_look,
-                    dt,
-                );
+                if let Some(chest) = self.encounter.locked() {
+                    self.third_person_camera.follow_lock(
+                        self.player.foot_position(),
+                        chest,
+                        &self.collision_world,
+                        dt,
+                    );
+                } else {
+                    self.third_person_camera.update_from_player(
+                        self.player.foot_position(),
+                        &self.collision_world,
+                        self.input.mouse_delta,
+                        self.input.analog_look,
+                        dt,
+                    );
+                }
             }
         }
         self.input.mouse_delta = (0.0, 0.0);
@@ -293,106 +533,15 @@ impl ViewerApp {
         let (Some(renderer), Some(gpu_scene)) = (&mut self.renderer, &mut self.gpu_scene) else {
             return;
         };
-        if self.camera_mode == CameraMode::ThirdPerson {
-            let char_world = self.player.world_matrix();
-            if let Some(assets) = &self.scene.player_assets {
-                let (_wb, palettes, right_sock) = if self.t_pose_enabled {
-                    assets.evaluate_t_pose()
-                } else {
-                    let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
-                        state @ (ActionState::Roll { .. }
-                        | ActionState::Backstep { .. }
-                        | ActionState::Attack { .. }) => {
-                            self.active_loop_clip = None;
-                            action_sample(&assets.resolved_clips, &self.player, state)
-                                .map(|(key, t, _)| (Some(key), t, false))
-                                .unwrap_or((assets.resolved_clips.idle.as_deref(), 0., false))
-                        }
-                        ActionState::Jump { .. } => {
-                            self.active_loop_clip = None;
-                            let clips = &assets.resolved_clips;
-                            let key = match self.player.jump_phase {
-                                JumpPhase::Takeoff => clips.jump.as_ref().or(clips.sprint.as_ref()),
-                                JumpPhase::Fall => clips.fall.as_ref(),
-                                JumpPhase::Land => clips.landing.as_ref(),
-                            };
-                            (
-                                key.or(clips.idle.as_ref()).map(String::as_str),
-                                self.player.phase_frame as f32 * FIXED_DT_60HZ,
-                                self.player.jump_phase == JumpPhase::Fall,
-                            )
-                        }
-                        _ if matches!(
-                            self.player.gait,
-                            LocomotionGait::WalkTurn180 | LocomotionGait::JogTurn180
-                        ) =>
-                        {
-                            self.active_loop_clip = None;
-                            let clips = &assets.resolved_clips;
-                            let key = if self.player.gait == LocomotionGait::WalkTurn180 {
-                                &clips.walk_turn
-                            } else {
-                                &clips.jog_turn
-                            };
-                            (
-                                key.as_deref().or(clips.idle.as_deref()),
-                                self.player.pivot_frame.saturating_sub(1) as f32 * FIXED_DT_60HZ,
-                                false,
-                            )
-                        }
-                        _ => {
-                            let loop_clip = match self.player.gait {
-                                LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
-                                LocomotionGait::Walk | LocomotionGait::Strafe => {
-                                    assets.resolved_clips.walk.as_deref()
-                                }
-                                LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
-                                LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
-                                _ => assets.resolved_clips.idle.as_deref(),
-                            };
-                            if self.active_loop_clip.as_deref() != loop_clip {
-                                self.active_loop_clip = loop_clip.map(str::to_owned);
-                                self.loop_anim_time_sec = 0.0;
-                            } else {
-                                self.loop_anim_time_sec += dt.clamp(0.0, 0.1);
-                            }
-                            (loop_clip, self.loop_anim_time_sec, true)
-                        }
-                    };
-                    let target = assets.sample_pose(clip_name, sample_time_sec, looping);
-                    let kind = if looping {
-                        PoseKind::Loop
-                    } else if matches!(self.player.playback_state, ActionState::Attack { .. }) {
-                        PoseKind::Attack
-                    } else {
-                        PoseKind::Action
-                    };
-                    let pose = self.blender.update(
-                        clip_name,
-                        kind,
-                        sample_time_sec,
-                        dt.clamp(0., 0.1),
-                        target,
-                    );
-                    assets.skin_pose(pose)
-                };
-                let palette_refs: Vec<&[Mat4]> = palettes.iter().map(Vec::as_slice).collect();
-                let mut attached_worlds = Vec::new();
-                if assets.right_weapon.is_some() {
-                    attached_worlds.push(compose_attached_weapon_matrix(
-                        char_world,
-                        right_sock.unwrap_or(Mat4::IDENTITY),
-                    ));
-                }
-                gpu_scene.update_player_actor(
-                    renderer,
-                    char_world,
-                    &palette_refs,
-                    &attached_worlds,
-                );
-            } else {
-                gpu_scene.update_player_actor(renderer, char_world, &[], &[]);
-            }
+        if self.camera_mode == CameraMode::ThirdPerson && !self.palettes.is_empty() {
+            let palettes: Vec<_> = self.palettes.iter().map(Vec::as_slice).collect();
+            gpu_scene.update_actor(
+                0,
+                renderer,
+                self.player.world_matrix(),
+                &palettes,
+                self.weapon.as_slice(),
+            );
         }
         let (w, h) = renderer.surface_size().unwrap_or((1280, 720));
         let aspect = w as f32 / (h.max(1) as f32);
@@ -400,6 +549,7 @@ impl ViewerApp {
             CameraMode::FreeCam => self.camera.uniform(aspect),
             CameraMode::ThirdPerson => self.third_person_camera.uniform(aspect),
         };
+        self.encounter.draw(gpu_scene, renderer, &cam_uniform);
         if let Err(err) = gpu_scene.render_surface_frame(renderer, &cam_uniform) {
             warn!(%err, "surface frame render error");
         }
@@ -470,51 +620,16 @@ impl ApplicationHandler for ViewerApp {
         gpu_scene.set_debug_aabbs(&renderer, &debug_aabbs);
         gpu_scene.set_debug_wireframe_visible(self.collision_debug_enabled);
 
-        if let Some(assets) = &self.scene.player_assets {
-            let (_wb, palettes, right_sock) = if self.t_pose_enabled {
-                assets.evaluate_t_pose()
-            } else {
-                let idle_clip = assets.resolved_clips.idle.as_deref();
-                assets.evaluate_pose_mode(idle_clip, 0.0, true)
-            };
-            let char_world = self.player.world_matrix();
-            let skinned_inputs: Vec<SkinnedMeshInput<'_>> = assets
-                .parts
-                .iter()
-                .zip(palettes.iter())
-                .map(|((name, flver), mats)| SkinnedMeshInput {
-                    name,
-                    flver,
-                    skin_matrices: mats,
-                })
-                .collect();
-            let mut attached_inputs = Vec::new();
-            if let Some((wp_name, wp_flver)) = &assets.right_weapon {
-                attached_inputs.push(AttachedItemInput {
-                    name: wp_name,
-                    flver: wp_flver,
-                    world_matrix: compose_attached_weapon_matrix(
-                        char_world,
-                        right_sock.unwrap_or(Mat4::IDENTITY),
-                    ),
-                });
-            }
-            if let Err(err) = gpu_scene.set_player_actor(
-                &renderer,
-                &assets.textures,
-                char_world,
-                &skinned_inputs,
-                &attached_inputs,
-            ) {
-                warn!(%err, "failed to upload player actor meshes");
-            }
+        if let Err(error) = self.upload_actors(&renderer, &mut gpu_scene) {
+            self.fatal_error = Some(error);
+            event_loop.exit();
+            return;
         }
-
         info!(
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (Tab=camera, T=t-pose, F2=collider bounds, WASD+Shift+Space/Ctrl, Esc=release/exit)"
+            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, T=t-pose, F2=colliders, WASD+Shift+Space/Ctrl, Esc=release/exit)"
         );
 
         self.window = Some(window);
@@ -540,7 +655,17 @@ impl ApplicationHandler for ViewerApp {
                     renderer.resize(new_size.width, new_size.height);
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if y != 0. {
+                    self.select(if y > 0. { 1 } else { -1 });
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => match button {
+                MouseButton::Middle if state == ElementState::Pressed => self.select(0),
                 MouseButton::Left | MouseButton::Right
                     if self.camera_mode == CameraMode::ThirdPerson =>
                 {
@@ -606,8 +731,23 @@ impl ApplicationHandler for ViewerApp {
                             self.queued.jump_pressed = true;
                         }
                         KeyCode::KeyE => self.input.up = pressed,
+                        KeyCode::F5 if pressed && !event.repeat => {
+                            if let Some(assets) = &self.scene.enemy_assets {
+                                self.encounter.reset(&mut self.collision_world, assets);
+                            }
+                        }
+                        KeyCode::KeyQ if self.camera_mode == CameraMode::ThirdPerson => {
+                            if pressed && !event.repeat {
+                                self.select(0);
+                            }
+                        }
                         KeyCode::ControlLeft | KeyCode::KeyQ => self.input.down = pressed,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => self.input.sprint = pressed,
+                        KeyCode::Tab
+                            if pressed && !event.repeat && self.encounter.lock.0.is_some() =>
+                        {
+                            self.select(1)
+                        }
                         KeyCode::Tab if pressed && !event.repeat => {
                             self.player.reset_buttons();
                             self.queued = LocomotionInput::default();
