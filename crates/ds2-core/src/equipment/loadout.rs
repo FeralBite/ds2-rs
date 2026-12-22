@@ -93,15 +93,71 @@ pub struct PlayerLoadout {
     stance: WeaponStance,
 }
 impl PlayerLoadout {
+    /// Viewer test presets. At 68.5 units VIT 10 overloads the kit,
+    /// while VIT 40 lets the Royal Soldier's Ring cross the fast threshold.
+    pub fn cycle_test_vitality(&mut self) {
+        self.attrs.vitality = match self.attrs.vitality {
+            22 => 10,
+            10 => 40,
+            _ => 22,
+        };
+    }
+
+    /// c0001 uses shared gait cycles with a separate upper-body stance track.
+    pub fn stance_clip(&self) -> Option<i32> {
+        use WeaponClass::*;
+        Some(match (self.stance(), self.primary()?.class) {
+            (WeaponStance::OneHanded, _) => return None,
+            (WeaponStance::Powerstance, Greatsword) => 99,
+            (WeaponStance::Powerstance, _) => 101,
+            (_, Knife) => 94,
+            (_, StraightSword) => 92,
+            (_, Greatsword) => 91,
+            (_, Shield) if self.primary()?.model == 1010 => 86,
+            (_, Shield) => 85,
+        })
+    }
+
+    /// Raise (hold last sample, reverse on release) and light contact.
+    /// The 0020/0030 tracks are HitLight/HitHeavy, not loop/release.
+    pub fn guard_clips(&self) -> Option<(i32, i32)> {
+        self.guard()?;
+        Some(if !self.two_handed() {
+            if self.left[0]?.model == 1010 {
+                (973, 977)
+            } else {
+                (972, 976)
+            }
+        } else {
+            let w = self.primary()?;
+            match w.class {
+                WeaponClass::Shield if w.model == 1010 => (953, 959),
+                WeaponClass::Shield => (952, 958),
+                WeaponClass::Greatsword => (954, 961),
+                _ => (955, 962),
+            }
+        })
+    }
+
+    pub fn powerstance_shortfall(&self) -> (u32, u32) {
+        let mut required = (0, 0);
+        for w in [self.right[0], self.left[0]].into_iter().flatten() {
+            required.0 = required.0.max(w.spec.req_str.saturating_mul(3) / 2);
+            required.1 = required.1.max(w.spec.req_dex.saturating_mul(3) / 2);
+        }
+        (
+            required.0.saturating_sub(self.attrs.strength),
+            required.1.saturating_sub(self.attrs.dexterity),
+        )
+    }
+
     pub fn eligible(&self) -> bool {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
             return false;
         };
         r.class != WeaponClass::Shield
             && r.class == l.class
-            && [r, l]
-                .iter()
-                .all(|w| self.attrs.can_powerstance(w.spec.req_str, w.spec.req_dex))
+            && self.powerstance_shortfall() == (0, 0)
     }
     pub fn stance(&self) -> WeaponStance {
         match self.stance {
@@ -120,7 +176,7 @@ impl PlayerLoadout {
         } else {
             TwoHandedLeft
         };
-        self.stance = if self.stance() == target {
+        self.stance = if self.stance() == target || (!hold && self.stance() != OneHanded) {
             OneHanded
         } else {
             target
@@ -174,6 +230,34 @@ impl PlayerLoadout {
         let rings: Vec<_> = self.rings.iter().flatten().map(|(a, r)| (a, r)).collect();
         aggregate_armor_and_rings(&self.attrs, weight, &armor, &rings)
     }
+}
+
+/// Shield Dummy 1 has -Z toward the emblem. Dummy 21 uses +Z out.
+/// For Dummy 20 take the midpoint of the stance and raised guard forward
+/// directions expressed in the sword socket frame. Keep the grip rigid
+/// through bashes. The small shield has a different wrist twist.
+pub fn shield_grip(handle: glam::Mat4, right: bool, small: bool) -> glam::Mat4 {
+    use glam::{Mat4, Vec3};
+    let rotation = if right {
+        let (normal, down) = if small {
+            (Vec3::new(-0.68, 0.39, -0.13), Vec3::new(0.18, 0.82, -0.54))
+        } else {
+            (Vec3::new(-0.77, 0.28, 0.12), Vec3::new(-0.06, 0.96, 0.28))
+        };
+        let z = -normal.normalize();
+        let y = z.cross(down).normalize();
+        Mat4::from_cols(
+            y.cross(z).extend(0.),
+            y.extend(0.),
+            z.extend(0.),
+            glam::Vec4::W,
+        )
+    } else {
+        Mat4::from_rotation_y(std::f32::consts::PI)
+    };
+    rotation
+        * Mat4::from_translation(Vec3::NEG_Z * if right { 0.045 } else { 0.025 })
+        * handle.inverse()
 }
 
 #[cfg(test)]
@@ -242,6 +326,72 @@ mod tests {
         assert!(l.guard().is_some());
         l.toggle(true);
         assert_eq!(l.stance(), TwoHandedLeft);
+        assert_eq!(l.stance_clip(), Some(85));
+        assert_eq!(l.guard_clips(), Some((952, 958)));
+        l.toggle(false);
+        assert_eq!(l.stance(), OneHanded);
+        assert_eq!(l.guard_clips(), Some((972, 976)));
+        assert_eq!(l.stance_clip(), None);
+        l.toggle(false);
+        assert_eq!(l.guard_clips(), Some((955, 962)));
+        assert_eq!(l.stance_clip(), Some(92));
+        l.toggle(false);
+        assert_eq!(l.stance(), OneHanded);
+        l.left[0] = Some(sword);
+        l.toggle(true);
+        assert_eq!(l.stance_clip(), Some(101));
+        l.toggle(false);
+        assert_eq!(l.stance(), OneHanded);
+    }
+    #[test]
+    fn dagger_kit_and_load_presets() {
+        let mut l = PlayerLoadout::default();
+        l.attrs.strength = 20;
+        l.attrs.dexterity = 15;
+        l.attrs.vitality = 22;
+        let dagger = weapon(WeaponClass::Knife, 12.);
+        l.right[0] = Some(dagger);
+        l.left[0] = Some(dagger);
+        assert!(l.eligible());
+        l.toggle(false);
+        assert_eq!(l.stance_clip(), Some(94));
+        l.toggle(true);
+        assert_eq!(l.stance_clip(), Some(101));
+        let load = |l: &PlayerLoadout, weight| {
+            compute_equip_load_state(l.attrs.vitality, weight, &[], 0.)
+                .roll_tier
+                .clip_id()
+        };
+        assert_eq!(load(&l, 32.6), Some(593));
+        assert_eq!(load(&l, 68.5), Some(592));
+        l.cycle_test_vitality();
+        assert_eq!(load(&l, 68.5), None);
+        l.cycle_test_vitality();
+        assert_eq!(load(&l, 68.5), Some(592));
+        assert_eq!(
+            compute_equip_load_state(l.attrs.vitality, 68.7, &[1.1], 0.)
+                .roll_tier
+                .clip_id(),
+            Some(593)
+        );
+        l.cycle_test_vitality();
+        assert_eq!(l.attrs.vitality, 22);
+    }
+
+    #[test]
+    fn shield_faces_forward_in_sampled_socket_frames() {
+        use glam::{Mat4, Vec3};
+        for (right, small, forward) in [
+            (false, false, Vec3::new(0.017, -0.287, 0.958)),
+            (true, false, Vec3::new(-0.93, 0.05, -0.36)),
+            (true, false, Vec3::new(-0.608, 0.514, 0.605)),
+            (true, true, Vec3::new(-0.89, -0.10, -0.44)),
+            (true, true, Vec3::new(-0.461, 0.871, 0.171)),
+        ] {
+            let grip = shield_grip(Mat4::IDENTITY, right, small);
+            assert!(grip.transform_vector3(Vec3::NEG_Z).dot(forward) > 0.7);
+            assert!(grip.w_axis.truncate().dot(forward) > 0.02);
+        }
     }
     #[test]
     fn equipment_totals_follow_every_slot() {

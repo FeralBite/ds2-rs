@@ -185,6 +185,18 @@ pub enum RollTier {
     Encumbered,
 }
 
+impl RollTier {
+    /// c0001 NSA ids. ShortTired gives heavy loads a distinct recovery.
+    /// The 70% assignment is tuned, not encoded by the clip names.
+    pub const fn clip_id(self) -> Option<i32> {
+        match self {
+            Self::Fast => Some(593),
+            Self::Fat => Some(592),
+            _ => None,
+        }
+    }
+}
+
 /// Complete equip-load mobility and stamina recovery snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EquipLoadState {
