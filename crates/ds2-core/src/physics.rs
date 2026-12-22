@@ -1152,7 +1152,9 @@ impl PlayerCharacterController {
         if input.strafe
             && !matches!(
                 self.state_machine.state(),
-                ActionState::Critical { .. } | ActionState::Grab { .. } | ActionState::Parry { .. }
+                ActionState::Critical { .. }
+                    | ActionState::BackstabAttempt { .. }
+                    | ActionState::Parry { .. }
             )
             && matches!(self.gait, LocomotionGait::Idle | LocomotionGait::Strafe)
         {

@@ -49,7 +49,15 @@ fn action_sample<'a>(
 }
 
 /// Verified SideWalk and SideWalkJog clips in forward, back, left, right order.
-fn strafe_clip(assets: &LoadedPlayerAssets, stick: Vec2) -> Option<&str> {
+fn battle_clip(locked: bool, gait: LocomotionGait, stick: Vec2) -> Option<i32> {
+    if !locked {
+        return None;
+    }
+    match gait {
+        LocomotionGait::Idle => return Some(73),
+        LocomotionGait::Strafe => {}
+        _ => return None,
+    }
     let direction = if stick.x.abs() > stick.y.abs() {
         if stick.x > 0. { 3 } else { 2 }
     } else if stick.y > 0. {
@@ -60,13 +68,9 @@ fn strafe_clip(assets: &LoadedPlayerAssets, stick: Vec2) -> Option<&str> {
     let ids = if ds2_core::apply_sotfs_analog_deadzone(stick).length() >= 0.5 {
         [55, 58, 57, 54]
     } else {
-        [64, 60, 66, 62]
+        [70, 72, 71, 69]
     };
-    assets
-        .clips_by_id
-        .get(&ids[direction])
-        .map(String::as_str)
-        .or(assets.resolved_clips.walk.as_deref())
+    Some(ids[direction])
 }
 
 fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController) -> Option<Vec3> {
@@ -315,32 +319,18 @@ impl ViewerApp {
                     )
                 };
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
-                    ActionState::Parry {
-                        frame,
-                        startup,
-                        active,
-                        recovery,
-                    } => action(
-                        506,
-                        2. * frame as f32 / (startup + active + recovery).max(1) as f32,
-                    ),
-                    ActionState::GuardRecoil { frame } => action(977, frame as f32 * dt * 2.),
+                    ActionState::Parry { frame, .. } => action(505, frame as f32 * dt),
+                    ActionState::GuardRecoil { frame } => action(976, frame as f32 * dt),
                     ActionState::GuardBroken { frame } => action(658, frame as f32 * dt),
-                    ActionState::Grab { frame, .. } => action(459, frame as f32 * dt),
-                    ActionState::Critical {
-                        frame,
-                        kind,
-                        duration,
-                        ..
-                    } => {
+                    ActionState::BackstabAttempt { frame, .. } => action(365, frame as f32 * dt),
+                    ActionState::Critical { frame, kind, .. } => {
                         use ds2_core::defense::CriticalKind;
                         let id = match kind {
                             CriticalKind::Backstab => 459,
                             CriticalKind::Riposte if self.encounter.guard_riposte => 468,
                             CriticalKind::Riposte => 513,
                         };
-                        let start = kind.spec().confirm as f32 * dt;
-                        action(id, start + (4. - start) * frame as f32 / duration as f32)
+                        action(id, frame as f32 * dt)
                     }
                     ActionState::Stagger { remaining_frames } => {
                         self.active_loop_clip = None;
@@ -406,14 +396,19 @@ impl ViewerApp {
                         )
                     }
                     _ => {
-                        let loop_clip = match self.player.gait {
-                            LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
-                            LocomotionGait::Strafe => strafe_clip(assets, stick),
-                            LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
-                            LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
-                            LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
-                            _ => assets.resolved_clips.idle.as_deref(),
-                        };
+                        let loop_clip =
+                            battle_clip(self.encounter.locked().is_some(), self.player.gait, stick)
+                                .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
+                                .or(match self.player.gait {
+                                    LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
+                                    LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
+                                    LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
+                                    LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
+                                    LocomotionGait::Sprint => {
+                                        assets.resolved_clips.sprint.as_deref()
+                                    }
+                                    _ => assets.resolved_clips.idle.as_deref(),
+                                });
                         if self.active_loop_clip.as_deref() != loop_clip {
                             self.active_loop_clip = loop_clip.map(str::to_owned);
                             self.loop_anim_time_sec = 0.0;
@@ -427,27 +422,22 @@ impl ViewerApp {
                 if matches!(self.player.playback_state, ActionState::Parry { .. }) {
                     assets.mirror_parry(&mut target);
                 }
-                let guarding =
-                    self.encounter.blocking && ds2_core::defense::free(self.player.playback_state);
-                if guarding && let Some(rig) = &assets.rig {
-                    // Keep gait and right-hand weapon motion under the held guard.
-                    let guard = assets.sample_pose(
-                        assets.clips_by_id.get(&973).map(String::as_str),
-                        0.33,
-                        false,
+                if let Some(rig) = &assets.rig {
+                    self.blender.guard_layer(
+                        self.encounter.blocking,
+                        ds2_core::defense::free(self.player.playback_state),
+                        &rig.bone_names,
+                        &mut target,
+                        |time| {
+                            assets.sample_pose(
+                                assets.clips_by_id.get(&972).map(String::as_str),
+                                time,
+                                false,
+                            )
+                        },
                     );
-                    for ((local, raised), name) in target.iter_mut().zip(guard).zip(&rig.bone_names)
-                    {
-                        if name.starts_with("L_")
-                            && !["L_Thigh", "L_Calf", "L_Foot", "L_Toe0"].contains(&name.as_str())
-                        {
-                            *local = raised;
-                        }
-                    }
                 }
-                let kind = if guarding {
-                    PoseKind::Action
-                } else if looping {
+                let kind = if looping {
                     PoseKind::Loop
                 } else if matches!(self.player.playback_state, ActionState::Attack { .. }) {
                     PoseKind::Attack
@@ -469,7 +459,12 @@ impl ViewerApp {
                         .skeleton
                         .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &wb)
                 })
-                .map(|socket| compose_attached_weapon_matrix(self.player.world_matrix(), socket));
+                .map(|socket| {
+                    compose_attached_weapon_matrix(
+                        self.player.world_matrix(),
+                        socket * assets.shield_grip,
+                    )
+                });
             self.weapon = right_sock
                 .map(|socket| compose_attached_weapon_matrix(self.player.world_matrix(), socket));
         }
@@ -595,7 +590,10 @@ impl ViewerApp {
                 attached_inputs.push(AttachedItemInput {
                     name,
                     flver,
-                    world_matrix: compose_attached_weapon_matrix(char_world, socket),
+                    world_matrix: compose_attached_weapon_matrix(
+                        char_world,
+                        socket * assets.shield_grip,
+                    ),
                 });
             }
             gpu_scene.set_actor(
@@ -1057,5 +1055,22 @@ fn dagger_combos_use_distinct_roles_and_sample_authored_seconds() {
                 player.step_frame(&world, &input);
             }
         }
+    }
+}
+
+#[test]
+fn lock_selects_battle_stance_and_direction() {
+    use LocomotionGait::*;
+    assert_eq!(battle_clip(false, Idle, Vec2::ZERO), None);
+    assert_eq!(battle_clip(true, Idle, Vec2::ZERO), Some(73));
+    assert_eq!(battle_clip(true, Sprint, Vec2::Y), None);
+    for (stick, walk, jog) in [
+        (Vec2::Y, 70, 55),
+        (-Vec2::Y, 72, 58),
+        (-Vec2::X, 71, 57),
+        (Vec2::X, 69, 54),
+    ] {
+        assert_eq!(battle_clip(true, Strafe, stick * 0.4), Some(walk));
+        assert_eq!(battle_clip(true, Strafe, stick), Some(jog));
     }
 }

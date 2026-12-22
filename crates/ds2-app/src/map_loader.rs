@@ -165,6 +165,7 @@ pub struct LoadedPlayerAssets {
     pub parts: Vec<(String, Flver2)>,
     pub loaded_part_ids: Vec<(String, u32)>,
     pub shield: Option<(String, Flver2)>,
+    pub shield_grip: Mat4,
     pub right_weapon: Option<(String, Flver2)>,
     pub textures: HashMap<String, DdsImage>,
     pub clips: HashMap<String, NsaAnimationClip>,
@@ -504,7 +505,7 @@ impl LoadedPlayerAssets {
         rig.sample_pose(self.anim_to_rig.as_deref(), clip, seconds, looping)
     }
 
-    // The retail small-shield parry is authored for the right hand. Reflect
+    // The retail medium-shield parry is authored for the right hand. Reflect
     // model-space motion relative to bind so the rig keeps its local bone axes.
     pub fn mirror_parry(&self, pose: &mut [LocalPose]) {
         let Some(rig) = &self.rig else { return };
@@ -811,6 +812,14 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         anim_to_rig,
         parts,
         loaded_part_ids,
+        // Dummy 1 has +X up along the grip and +Z toward the wearer.
+        // Dummy 21 points outward, so reverse the handle normal about grip up.
+        shield_grip: shield
+            .as_ref()
+            .and_then(|(_, mesh)| mesh.socket_world_matrix(1, &mesh.compute_bind_pose_matrices()))
+            .map_or(Mat4::IDENTITY, |grip| {
+                Mat4::from_rotation_y(std::f32::consts::PI) * grip.inverse()
+            }),
         shield,
         right_weapon,
         textures,
