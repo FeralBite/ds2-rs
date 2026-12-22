@@ -52,6 +52,7 @@ struct VertexInput {
     @location(3) color: vec4<f32>,
     @location(11) bone_indices: vec4<u32>,
     @location(12) bone_weights: vec4<f32>,
+    @location(13) secondary_uv: vec2<f32>,
 };
 
 struct InstanceInput {
@@ -69,6 +70,7 @@ struct VertexOutput {
     @location(0) world_normal: vec3<f32>,
     @location(1) uv0: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) secondary_uv: vec2<f32>,
 };
 
 fn rotate_by(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -139,6 +141,7 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
     out.clip_position = camera.view_proj * world_pos;
     out.world_normal = normalize(normal_mat * skinned_normal);
     out.uv0 = vert.uv0;
+    out.secondary_uv = vert.secondary_uv;
     out.color = vert.color;
     return out;
 }
@@ -150,7 +153,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let vertex_alpha = clamp(in.color.a, 0.0, 1.0);
     var opacity = vertex_alpha;
     if (material.splat != 0u) {
-        let second = textureSample(diffuse_tex2, diffuse_sampler, in.uv0 * material.scale2);
+        let second = textureSample(diffuse_tex2, diffuse_sampler, in.secondary_uv * material.scale2);
         texel = mix(texel, second, vertex_alpha);
         opacity = 1.0;
     }
