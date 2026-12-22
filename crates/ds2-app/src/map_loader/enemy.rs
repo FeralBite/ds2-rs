@@ -17,6 +17,8 @@ pub struct EnemyAssets {
     pub backstab: NsaAnimationClip,
     pub riposte: NsaAnimationClip,
     pub guard_riposte: NsaAnimationClip,
+    pub face_up: NsaAnimationClip,
+    pub face_down: NsaAnimationClip,
     pub death: NsaAnimationClip,
     rig: MorphemeRig,
     skin: PartSkin,
@@ -101,6 +103,8 @@ impl EnemyAssets {
             backstab: clip(24, "CatchBackStabSlas")?,
             riposte: clip(35, "CatchParryBreakSl")?,
             guard_riposte: clip(27, "CatchGuardBreakSl")?,
+            face_up: clip(7, "DmgDownFaceUpEnd")?,
+            face_down: clip(8, "DmgDownFaceDownEn")?,
             death: clip(19, "DieNormalSlash_F")?,
             mesh,
             textures,
@@ -110,6 +114,12 @@ impl EnemyAssets {
             channels,
             chest,
         })
+    }
+    pub fn recovery(&self, kind: ds2_core::defense::CriticalKind) -> &NsaAnimationClip {
+        match kind {
+            ds2_core::defense::CriticalKind::Backstab => &self.face_down,
+            ds2_core::defense::CriticalKind::Riposte => &self.face_up,
+        }
     }
     pub fn sample(&self, clip: &NsaAnimationClip, time: f32, looping: bool) -> Vec<LocalPose> {
         self.rig

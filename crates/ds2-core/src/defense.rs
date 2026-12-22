@@ -131,6 +131,8 @@ pub struct CriticalSpec {
     pub multiplier: f32,
     pub iframes: u32,
 }
+// c0001 365, FistAttack1HandCatch_R_Hit. Peak extension at ticks 10–12.
+pub const GRAB_END: u32 = 16;
 impl CriticalKind {
     pub fn spec(self) -> CriticalSpec {
         let back = self == Self::Backstab;
@@ -138,7 +140,7 @@ impl CriticalKind {
             kind: self,
             reach: if back { 2. } else { 2.2 },
             cone_degrees: if back { 140. } else { 160. },
-            confirm: if back { 6 } else { 0 },
+            confirm: if back { 10 } else { 0 },
             duration: 240,
             impact: if back { 58 } else { 108 },
             multiplier: if back { 2.4 } else { 2.8 },
@@ -155,13 +157,15 @@ impl CriticalSpec {
         victim_yaw: f32,
         attacker_yaw: f32,
     ) -> bool {
-        if matches!(state, AiState::Dead | AiState::Victim(_))
-            || offset.y.abs()
-                > if self.kind == CriticalKind::Backstab {
-                    0.9
-                } else {
-                    1.0
-                }
+        if matches!(
+            state,
+            AiState::Dead | AiState::Victim(_) | AiState::GettingUp(..)
+        ) || offset.y.abs()
+            > if self.kind == CriticalKind::Backstab {
+                0.9
+            } else {
+                1.0
+            }
             || offset.with_y(0.).length() > self.reach
         {
             return false;
@@ -191,7 +195,7 @@ impl CriticalSpec {
         attacker_yaw: f32,
     ) -> bool {
         let confirming = self.kind == CriticalKind::Backstab
-            && matches!(player.state(), ActionState::BackstabAttempt { frame, confirm } if (confirm..=14).contains(&frame));
+            && matches!(player.state(), ActionState::BackstabAttempt { frame, confirm } if (confirm..=GRAB_END).contains(&frame));
         let follow_up = self.kind == CriticalKind::Riposte
             && matches!(player.state(), ActionState::Parry { .. });
         if !free(player.state()) && !confirming && !follow_up {
@@ -346,13 +350,37 @@ mod tests {
         assert!(!attacker.fsm.is_invulnerable());
     }
     #[test]
+    fn surviving_riposte_protects_until_standing() {
+        let spec = CriticalKind::Riposte.spec();
+        let mut ai = swing();
+        ai.state = AiState::Parried;
+        let mut player = CharacterStateMachine::new();
+        assert!(spec.try_start(&mut player, &mut ai, Vec3::Z, 0., std::f32::consts::PI));
+        let mut victim = fighter();
+        spec.strike(spec.impact, &mut victim, packet()).unwrap();
+        assert!(victim.hp > 0);
+        ai.finish_victim(120);
+        for _ in 0..120 {
+            assert!(ai.protected());
+            assert!(
+                !CriticalKind::Backstab
+                    .spec()
+                    .eligible(ai.state, -Vec3::Z, 0., 0.)
+            );
+            ai.tick(ActionState::Idle, 1., 1., 0.);
+        }
+        assert!(!ai.protected());
+        assert_eq!(ai.state, AiState::Chase);
+    }
+    #[test]
     fn backstab_rechecks_at_confirm_without_locking_early() {
         let spec = CriticalKind::Backstab.spec();
         for (offset, success) in [(-Vec3::Z, true), (-2.1 * Vec3::Z, false), (Vec3::X, false)] {
             let mut ai = swing();
             let mut player = CharacterStateMachine::new();
             assert!(spec.try_start(&mut player, &mut ai, -Vec3::Z, 0., 0.));
-            for _ in 0..9 {
+            for _ in 0..spec.confirm {
+                assert!(!spec.try_start(&mut player, &mut ai, -Vec3::Z, 0., 0.));
                 assert_eq!(ai.state, AiState::Attack);
                 assert!(!player.is_invulnerable());
                 player.tick_frame();
@@ -370,7 +398,7 @@ mod tests {
                     player.state(),
                     ActionState::BackstabAttempt { .. }
                 ));
-                for _ in 9..90 {
+                for _ in spec.confirm..90 {
                     player.tick_frame();
                 }
                 assert_eq!(player.state(), ActionState::Idle);

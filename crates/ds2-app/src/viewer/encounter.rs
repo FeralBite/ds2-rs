@@ -19,6 +19,7 @@ pub(super) struct Enemy {
     blender: crate::pose::PoseBlender,
     home: Vec3,
     ai: EnemyAiStateMachine,
+    recent_damage: u16,
     last_hit: Option<u64>,
     guard_riposte: bool,
     hand: [Vec3; 2],
@@ -31,12 +32,14 @@ pub(super) struct Enemy {
     pub palette: Vec<Mat4>,
     chest: Vec3,
 }
+const PLAYER_HP: i32 = 750;
+const ENEMY_HP: i32 = 420;
 fn player_fighter() -> Combatant {
-    Combatant::new(750, 100., DefenseProfile::default())
+    Combatant::new(PLAYER_HP, 100., DefenseProfile::default())
 }
 fn fighter() -> Combatant {
     Combatant::new(
-        420,
+        ENEMY_HP,
         100.,
         DefenseProfile {
             max_poise: 40.,
@@ -55,6 +58,7 @@ impl Enemy {
             blender: Default::default(),
             home: foot,
             ai: Default::default(),
+            recent_damage: 0,
             last_hit: None,
             guard_riposte: false,
             hand: [foot; 2],
@@ -213,6 +217,7 @@ impl Enemy {
                 PoseKind::Loop,
             ),
             GuardBroken => (&assets.stagger, seconds.min(0.35), PoseKind::Reaction),
+            GettingUp(kind, _) => (assets.recovery(kind), seconds, PoseKind::Action),
             Victim(kind) => {
                 let clip = match kind {
                     CriticalKind::Backstab => &assets.backstab,
@@ -305,9 +310,12 @@ impl Reach {
                 0.85,
                 0.75,
             ),
-            ActionState::BackstabAttempt { frame, confirm } => {
-                (false, (confirm..=14).contains(&frame), 1., 0.65)
-            }
+            ActionState::BackstabAttempt { frame, confirm } => (
+                false,
+                (confirm..=defense::GRAB_END).contains(&frame),
+                1.,
+                0.65,
+            ),
             _ => return None,
         };
         let center = foot + forward(yaw) * offset;
@@ -456,6 +464,7 @@ impl Encounter {
                 spec: e.ai.spec,
                 ..Default::default()
             };
+            e.recent_damage = 0;
             e.last_hit = None;
             e.guard_riposte = false;
             e.foot = e.home;
@@ -563,10 +572,10 @@ impl Encounter {
         if let Some(i) = self.paired {
             let e = &mut self.enemies[i];
             if let ActionState::BackstabAttempt { frame, confirm } = state
-                && (confirm..=14).contains(&frame)
+                && (confirm..=defense::GRAB_END).contains(&frame)
             {
-                if Reach::for_action(state, foot, player.facing_yaw)
-                    .is_some_and(|r| r.overlaps(e.hurt()))
+                self.reach = Reach::for_action(state, foot, player.facing_yaw);
+                if self.reach.is_some_and(|r| r.overlaps(e.hurt()))
                     && CriticalKind::Backstab.spec().try_start(
                         &mut player.state_machine,
                         &mut e.ai,
@@ -577,7 +586,7 @@ impl Encounter {
                 {
                     e.fighter.fsm = Default::default();
                     println!("[BACKSTAB] execute #{}", e.id);
-                } else if frame == 14 {
+                } else if frame == defense::GRAB_END {
                     println!(
                         "[BACKSTAB] missed #{} {:?} XZ={:.2}",
                         e.id,
@@ -623,7 +632,17 @@ impl Encounter {
         self.player.fsm = ds2_core::CharacterStateMachine::for_playback(player.playback_state);
         self.player.stamina = player.stamina;
         let foot = player.foot_position();
-        self.reach = Reach::for_action(player.playback_state, foot, player.facing_yaw);
+        // Keep the actual contact capsule visible on the first execution tick.
+        if !matches!(
+            player.playback_state,
+            ActionState::Critical {
+                kind: CriticalKind::Backstab,
+                frame: 0,
+                ..
+            }
+        ) {
+            self.reach = Reach::for_action(player.playback_state, foot, player.facing_yaw);
+        }
         let hurt = Sweep {
             start: player_hurt(previous_foot),
             end: player_hurt(foot),
@@ -632,6 +651,7 @@ impl Encounter {
         let mut contacts = Vec::new();
         for (index, e) in self.enemies.iter_mut().enumerate() {
             let start = e.hurt();
+            e.recent_damage = e.recent_damage.saturating_sub(1);
             e.fighter.tick_frame();
             if self.paired == Some(index)
                 && let ActionState::Critical {
@@ -640,6 +660,7 @@ impl Encounter {
                     duration,
                     ..
                 } = player.playback_state
+                && e.ai.state == AiState::Victim(kind)
                 && e.fighter.hp > 0
             {
                 e.ai.frame = frame;
@@ -649,6 +670,7 @@ impl Encounter {
                     &mut e.fighter,
                     DamagePacket::simple_physical(100., 0.),
                 ) {
+                    e.recent_damage = 180;
                     info!(?kind, ?hit, hp = e.fighter.hp, "critical hit");
                     self.hitstop = 4;
                     if e.fighter.hp == 0 {
@@ -656,9 +678,16 @@ impl Encounter {
                         e.ai.interrupt(true);
                     }
                 }
-                if frame + 1 >= duration && e.fighter.hp > 0 {
-                    e.ai.state = AiState::Chase;
-                    e.ai.frame = 0;
+                // Parry victim 35 ends a second before the player's execution.
+                let end = if kind == CriticalKind::Riposte && !e.guard_riposte {
+                    (assets.riposte.duration / FIXED_DT_60HZ).round() as u32
+                } else {
+                    duration
+                };
+                if frame + 1 >= end {
+                    e.ai.finish_victim(
+                        (assets.recovery(kind).duration / FIXED_DT_60HZ).round() as u32
+                    );
                 }
                 continue;
             }
@@ -714,6 +743,7 @@ impl Encounter {
                 }
             }
             if e.fighter.hp > 0
+                && !e.ai.protected()
                 && let Some(blade) = self.active
                 && let Some(hit) = blade.contact(Sweep {
                     start,
@@ -791,6 +821,7 @@ impl Encounter {
                 .hits
                 .strike(player.attack_instance_id, e.id, &mut e.fighter, &packet)
             {
+                e.recent_damage = 180;
                 let dead = e.fighter.hp == 0;
                 // Avoid stacking a long impact hold on the incoming stagger fade.
                 self.hitstop = self.hitstop.max(if poise_broken && !dead { 1 } else { 3 });
@@ -816,6 +847,49 @@ impl Encounter {
             }
         }
         self.lock.retain(player.position, &self.targets());
+    }
+    pub fn hud(&self, hud: &mut ds2_render::pipeline::Hud, player: &PlayerCharacterController) {
+        let crimson = [0.68, 0.016, 0.046, 1.];
+        let amber = [1., 0.54, 0.04, 1.];
+        let green = [0.02, 0.55, 0.21, 1.];
+        let mut bars = |x, hp, secondary, color: [f32; 4], thin: bool| {
+            hud.bar([x, 0.035, 0.236, 0.042], 1., [0.012, 0.009, 0.01, 0.82]);
+            hud.bar([x + 0.003, 0.04, 0.23, 0.016], hp, crimson);
+            let track = [x + 0.003, 0.061, 0.23, if thin { 0.006 } else { 0.011 }];
+            // Keep the warning visible even at zero stamina or poise.
+            hud.bar(track, 1., [color[0], color[1], color[2], 0.18]);
+            hud.bar(track, secondary, color);
+        };
+        let tired = player.exhausted
+            || player.stamina < 0.
+            || matches!(
+                player.state_machine.state(),
+                ActionState::GuardBroken { .. }
+            );
+        bars(
+            0.025,
+            self.player.hp as f32 / PLAYER_HP as f32,
+            player.stamina / player.max_stamina,
+            if tired { amber } else { green },
+            false,
+        );
+        if let Some(e) = self
+            .enemies
+            .iter()
+            .filter(|e| {
+                Some(e.id) == self.lock.0 || e.recent_damage > 0 || e.ai.state == AiState::Parried
+            })
+            .max_by_key(|e| (Some(e.id) == self.lock.0, e.recent_damage))
+        {
+            let parried = e.ai.state == AiState::Parried;
+            bars(
+                0.739,
+                e.fighter.hp as f32 / ENEMY_HP as f32,
+                e.fighter.poise / e.fighter.defense.max_poise,
+                if parried { [1., 0.95, 0.4, 1.] } else { amber },
+                true,
+            );
+        }
     }
     pub fn draw(
         &self,
@@ -892,6 +966,16 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     let (_, weapon) = player.right_weapon.as_ref().unwrap();
     let [base, tip] = blade_points(weapon).unwrap();
     assert!((base.y + 0.073956).abs() < 1e-4 && (tip.y + 0.38211).abs() < 1e-4);
+    for (id, time) in [(5, 0.), (73, 0.), (972, 0.32)] {
+        let (_, _, socket) =
+            player.skin_pose(&player.sample_pose(Some(&player.clips_by_id[&id]), time, false));
+        let matrix = compose_attached_weapon_matrix(
+            Mat4::from_rotation_y(std::f32::consts::PI),
+            socket.unwrap() * player.weapon_grip,
+        );
+        let blade = matrix.transform_point3(tip) - matrix.transform_point3(base);
+        assert!(blade.normalize().z > 0.75, "clip {id}: {blade:?}");
+    }
     let mut fallback = weapon.clone();
     fallback.dummies.clear();
     assert_eq!(
@@ -1262,6 +1346,17 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     }
     assert_eq!(app.encounter.enemies[0].fighter.hp, 151);
     assert!(app.player.state_machine.is_invulnerable());
+    for _ in 0..90 {
+        app.tick(Vec2::ZERO);
+    }
+    assert!(matches!(
+        app.encounter.enemies[0].ai.state,
+        AiState::GettingUp(CriticalKind::Riposte, 120)
+    ));
+    for _ in 0..110 {
+        app.tick(Vec2::ZERO);
+    }
+    assert!(!app.encounter.enemies[0].ai.protected());
     app.respawn();
     assert!(app.encounter.paired.is_none());
     assert!(
@@ -1286,7 +1381,7 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     }
     assert_eq!(app.encounter.enemies[0].ai.state, AiState::Idle);
     assert!(!app.player.state_machine.is_invulnerable());
-    for _ in 0..60 {
+    for _ in 0..70 {
         app.tick(Vec2::ZERO);
     }
     assert_eq!(app.encounter.enemies[0].ai.state, AiState::Dead);
@@ -1369,14 +1464,36 @@ fn moving_blocking_r1_prioritizes_riposte_and_rechecks_grab() {
                 ActionState::BackstabAttempt { frame: 0, .. }
             ));
             if whiff {
-                encounter.enemies[0].foot += Vec3::Z * 2.;
+                // Still eligible by cone and distance, but outside the grab capsule.
+                let e = &mut encounter.enemies[0];
+                e.foot = foot + Vec3::new(1.3, 0., 1.);
+                e.chest = e.foot + Vec3::Y;
+                assert!(CriticalKind::Backstab.spec().eligible(
+                    e.ai.state,
+                    foot - e.foot,
+                    e.yaw,
+                    player.facing_yaw
+                ));
             }
-            for _ in 0..15 {
+            for frame in 1..=defense::GRAB_END + 1 {
                 player.state_machine.tick_frame();
                 encounter.prepare(&mut player, &mut input);
+                if frame < 10 || whiff {
+                    assert!(matches!(
+                        player.state_machine.state(),
+                        ActionState::BackstabAttempt { .. }
+                    ));
+                    assert!(input.critical_position.is_none());
+                } else if frame == 10 {
+                    assert!(matches!(
+                        player.state_machine.state(),
+                        ActionState::Critical { frame: 0, .. }
+                    ));
+                    assert!(encounter.reach.unwrap().active);
+                }
             }
             if whiff {
-                for _ in 15..90 {
+                for _ in defense::GRAB_END + 1..90 {
                     player.state_machine.tick_frame();
                 }
                 assert_eq!(player.state_machine.state(), ActionState::Idle);

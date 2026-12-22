@@ -61,6 +61,7 @@ pub enum AiState {
     Parried,
     GuardBroken,
     Victim(crate::defense::CriticalKind),
+    GettingUp(crate::defense::CriticalKind, u32),
     Dead,
     Leash,
 }
@@ -73,6 +74,15 @@ pub struct EnemyAiStateMachine {
     pub running: bool,
 }
 impl EnemyAiStateMachine {
+    pub fn finish_victim(&mut self, ticks: u32) {
+        if let AiState::Victim(kind) = self.state {
+            self.state = AiState::GettingUp(kind, ticks);
+            self.frame = 0;
+        }
+    }
+    pub fn protected(&self) -> bool {
+        matches!(self.state, AiState::Victim(_) | AiState::GettingUp(..))
+    }
     pub fn interrupt(&mut self, dead: bool) {
         self.running = false;
         self.state = if dead {
@@ -101,7 +111,8 @@ impl EnemyAiStateMachine {
         let next = match self.state {
             Dead => Dead,
             _ if action == ActionState::Dead => Dead,
-            Victim(_) => self.state,
+            GettingUp(_, ticks) if self.frame >= ticks => Chase,
+            Victim(_) | GettingUp(..) => self.state,
             Parried | GuardBroken if self.frame >= 168 => Chase,
             Parried | GuardBroken => self.state,
             _ if matches!(action, ActionState::Stagger { .. }) => Staggered,
