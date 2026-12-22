@@ -38,6 +38,11 @@ fn vs_line(in: LineVertexInput) -> LineVertexOutput {
     return out;
 }
 
+@vertex
+fn vs_hud(in: LineVertexInput) -> LineVertexOutput {
+    return LineVertexOutput(vec4<f32>(in.position, 1.0), in.color);
+}
+
 @fragment
 fn fs_line(in: LineVertexOutput) -> @location(0) vec4<f32> {
     return in.color;
@@ -57,6 +62,46 @@ pub struct DebugAabbInput {
 struct DebugLineVertex {
     position: [f32; 3],
     color: [f32; 4],
+}
+
+/// Screen rectangles in normalized top-left coordinates.
+#[derive(Default)]
+pub struct Hud(Vec<DebugLineVertex>);
+impl Hud {
+    pub fn bar(&mut self, [x, y, w, h]: [f32; 4], fill: f32, color: [f32; 4]) {
+        let fill = fill.clamp(0., 1.);
+        if !fill.is_finite() || fill == 0. {
+            return;
+        }
+        let l = x * 2. - 1.;
+        let r = l + 2. * w * fill;
+        let t = 1. - 2. * y;
+        let b = t - 2. * h;
+        self.0.extend(
+            [[l, t], [l, b], [r, t], [r, t], [l, b], [r, b]].map(|[x, y]| DebugLineVertex {
+                position: [x, y, 0.],
+                color,
+            }),
+        );
+    }
+}
+
+#[test]
+fn hud_clamps_fill() {
+    for (ratio, count, right) in [
+        (-1., 0, 0.),
+        (0., 0, 0.),
+        (f32::NAN, 0, 0.),
+        (0.5, 6, 0.),
+        (1.5, 6, 1.),
+    ] {
+        let mut hud = Hud::default();
+        hud.bar([0., 0., 1., 1.], ratio, [1.; 4]);
+        assert_eq!(hud.0.len(), count);
+        if count > 0 {
+            assert_eq!(hud.0[5].position, [right, -1., 0.]);
+        }
+    }
 }
 
 impl DebugLineVertex {
@@ -457,6 +502,7 @@ pub struct ScenePipeline {
     pub pipeline_double_sided: wgpu::RenderPipeline,
     pub blended_culled: wgpu::RenderPipeline,
     pub blended_double_sided: wgpu::RenderPipeline,
+    hud_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     pub debug_line_pipeline: wgpu::RenderPipeline,
     pub camera_buffer: wgpu::Buffer,
@@ -633,18 +679,22 @@ impl ScenePipeline {
                 bind_group_layouts: &[Some(&global_layout)],
                 immediate_size: 0,
             });
-        let make_lines = |compare| {
+        let make_overlay = |depth: Option<wgpu::CompareFunction>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ds2-debug-line-pipeline"),
-                layout: Some(&debug_pipeline_layout),
+                label: Some("ds2-overlay-pipeline"),
+                layout: depth.map(|_| &debug_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &debug_shader,
-                    entry_point: Some("vs_line"),
+                    entry_point: Some(if depth.is_some() { "vs_line" } else { "vs_hud" }),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[Some(DebugLineVertex::layout())],
                 },
                 primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
+                    topology: if depth.is_some() {
+                        wgpu::PrimitiveTopology::LineList
+                    } else {
+                        wgpu::PrimitiveTopology::TriangleList
+                    },
                     strip_index_format: None,
                     front_face: wgpu::FrontFace::Ccw,
                     cull_mode: None,
@@ -652,7 +702,7 @@ impl ScenePipeline {
                     polygon_mode: wgpu::PolygonMode::Fill,
                     conservative: false,
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
+                depth_stencil: depth.map(|compare| wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(compare),
@@ -675,8 +725,9 @@ impl ScenePipeline {
             })
         };
 
-        let debug_line_pipeline = make_lines(wgpu::CompareFunction::LessEqual);
-        let overlay_pipeline = make_lines(wgpu::CompareFunction::Always);
+        let debug_line_pipeline = make_overlay(Some(wgpu::CompareFunction::LessEqual));
+        let overlay_pipeline = make_overlay(Some(wgpu::CompareFunction::Always));
+        let hud_pipeline = make_overlay(None);
         let camera_init = CameraUniform::from_matrix(Mat4::IDENTITY, glam::Vec3::ZERO);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ds2-camera-uniform"),
@@ -739,6 +790,7 @@ impl ScenePipeline {
             blended_double_sided,
             debug_line_pipeline,
             overlay_pipeline,
+            hud_pipeline,
             camera_buffer,
             lighting_buffer,
             global_bind_group,
@@ -814,6 +866,8 @@ pub struct GpuScene {
     actors: std::collections::BTreeMap<usize, GpuActor>,
     overlay: Option<wgpu::Buffer>,
     overlay_count: u32,
+    hud: Option<wgpu::Buffer>,
+    hud_count: u32,
     debug_line_buffer: Option<wgpu::Buffer>,
     debug_line_vertex_count: u32,
     debug_wireframe_visible: bool,
@@ -885,6 +939,8 @@ impl GpuScene {
             actors: Default::default(),
             overlay: None,
             overlay_count: 0,
+            hud: None,
+            hud_count: 0,
             debug_line_buffer: None,
             debug_line_vertex_count: 0,
             debug_wireframe_visible: false,
@@ -1180,17 +1236,29 @@ impl GpuScene {
             }
         }
         self.overlay_count = vertices.len() as u32;
+        Self::upload_overlay(renderer, &mut self.overlay, &vertices);
+    }
+
+    pub fn set_hud(&mut self, renderer: &Renderer, hud: &Hud) {
+        self.hud_count = hud.0.len() as u32;
+        Self::upload_overlay(renderer, &mut self.hud, &hud.0);
+    }
+
+    fn upload_overlay(
+        renderer: &Renderer,
+        buffer: &mut Option<wgpu::Buffer>,
+        vertices: &[DebugLineVertex],
+    ) {
         if vertices.is_empty() {
             return;
         }
-        let bytes = bytemuck::cast_slice(&vertices);
-        if self
-            .overlay
+        let bytes = bytemuck::cast_slice(vertices);
+        if buffer
             .as_ref()
             .is_none_or(|b| b.size() < bytes.len() as u64)
         {
-            self.overlay = Some(renderer.device().create_buffer(&wgpu::BufferDescriptor {
-                label: Some("combat lines"),
+            *buffer = Some(renderer.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("overlay vertices"),
                 size: bytes.len().next_power_of_two() as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -1198,7 +1266,7 @@ impl GpuScene {
         }
         renderer
             .queue()
-            .write_buffer(self.overlay.as_ref().unwrap(), 0, bytes);
+            .write_buffer(buffer.as_ref().unwrap(), 0, bytes);
     }
 
     /// Shows or hides the uploaded debug wireframe bounding boxes.
@@ -1351,6 +1419,26 @@ impl GpuScene {
             }
         }
 
+        if self.hud_count > 0
+            && let Some(buffer) = &self.hud
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ds2-hud"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline.hud_pipeline);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..self.hud_count, 0..1);
+        }
         renderer.queue().submit(Some(encoder.finish()));
     }
 

@@ -147,6 +147,7 @@ struct ViewerApp {
     space_held: bool,
     gamepad_east_held: bool,
     t_pose_enabled: bool,
+    show_hud: bool,
     collision_debug_enabled: bool,
     input: CameraInputState,
     cursor_grabbed: bool,
@@ -205,6 +206,7 @@ impl ViewerApp {
             space_held: false,
             gamepad_east_held: false,
             t_pose_enabled,
+            show_hud: true,
             collision_debug_enabled: false,
             input: CameraInputState::default(),
             cursor_grabbed: false,
@@ -465,8 +467,12 @@ impl ViewerApp {
                         socket * assets.shield_grip,
                     )
                 });
-            self.weapon = right_sock
-                .map(|socket| compose_attached_weapon_matrix(self.player.world_matrix(), socket));
+            self.weapon = right_sock.map(|socket| {
+                compose_attached_weapon_matrix(
+                    self.player.world_matrix(),
+                    socket * assets.weapon_grip,
+                )
+            });
         }
     }
 
@@ -578,7 +584,7 @@ impl ViewerApp {
                     flver: wp_flver,
                     world_matrix: compose_attached_weapon_matrix(
                         char_world,
-                        right_sock.unwrap_or(Mat4::IDENTITY),
+                        right_sock.unwrap_or(Mat4::IDENTITY) * assets.weapon_grip,
                     ),
                 });
             }
@@ -692,6 +698,11 @@ impl ViewerApp {
             CameraMode::FreeCam => self.camera.uniform(aspect),
             CameraMode::ThirdPerson => self.third_person_camera.uniform(aspect),
         };
+        let mut hud = ds2_render::pipeline::Hud::default();
+        if self.show_hud {
+            self.encounter.hud(&mut hud, &self.player);
+        }
+        gpu_scene.set_hud(renderer, &hud);
         self.encounter.draw(gpu_scene, renderer, &cam_uniform);
         if let Err(err) = gpu_scene.render_surface_frame(renderer, &cam_uniform) {
             warn!(%err, "surface frame render error");
@@ -776,7 +787,7 @@ impl ApplicationHandler for ViewerApp {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F2=colliders+navmesh, WASD+Shift+Space/Ctrl, Esc=release/exit)"
+            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (on), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, Esc=release/exit)"
         );
 
         self.window = Some(window);
@@ -869,6 +880,10 @@ impl ApplicationHandler for ViewerApp {
                                 t_pose = self.t_pose_enabled,
                                 "toggled T-pose bind-pose check"
                             );
+                        }
+                        KeyCode::F4 if pressed && !event.repeat => {
+                            self.show_hud = !self.show_hud;
+                            info!(visible = self.show_hud, "debug HUD");
                         }
                         KeyCode::F2 if pressed && !event.repeat => {
                             self.collision_debug_enabled = !self.collision_debug_enabled;

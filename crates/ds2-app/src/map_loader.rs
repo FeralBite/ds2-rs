@@ -165,6 +165,7 @@ pub struct LoadedPlayerAssets {
     pub parts: Vec<(String, Flver2)>,
     pub loaded_part_ids: Vec<(String, u32)>,
     pub shield: Option<(String, Flver2)>,
+    pub weapon_grip: Mat4,
     pub shield_grip: Mat4,
     pub right_weapon: Option<(String, Flver2)>,
     pub textures: HashMap<String, DdsImage>,
@@ -580,6 +581,32 @@ impl LoadedPlayerAssets {
     }
 }
 
+// Dummy 1 centers the fist. The blade runs down -Y (160 to 161).
+// Bias toward socket +Z to keep the point forward in battle stance 73.
+fn dagger_grip(handle: Mat4) -> Mat4 {
+    Mat4::from_rotation_x(-25_f32.to_radians()) * handle.inverse()
+}
+
+#[test]
+fn dagger_grip_keeps_hit_sockets_along_forward_blade() {
+    use glam::Vec3;
+    let handle = Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+    let world = Mat4::from_rotation_y(std::f32::consts::PI);
+    // Sampled Dummy 20 basis in WalkStay_Battle.
+    let socket = Mat4::from_cols(
+        Vec3::new(0.75, 0.66, -0.02).extend(0.),
+        Vec3::new(0.59, -0.66, 0.47).extend(0.),
+        Vec3::new(0.30, -0.37, -0.88).extend(0.),
+        Vec3::new(-0.28, 0.81, 0.25).extend(1.),
+    );
+    let weapon = ds2_render::compose_attached_weapon_matrix(world, socket * dagger_grip(handle));
+    let [base, tip] = [0.073956, 0.38211].map(|y| weapon.transform_point3(Vec3::NEG_Y * y));
+    assert!(weapon.w_axis.abs_diff_eq((world * socket).w_axis, 1e-5));
+    let axis = (tip - base).normalize();
+    assert!(axis.z > 0.78 && axis.x > 0.);
+    assert!(axis.abs_diff_eq(weapon.transform_vector3(Vec3::NEG_Y).normalize(), 1e-5));
+}
+
 /// Loads the player character skeleton (`c0001.bnd`), optional armor/weapon parts, and Morpheme
 /// animation clips (`morpheme4/chr/c0001.anibnd.dcx`) from `vfs`.
 pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlayerAssets> {
@@ -814,6 +841,10 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         loaded_part_ids,
         // Dummy 1 has +X up along the grip and +Z toward the wearer.
         // Dummy 21 points outward, so reverse the handle normal about grip up.
+        weapon_grip: right_weapon
+            .as_ref()
+            .and_then(|(_, mesh)| mesh.socket_world_matrix(1, &mesh.compute_bind_pose_matrices()))
+            .map_or(Mat4::IDENTITY, dagger_grip),
         shield_grip: shield
             .as_ref()
             .and_then(|(_, mesh)| mesh.socket_world_matrix(1, &mesh.compute_bind_pose_matrices()))

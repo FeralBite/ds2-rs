@@ -711,6 +711,9 @@ mod tests {
         );
         scene.set_debug_wireframe_visible(true);
         assert!(scene.debug_wireframe_visible());
+        let mut hud = pipeline::Hud::default();
+        hud.bar([0.1, 0.1, 0.5, 0.1], 0.5, [1., 0., 0., 0.8]);
+        scene.set_hud(&renderer, &hud);
         scene.render_to_views(&renderer, &color_view, &depth_view, &cam);
     }
 }
