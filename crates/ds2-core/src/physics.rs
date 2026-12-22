@@ -2,11 +2,13 @@
 
 use ds2_formats::HkxCollisionMesh;
 use glam::{Mat4, Quat, Vec2, Vec3};
-use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
+use rapier3d::control::{
+    CharacterAutostep, CharacterLength, EffectiveCharacterMovement, KinematicCharacterController,
+};
 use rapier3d::geometry::{ColliderBuilder, ColliderHandle, Ray, TriMeshFlags};
 use rapier3d::math::{Pose, Vector};
 use rapier3d::parry::shape::Capsule;
-use rapier3d::pipeline::PhysicsWorld;
+use rapier3d::pipeline::{PhysicsWorld, QueryFilter};
 
 use crate::state_machine::{ActionState, CharacterStateMachine, StateTransitionError};
 use crate::state_machine::{CancelFrames, Command};
@@ -116,6 +118,7 @@ pub struct CollisionWorldStats {
 /// Static map collision world backed by `rapier3d` with `enhanced-determinism`.
 pub struct CollisionWorld {
     world: PhysicsWorld,
+    opponents: Vec<ColliderHandle>,
     debug_aabbs: Vec<ColliderDebugAabb>,
     trimesh_count: usize,
     triangle_count: usize,
@@ -125,6 +128,36 @@ pub struct CollisionWorld {
 
 #[derive(Clone, Copy)]
 pub struct OpponentCollider(ColliderHandle);
+
+const ENEMY_RADIUS: f32 = 0.32;
+const ENEMY_CENTER: f32 = 0.62 + ENEMY_RADIUS;
+
+// Keep the tangential component. Resolve pre-existing penetration over several ticks.
+fn slide_past_actor(delta: Vec3, normal: Vec3, gap: f32) -> Vec3 {
+    let minimum = if gap < 0. {
+        (-gap * 0.25).min(0.04)
+    } else {
+        -gap
+    };
+    delta + normal * (minimum - delta.dot(normal)).max(0.)
+}
+
+fn terrain_controller() -> KinematicCharacterController {
+    KinematicCharacterController {
+        up: Vector::Y,
+        offset: CharacterLength::Absolute(0.02),
+        slide: true,
+        autostep: Some(CharacterAutostep {
+            max_height: CharacterLength::Absolute(AUTOSTEP_MAX_HEIGHT),
+            min_width: CharacterLength::Absolute(0.20),
+            include_dynamic_bodies: false,
+        }),
+        max_slope_climb_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
+        min_slope_slide_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
+        snap_to_ground: Some(CharacterLength::Absolute(GROUND_SNAP_DISTANCE)),
+        normal_nudge_factor: 1.0e-4,
+    }
+}
 
 impl Default for CollisionWorld {
     fn default() -> Self {
@@ -140,6 +173,7 @@ impl CollisionWorld {
         world.integration_parameters.dt = FIXED_DT_60HZ;
         Self {
             world,
+            opponents: Vec::new(),
             debug_aabbs: Vec::new(),
             trimesh_count: 0,
             triangle_count: 0,
@@ -298,42 +332,105 @@ impl CollisionWorld {
 
     /// Opponents use separate movement and damage volumes.
     pub fn add_opponent(&mut self, foot: Vec3) -> OpponentCollider {
-        let center = foot + Vec3::Y * 0.94;
-        OpponentCollider(
-            self.world.colliders.insert(
-                ColliderBuilder::capsule_y(0.62, 0.32)
-                    .translation(Vector::from_array(center.to_array()))
-                    .build(),
-            ),
-        )
+        let center = foot + Vec3::Y * ENEMY_CENTER;
+        let handle = self.world.colliders.insert(
+            ColliderBuilder::capsule_y(0.62, ENEMY_RADIUS)
+                .translation(Vector::from_array(center.to_array()))
+                .build(),
+        );
+        self.opponents.push(handle);
+        OpponentCollider(handle)
     }
 
     pub fn place_opponent(&mut self, handle: OpponentCollider, foot: Vec3) {
-        self.world.colliders[handle.0]
-            .set_translation(Vector::from_array((foot + Vec3::Y * 0.94).to_array()));
+        self.world.colliders[handle.0].set_translation(Vector::from_array(
+            (foot + Vec3::Y * ENEMY_CENTER).to_array(),
+        ));
     }
 
-    /// Sweep against the level and other opponents, refusing unsupported steps.
-    pub fn move_opponent(&mut self, handle: OpponentCollider, foot: Vec3, delta: Vec3) -> Vec3 {
-        use rapier3d::pipeline::QueryFilter;
+    // Read current transforms directly: the BVH only refreshes after all actors move.
+    fn actor_motion(
+        &self,
+        actor: Option<ColliderHandle>,
+        foot: Vec3,
+        radius: f32,
+        desired: Vec3,
+        separation: f32,
+    ) -> Vec3 {
+        let mut motion = desired;
+        let speed = desired.length();
+        for &h in &self.opponents {
+            let other = &self.world.colliders[h];
+            if actor == Some(h) || !other.is_enabled() {
+                continue;
+            }
+            let offset =
+                foot + Vec3::Y * ENEMY_CENTER - Vec3::from_array(other.translation().to_array());
+            if offset.y.abs() >= 1.7 {
+                continue;
+            }
+            let away = offset.with_y(0.);
+            let distance = away.length();
+            let normal = away.try_normalize().unwrap_or(Vec3::X);
+            let gap = distance - radius - ENEMY_RADIUS;
+            if distance < separation {
+                let weight = ((separation - distance)
+                    / (separation - radius - ENEMY_RADIUS).max(0.01))
+                .min(1.);
+                // Consistent handedness lets even collinear pursuers pass each other.
+                motion += (normal + 0.45 * Vec3::Y.cross(normal)) * speed * weight * weight;
+                motion = motion.clamp_length_max(speed);
+            }
+            motion = slide_past_actor(motion, normal, gap);
+        }
+        motion
+    }
+
+    fn move_on_terrain(
+        &self,
+        center: Vec3,
+        shape: Capsule,
+        delta: Vec3,
+    ) -> EffectiveCharacterMovement {
+        let terrain = |h, _: &rapier3d::geometry::Collider| !self.opponents.contains(&h);
         let queries = self
             .world
-            .query_pipeline_with_filter(QueryFilter::default().exclude_collider(handle.0));
-        let controller = KinematicCharacterController {
-            offset: CharacterLength::Absolute(0.015),
-            snap_to_ground: Some(CharacterLength::Absolute(0.22)),
-            max_slope_climb_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
-            ..Default::default()
-        };
-        let pos = Pose::from_translation(Vector::from_array((foot + Vec3::Y * 0.94).to_array()));
-        let desired = Vector::from_array((delta - Vec3::Y * 0.04).to_array());
-        let moved = controller.move_shape(
+            .query_pipeline_with_filter(QueryFilter::default().predicate(&terrain));
+        terrain_controller().move_shape(
             FIXED_DT_60HZ,
             &queries,
-            &Capsule::new_y(0.62, 0.32),
-            &pos,
-            desired,
+            &shape,
+            &Pose::from_translation(Vector::from_array(center.to_array())),
+            Vector::from_array(delta.to_array()),
             |_| {},
+        )
+    }
+
+    /// Sweep only against terrain. Actors constrain horizontal motion separately.
+    pub fn move_opponent(
+        &mut self,
+        handle: OpponentCollider,
+        foot: Vec3,
+        delta: Vec3,
+        player: Vec3,
+        separation: f32,
+    ) -> Vec3 {
+        let mut delta = self.actor_motion(Some(handle.0), foot, ENEMY_RADIUS, delta, separation);
+        let offset = foot - player;
+        if offset.y.abs() < 1.7 {
+            let away = offset.with_y(0.);
+            delta = slide_past_actor(
+                delta,
+                away.try_normalize().unwrap_or(Vec3::X),
+                away.length() - ENEMY_RADIUS - CAPSULE_RADIUS,
+            );
+        }
+        // Ground snap handles descents. A stronger downward bias cancels the
+        // upward slide around a curb at walking speed.
+        let moved = self.move_on_terrain(
+            foot + Vec3::Y * ENEMY_CENTER,
+            Capsule::new_y(0.62, ENEMY_RADIUS),
+            delta - Vec3::Y * 0.003,
         );
         if !moved.grounded {
             return foot;
@@ -1042,35 +1139,18 @@ impl PlayerCharacterController {
         {
             horiz_vel = Quat::from_rotation_y(self.facing_yaw) * delta / dt;
         }
-        let desired = Vector::new(
-            horiz_vel.x * dt,
-            self.vertical_velocity * dt,
-            horiz_vel.z * dt,
+        let horizontal = world.actor_motion(
+            None,
+            self.foot_position(),
+            self.capsule_radius,
+            horiz_vel.with_y(0.) * dt,
+            0.,
         );
-
-        let controller = KinematicCharacterController {
-            up: Vector::Y,
-            offset: CharacterLength::Absolute(0.02),
-            slide: true,
-            autostep: Some(CharacterAutostep {
-                max_height: CharacterLength::Absolute(AUTOSTEP_MAX_HEIGHT),
-                min_width: CharacterLength::Absolute(0.20),
-                include_dynamic_bodies: false,
-            }),
-            max_slope_climb_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
-            min_slope_slide_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
-            snap_to_ground: Some(CharacterLength::Absolute(GROUND_SNAP_DISTANCE)),
-            normal_nudge_factor: 1.0e-4,
-        };
-
-        let shape = Capsule::new_y(self.capsule_half_height, self.capsule_radius);
-        let pos = Pose::from_translation(Vector::new(
-            self.position.x,
-            self.position.y,
-            self.position.z,
-        ));
-        let queries = world.inner().query_pipeline();
-        let moved = controller.move_shape(dt, &queries, &shape, &pos, desired, |_| {});
+        let moved = world.move_on_terrain(
+            self.position,
+            Capsule::new_y(self.capsule_half_height, self.capsule_radius),
+            horizontal.with_y(self.vertical_velocity * dt),
+        );
 
         self.position += Vec3::new(
             moved.translation.x,
@@ -1372,6 +1452,71 @@ mod tests {
             );
             assert!((player.facing_yaw - rate * FIXED_DT_60HZ).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn enemy_steps_onto_twenty_centimeter_curb() {
+        let (mut world, _) = grounded_player();
+        world.world.colliders.insert(
+            ColliderBuilder::cuboid(2., 0.1, 2.)
+                .translation(Vector::new(0., 0.1, 2.))
+                .build(),
+        );
+        let mut foot = -Vec3::Z;
+        let body = world.add_opponent(foot);
+        world.step();
+        for _ in 0..65 {
+            foot = world.move_opponent(body, foot, Vec3::Z * 0.03, Vec3::Z * 5., 1.25);
+        }
+        assert!(foot.z > 0.7 && (foot.y - 0.2).abs() < 0.04, "{foot:?}");
+    }
+
+    #[test]
+    fn grazing_an_actor_preserves_tangent_and_eases_overlap() {
+        let (mut world, _) = grounded_player();
+        let body = world.add_opponent(Vec3::ZERO);
+        let foot = Vec3::X * 0.60;
+        let desired = Vec3::new(-0.02, 0., 0.03);
+        let motion = world.actor_motion(None, foot, CAPSULE_RADIUS, desired, 0.);
+        assert!(motion.x > 0. && motion.x < CAPSULE_RADIUS + ENEMY_RADIUS - foot.x);
+        assert_eq!(motion.z, desired.z);
+        world.set_opponent_alive(body, false);
+        assert_eq!(
+            world.actor_motion(None, foot, CAPSULE_RADIUS, desired, 0.),
+            desired
+        );
+    }
+
+    #[test]
+    fn tandem_pursuers_flank_without_overlap() {
+        let (mut world, _) = grounded_player();
+        let mut feet = [-Vec3::Z * 7., -Vec3::Z * 7.7];
+        let bodies = feet.map(|p| world.add_opponent(p));
+        let mut ais = [
+            crate::ai::EnemyAiStateMachine::default(),
+            Default::default(),
+        ];
+        world.step();
+        for _ in 0..180 {
+            for i in 0..2 {
+                let ai = &mut ais[i];
+                ai.tick(ActionState::Idle, feet[i].length(), 1., 0.);
+                if ai.state == crate::ai::AiState::Chase {
+                    feet[i] = world.move_opponent(
+                        bodies[i],
+                        feet[i],
+                        -feet[i].with_y(0.).normalize() * ai.speed() * FIXED_DT_60HZ,
+                        Vec3::ZERO,
+                        ai.spec.separation_radius,
+                    );
+                }
+            }
+            assert!(
+                (feet[0] - feet[1]).with_y(0.).length() >= 2. * ENEMY_RADIUS - 1e-4,
+                "{feet:?}"
+            );
+        }
+        assert!(feet.iter().all(|p| p.length() <= 1.75), "{feet:?}");
     }
 
     #[test]
