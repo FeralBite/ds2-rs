@@ -1,7 +1,7 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
 mod encounter;
-use ds2_core::equipment::{GearChange, WeaponStance};
+use ds2_core::equipment::GearChange;
 use encounter::Encounter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,16 +43,28 @@ fn action_sample<'a>(
         ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fast => {
             clips.fast_roll.as_ref()
         }
+        ActionState::Roll { .. } => clips.failed_roll.as_ref(),
+        ActionState::Backstep { .. } if player.equip_load.roll_tier.overloaded() => {
+            clips.failed_backstep.as_ref()
+        }
         ActionState::Backstep { .. } if player.equip_load.roll_tier == RollTier::Fat => {
             clips.fat_backstep.as_ref()
         }
         ActionState::Backstep { .. } => clips.backstep.as_ref(),
+        ActionState::Attack { .. } if player.left_attack => clips.left.get(&player.attack_kind),
         ActionState::Attack { .. } if player.dual_attack => clips.dual.get(&player.attack_kind),
         ActionState::Attack { .. } => clips.attacks.get(&player.attack_kind),
         _ => None,
     }?;
     let frame = state.current_frame();
-    Some((name, frame as f32 * tick, (frame + 1) as f32 * tick))
+    let time = |f| {
+        if matches!(state, ActionState::Attack { .. }) {
+            player.attack_seconds(f)
+        } else {
+            f as f32 * tick
+        }
+    };
+    Some((name, time(frame), time(frame + 1)))
 }
 
 /// Verified SideWalk and SideWalkJog clips in forward, back, left, right order.
@@ -79,7 +91,11 @@ fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController
     } else {
         1.
     };
-    Some(trajectory_delta(clip, start, end)? * scale)
+    let mut delta = trajectory_delta(clip, start, end)?;
+    if player.left_attack && matches!(state, ActionState::Attack { .. }) {
+        delta.x = -delta.x;
+    }
+    Some(delta * scale)
 }
 
 fn trajectory_delta(clip: &NsaAnimationClip, start: f32, end: f32) -> Option<Vec3> {
@@ -395,10 +411,6 @@ impl ViewerApp {
                     )
                 };
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
-                    ActionState::StanceSwitch { frame, clip, .. } => {
-                        self.active_loop_clip = None;
-                        action(clip, frame as f32 * dt)
-                    }
                     ActionState::Parry { frame, .. } => action(505, frame as f32 * dt),
                     ActionState::GuardRecoil { frame } => action(
                         assets.kit.loadout.guard_clips().map_or(976, |c| c.1),
@@ -507,20 +519,17 @@ impl ViewerApp {
                     }
                 };
                 let mut target = assets.sample_pose(clip_name, sample_time_sec, looping);
-                if matches!(
-                    self.player.playback_state,
-                    ActionState::Parry { .. }
-                        | ActionState::StanceSwitch {
-                            change: GearChange::Cycle { left: false },
-                            ..
-                        }
-                ) {
+                if matches!(self.player.playback_state, ActionState::Parry { .. })
+                    || (matches!(self.player.playback_state, ActionState::Attack { .. })
+                        && self.player.left_attack)
+                {
                     assets.mirror_parry(&mut target);
                 }
                 if let Some(rig) = &assets.rig {
                     let loadout = &assets.kit.loadout;
                     let free = ds2_core::defense::free(self.player.playback_state);
-                    if free
+                    if (free
+                        || matches!(self.player.playback_state, ActionState::StanceSwitch { .. }))
                         && let Some(id) = loadout.stance_clip()
                         && let Some(key) = assets.clips_by_id.get(&id)
                     {
@@ -538,6 +547,28 @@ impl ViewerApp {
                             stance,
                             true,
                             1.,
+                        );
+                    }
+                    if let ActionState::StanceSwitch {
+                        frame,
+                        clip,
+                        change,
+                        duration,
+                    } = self.player.playback_state
+                        && let Some(key) = assets.clips_by_id.get(&clip)
+                    {
+                        let mut layer =
+                            assets.upper_pose(Some(key), frame as f32 * dt, false, &target);
+                        if change == (GearChange::Cycle { left: false }) {
+                            assets.mirror_parry(&mut layer);
+                        }
+                        let weight = ((frame + 1).min(duration - frame) as f32 / 4.).min(1.);
+                        crate::pose::PoseBlender::upper_body(
+                            &rig.bone_names,
+                            &mut target,
+                            layer,
+                            true,
+                            weight,
                         );
                     }
                     self.blender.guard_layer(
@@ -574,13 +605,13 @@ impl ViewerApp {
                 .map(|socket| {
                     compose_attached_weapon_matrix(
                         self.player.world_matrix(),
-                        socket * assets.shield_grip,
+                        assets.item_transform(socket, true, &wb),
                     )
                 });
             self.weapon = right_sock.map(|socket| {
                 compose_attached_weapon_matrix(
                     self.player.world_matrix(),
-                    socket * assets.weapon_grip,
+                    assets.item_transform(socket, false, &wb),
                 )
             });
         }
@@ -657,18 +688,7 @@ impl ViewerApp {
         let rising = input.block && !self.last_block;
         self.last_block = input.block;
         if let Some(a) = &self.scene.player_assets {
-            let l = &a.kit.loadout;
-            if l.two_handed() {
-                input.heavy_attack_pressed |= input.parry_pressed;
-                input.parry_pressed = false;
-            } else if l.guard().is_none() {
-                input.dual_pressed =
-                    l.stance() == WeaponStance::Powerstance && (rising || input.parry_pressed);
-                input.attack_pressed |= rising && input.dual_pressed;
-                input.heavy_attack_pressed |= input.parry_pressed && input.dual_pressed;
-                input.block = false;
-                input.parry_pressed = false;
-            }
+            a.kit.loadout.route_left(&mut input, rising);
         }
         self.encounter.prepare(&mut self.player, &mut input);
         let previous_left = self.shield;
@@ -681,14 +701,19 @@ impl ViewerApp {
             self.player.playback_state,
             ActionState::Roll { frame: 0, .. }
         ) {
+            if self.player.equip_load.roll_tier.overloaded() {
+                println!("[Overloaded Roll] clip=590 frames=90");
+            }
             encounter::log_load(&self.player, false);
         }
         if let ActionState::Backstep { frame: 0, .. } = self.player.playback_state {
             let tier = self.player.equip_load.roll_tier;
             if let Some(spec) = tier.backstep() {
                 println!(
-                    "[Backstep] tier={tier:?} clip={} frames={}",
-                    spec.clip, spec.frames
+                    "[Backstep] tier={tier:?} overloaded={} clip={} frames={}",
+                    tier.overloaded(),
+                    spec.clip,
+                    spec.frames
                 );
             }
         }
@@ -713,32 +738,23 @@ impl ViewerApp {
         };
         if let Some(assets) = &self.scene.enemy_assets {
             // playback_state identifies the interval just integrated. The FSM has already advanced.
-            let weapon = match self.player.playback_state {
-                ActionState::Attack {
-                    frame,
-                    startup,
-                    active,
-                    ..
-                } if !self.t_pose_enabled && (startup..startup + active).contains(&frame) => {
-                    previous.zip(self.weapon).map(|(a, b)| [a, b])
-                }
-                _ => None,
+            let [right, left] = self.player.active_hands();
+            let sweep = |active: bool, from: Option<Mat4>, to| {
+                from.zip(to)
+                    .filter(|_| active && !self.t_pose_enabled)
+                    .map(|(a, b)| [a, b])
             };
-            let dual = self.player.dual_attack;
+            let sweeps = [
+                sweep(right, previous, self.weapon),
+                sweep(left, previous_left, self.shield),
+            ];
             self.encounter.tick(
                 &mut self.collision_world,
                 assets,
                 &mut self.player,
                 previous_foot,
                 self.scene.navmesh.as_ref(),
-                [
-                    weapon,
-                    if weapon.is_some() && dual {
-                        previous_left.zip(self.shield).map(|(a, b)| [a, b])
-                    } else {
-                        None
-                    },
-                ],
+                sweeps,
             );
         }
     }
@@ -769,7 +785,7 @@ impl ViewerApp {
                     flver: wp_flver,
                     world_matrix: compose_attached_weapon_matrix(
                         char_world,
-                        right_sock.unwrap_or(Mat4::IDENTITY) * assets.weapon_grip,
+                        assets.item_transform(right_sock.unwrap_or(Mat4::IDENTITY), false, &wb),
                     ),
                 });
             }
@@ -783,7 +799,7 @@ impl ViewerApp {
                     flver,
                     world_matrix: compose_attached_weapon_matrix(
                         char_world,
-                        socket * assets.shield_grip,
+                        assets.item_transform(socket, true, &wb),
                     ),
                 });
             }
@@ -1291,10 +1307,11 @@ fn lock_selects_battle_stance_and_direction() {
 }
 
 #[test]
-fn roll_sampling_switches_both_ways_and_rejects_overload() {
+fn roll_sampling_switches_both_ways_and_plays_overload() {
     let clips = crate::map_loader::ResolvedPlayerClips {
         fast_roll: Some("long".into()),
         fat_roll: Some("short_tired".into()),
+        failed_roll: Some("failed".into()),
         ..Default::default()
     };
     let mut p =
@@ -1307,7 +1324,7 @@ fn roll_sampling_switches_both_ways_and_rejects_overload() {
     for (weight, expected) in [
         (33.24, Some("long")),
         (33.25, Some("short_tired")),
-        (48., None),
+        (48., Some("failed")),
         (20., Some("long")),
     ] {
         p.equip_load = compute_equip_load_state(6, weight, &[], 0.);

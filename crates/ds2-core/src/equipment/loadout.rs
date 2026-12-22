@@ -26,6 +26,8 @@ pub struct EquippedWeapon {
     pub guard: ShieldSpec,
     pub stamina: f32,
     pub costs: [[f32; 10]; 3],
+    /// Start and end playback multipliers, indexed like motions.
+    pub speeds: [[[f32; 2]; 7]; 3],
     /// Motion codes for the two light, two heavy, running, rolling and backstep attacks.
     pub motions: [[u32; 7]; 3],
 }
@@ -222,6 +224,29 @@ impl PlayerLoadout {
         )
     }
 
+    /// L1 is held for guard and edge-triggered for attacks. L2 enters
+    /// as a parry request until the stance selects a melee action.
+    pub fn route_left(&self, input: &mut crate::LocomotionInput, rising: bool) {
+        if self.two_handed() {
+            input.heavy_attack_pressed |= input.parry_pressed;
+            input.parry_pressed = false;
+        } else if self.guard().is_none() {
+            input.dual_pressed =
+                self.stance() == WeaponStance::Powerstance && (rising || input.parry_pressed);
+            input.left_pressed = self.left_melee().is_some() && (rising || input.parry_pressed);
+            if input.left_pressed || input.dual_pressed {
+                input.attack_pressed |= rising;
+                input.heavy_attack_pressed |= input.parry_pressed;
+            }
+            input.block = false;
+            input.parry_pressed = false;
+        }
+    }
+
+    pub fn left_melee(&self) -> Option<EquippedWeapon> {
+        self.left[0]
+            .filter(|w| self.stance() == WeaponStance::OneHanded && w.class != WeaponClass::Shield)
+    }
     pub fn eligible(&self) -> bool {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
             return false;
@@ -303,31 +328,40 @@ impl PlayerLoadout {
     }
 }
 
-/// Socket and grip are already in FLVER coordinates. For shields, use
-/// the authored rest and guard wrists to fit a single rigid handle frame.
-/// Plate -Z faces away from the palm and +Y points to the top edge.
-pub fn rigid_grip(
-    handle: glam::Mat4,
-    shield_poses: Option<[glam::Mat4; 2]>,
+/// Both shield meshes have a -Z face and a +Y crest. Dummy 1's axes
+/// include a quarter turn and ten degrees of tilt. Anchor its origin but
+/// resolve the plate in character space, independent of wrist pronation.
+/// Dummy 21 points out of the palm. The two-hand grip on 20 points down.
+pub fn shield_transform(
+    socket: glam::Mat4,
+    inverse_handle: glam::Mat4,
+    elbow: Option<glam::Vec3>,
     two_handed: bool,
 ) -> glam::Mat4 {
-    use glam::{Mat4, Vec3, Vec4};
-    let Some([rest, raised]) = shield_poses else {
-        return handle.inverse();
+    use glam::{Mat4, Vec3};
+    let outward = if two_handed {
+        Vec3::NEG_Z
+    } else {
+        socket.z_axis.truncate().with_y(0.).normalize_or(Vec3::X)
     };
-    let rest = rest.inverse();
-    let raised = raised.inverse();
-    // The offhand rests at the character's left (+X). Two-hand guards
-    // carry the plate in front (-Z) in both poses.
-    let inward = if two_handed { Vec3::Z } else { Vec3::NEG_X };
-    let z = (rest.transform_vector3(inward) + raised.transform_vector3(Vec3::Z))
-        .normalize_or(Vec3::NEG_Z);
-    let down = rest.transform_vector3(Vec3::NEG_Y) + raised.transform_vector3(Vec3::NEG_Y);
-    let x = down
-        .reject_from_normalized(z)
-        .normalize_or(z.any_orthonormal_vector());
-    let basis = Mat4::from_cols(x.extend(0.), z.cross(x).extend(0.), z.extend(0.), Vec4::W);
-    basis * handle.inverse()
+    // Sprint swings the wrist inward. Keep the elbow behind the grip
+    // plane without sliding the handle away from the palm.
+    let mut back = -outward;
+    if let Some(elbow) = elbow {
+        let arm = (elbow - socket.w_axis.truncate()).normalize_or_zero();
+        if back.dot(arm) < 0.0 {
+            back = back.reject_from_normalized(arm).normalize_or(back);
+        }
+    }
+    let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
+    let basis = Mat4::from_cols(
+        right.extend(0.),
+        back.cross(right).extend(0.),
+        back.extend(0.),
+        socket.w_axis,
+    );
+    let grip = inverse_handle.inverse().w_axis.truncate();
+    basis * Mat4::from_translation(-grip)
 }
 
 #[cfg(test)]
@@ -342,6 +376,7 @@ mod tests {
             guard: ShieldSpec::default(),
             stamina,
             costs: [[1.; 10]; 3],
+            speeds: [[[1.; 2]; 7]; 3],
             motions: [[0; 7]; 3],
             spec: WeaponSpec {
                 req_str: 7,
@@ -435,7 +470,7 @@ mod tests {
         assert_eq!(load(&l, 32.6), Some(593));
         assert_eq!(load(&l, 68.5), Some(592));
         l.cycle_test_vitality();
-        assert_eq!(load(&l, 68.5), None);
+        assert_eq!(load(&l, 68.5), Some(590));
         l.cycle_test_vitality();
         assert_eq!(load(&l, 68.5), Some(592));
         assert_eq!(
@@ -449,34 +484,46 @@ mod tests {
     }
 
     #[test]
-    fn rigid_socket_aligns_handle_and_outward_axes() {
+    fn shield_axes_and_guard_tracks_follow_the_equipped_class() {
         use glam::{Mat4, Vec3};
-        let swap = Mat4::from_cols(
-            Vec3::X.extend(0.),
-            Vec3::Z.extend(0.),
-            Vec3::Y.extend(0.),
-            glam::Vec4::W,
-        );
-        for side in [-1., 1.] {
-            let bone = swap
-                * (Mat4::from_translation(Vec3::X * side) * Mat4::from_rotation_z(side))
-                * swap;
-            let socket = bone * Mat4::from_translation(Vec3::Z * 0.1);
-            for shield in [false, true] {
-                let handle = Mat4::from_translation(Vec3::X * 0.03) * Mat4::from_rotation_y(side);
-                let poses = shield.then_some([socket, socket]);
-                let item = socket * rigid_grip(handle, poses, true);
-                assert!((item * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
-                let (axis, expected) = if shield {
-                    (Vec3::NEG_Z, Vec3::NEG_Z.extend(0.))
-                } else {
-                    (Vec3::NEG_Y, -socket.y_axis)
+        for (model, one, two) in [
+            (1010, (973, 977), (953, 959)),
+            (1230, (972, 976), (952, 958)),
+        ] {
+            let mut l = PlayerLoadout::default();
+            let mut shield = weapon(WeaponClass::Shield, 10.);
+            shield.model = model;
+            l.left[0] = Some(shield);
+            let grip = Mat4::from_translation(Vec3::Y * 0.01)
+                * Mat4::from_rotation_x(-10f32.to_radians())
+                * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+            for (both, axis) in [(false, Vec3::X), (false, Vec3::NEG_Z), (true, Vec3::NEG_Z)] {
+                if both {
+                    l.toggle(true);
+                }
+                assert_eq!(l.guard_clips(), Some(if both { two } else { one }));
+                assert!(l.left_melee().is_none());
+                let mut input = crate::LocomotionInput {
+                    block: true,
+                    parry_pressed: true,
+                    ..Default::default()
                 };
-                assert!(
-                    item.transform_vector3(handle.transform_vector3(axis))
-                        .abs_diff_eq(expected.truncate(), 1e-5)
-                );
-                assert!((item.determinant() - 1.).abs() < 1e-5);
+                l.route_left(&mut input, true);
+                assert!(input.block);
+                assert_eq!(input.parry_pressed, !both);
+                assert!(!input.left_pressed);
+                let socket = Mat4::from_translation(Vec3::X * 0.3)
+                    * Mat4::from_rotation_y(if axis == Vec3::X {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        std::f32::consts::PI
+                    })
+                    * Mat4::from_rotation_x(0.23)
+                    * Mat4::from_rotation_z(1.2);
+                let item = shield_transform(socket, grip.inverse(), None, both);
+                assert!((item * grip).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
+                assert!(item.transform_vector3(Vec3::NEG_Z).abs_diff_eq(axis, 1e-5));
+                assert!(item.transform_vector3(Vec3::Y).abs_diff_eq(Vec3::Y, 1e-5));
             }
         }
     }

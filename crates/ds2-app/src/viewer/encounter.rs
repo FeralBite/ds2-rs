@@ -481,6 +481,7 @@ impl Encounter {
         } else {
             WeaponStance::OneHanded
         });
+        player.left_moveset = assets.left_moveset();
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
         player.parry_spec = l.guard().filter(|_| !l.two_handed());
         self.shield = l.guard().unwrap_or_default();
@@ -620,7 +621,8 @@ impl Encounter {
         } else {
             self.riposte_requested = false;
         }
-        if input.attack_pressed && !input.dual_pressed && player.stamina > 0. {
+        if input.attack_pressed && !input.dual_pressed && !input.left_pressed && player.stamina > 0.
+        {
             for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
                 let spec = kind.spec();
                 let ready = player.grounded
@@ -1315,7 +1317,7 @@ fn retail_majula_melee() -> anyhow::Result<()> {
                 .kit
                 .loadout
                 .stance(),
-            WeaponStance::OneHanded
+            ds2_core::equipment::WeaponStance::OneHanded
         );
     }
     for key in [Digit1, Digit1, Digit1, F6, F7, Digit2] {
@@ -1325,6 +1327,37 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         }
         assert!(app.fatal_error.is_none());
     }
+    for heavy in [false, true] {
+        app.player.stamina = app.player.max_stamina;
+        let mut swept = false;
+        for frame in 0..100 {
+            app.key_block = !heavy && matches!(frame, 0 | 32);
+            app.queued.parry_pressed = heavy && frame == 0;
+            app.tick(Vec2::ZERO);
+            if frame == 0 {
+                assert!(app.player.left_attack && !app.player.dual_attack);
+                assert!(app.player.stamina < app.player.max_stamina);
+            }
+            assert!(app.encounter.active.is_none());
+            swept |= app.encounter.second.is_some();
+        }
+        assert!(swept);
+        assert_eq!(
+            app.player.attack_kind,
+            if heavy {
+                ds2_core::AttackKind::Heavy(0)
+            } else {
+                ds2_core::AttackKind::Light(1)
+            }
+        );
+        for _ in 0..30 {
+            if defense::free(app.player.state_machine.state()) {
+                break;
+            }
+            app.tick(Vec2::ZERO);
+        }
+    }
+    app.player.stamina = app.player.max_stamina;
     app.gear(KeyX, true);
     for _ in 0..30 {
         app.tick(Vec2::ZERO);
@@ -1504,13 +1537,16 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         }
         let (bones, _, _) = assets.skin_pose(&pose);
         let socket = assets.skeleton.socket_world_matrix(21, &bones).unwrap();
-        let shield_pose = socket * assets.shield_grip;
+        let shield_pose = assets.item_transform(socket, true, &bones);
         assert!(
             (shield_pose * handle)
                 .w_axis
                 .abs_diff_eq(socket.w_axis, 1e-5)
         );
-        assert!((-shield_pose.z_axis).dot(socket.z_axis) > 0.98);
+        assert!(
+            (-shield_pose.z_axis.truncate()).dot(socket.z_axis.truncate().with_y(0.).normalize())
+                > 0.99
+        );
         if id == 5 {
             assert!(-shield_pose.z_axis.x > 0.8);
         }

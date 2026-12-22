@@ -100,13 +100,7 @@ impl PoseBlender {
     ) {
         for ((bone, raised), name) in base.iter_mut().zip(pose).zip(names) {
             let mask = match name.as_str() {
-                "Spine" | "Spine1" => {
-                    if both {
-                        1.
-                    } else {
-                        0.55
-                    }
-                }
+                "Spine" | "Spine1" => 1.,
                 "R_Clavicle" | "R_UpperArm" | "R_Forearm" | "R_Hand" | "R_Weapon" if both => 1.,
                 n if both && n.starts_with("R_Finger") => 1.,
                 "L_Clavicle" | "L_UpperArm" | "L_Forearm" | "L_Hand" | "L_Weapon" => 1.,

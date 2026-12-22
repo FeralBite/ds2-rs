@@ -87,7 +87,7 @@ impl RollTier {
             // ShortTired trajectory and CancelControl. Cost is a tuning
             // fallback, using the roll budget for a heavy dodge.
             Self::Fat => (766, 90, 0.499885, ROLL_STAMINA_COST, 40, 34),
-            _ => return None,
+            _ => (764, 100, 0.5, ROLL_STAMINA_COST, 100, 100),
         };
         Some(BackstepSpec {
             clip,
@@ -689,6 +689,7 @@ pub struct LocomotionInput {
     pub heavy_attack_pressed: bool,
     pub attack_pressed: bool,
     pub dual_pressed: bool,
+    pub left_pressed: bool,
     pub critical_position: Option<Vec3>,
     pub block: bool,
     pub parry_pressed: bool,
@@ -723,6 +724,9 @@ pub struct PlayerCharacterController {
     pub heavy_attack: bool,
     pub moveset: MovesetSpec,
     pub dual_moveset: Option<MovesetSpec>,
+    pub left_moveset: Option<MovesetSpec>,
+    pub left_attack: bool,
+    buffered_left: bool,
     pub parry_spec: Option<crate::defense::ShieldSpec>,
     pub dual_attack: bool,
     buffered_dual: bool,
@@ -753,6 +757,9 @@ impl PlayerCharacterController {
             attack_step: moveset.r1_chain[0],
             moveset,
             dual_moveset: None,
+            left_moveset: None,
+            left_attack: false,
+            buffered_left: false,
             parry_spec: None,
             dual_attack: false,
             buffered_dual: false,
@@ -840,14 +847,16 @@ impl PlayerCharacterController {
                 self.clip_frames.fat_roll.unwrap_or(FAT_ROLL_TOTAL_FRAMES),
                 FAT_ROLL_CANCEL_FRAME,
             ),
-            RollTier::Overburdened | RollTier::Encumbered => {
-                return Err(StateTransitionError::EquipLoadBlocked);
-            }
+            RollTier::Overburdened | RollTier::Encumbered => (90, 90),
         };
         let next = ActionState::Roll {
             frame: 0,
             total_frames,
-            iframes: self.roll_iframes_60fps,
+            iframes: if self.equip_load.roll_tier.overloaded() {
+                0
+            } else {
+                self.roll_iframes_60fps
+            },
         };
         if !self.state_machine.can_enter(next) {
             return Err(StateTransitionError::ActionLocked);
@@ -856,7 +865,9 @@ impl PlayerCharacterController {
         self.state_machine.transition(next)?;
         // No Move event on these tracks. Only a matching command can hand off early.
         self.state_machine.set_windows(CancelFrames {
-            combo: if self.equip_load.roll_tier == RollTier::Fast {
+            combo: if self.equip_load.roll_tier.overloaded() {
+                total_frames
+            } else if self.equip_load.roll_tier == RollTier::Fast {
                 30
             } else {
                 52
@@ -884,8 +895,14 @@ impl PlayerCharacterController {
         let next = ActionState::Backstep {
             frame: 0,
             startup_frames: BACKSTEP_STARTUP_FRAMES_60FPS,
-            iframes: self.backstep_iframes_60fps,
-            total_frames: if self.equip_load.roll_tier == RollTier::Fast {
+            iframes: if self.equip_load.roll_tier.overloaded() {
+                0
+            } else {
+                self.backstep_iframes_60fps
+            },
+            total_frames: if self.equip_load.roll_tier.overloaded() {
+                spec.frames
+            } else if self.equip_load.roll_tier == RollTier::Fast {
                 self.clip_frames.backstep.unwrap_or(spec.frames)
             } else {
                 self.clip_frames.fat_backstep.unwrap_or(spec.frames)
@@ -906,9 +923,23 @@ impl PlayerCharacterController {
         Ok(())
     }
 
+    pub fn attack_seconds(&self, frame: u32) -> f32 {
+        self.attack_step.seconds(frame)
+    }
+
+    /// Right and left swept volumes for the interval just integrated.
+    pub fn active_hands(&self) -> [bool; 2] {
+        if CharacterStateMachine::for_playback(self.playback_state).is_attack_active() {
+            [!self.left_attack, self.left_attack || self.dual_attack]
+        } else {
+            [false; 2]
+        }
+    }
+
     /// Requests a default light attack honoring stamina and cancel windows.
     pub fn try_attack(&mut self) -> Result<(), StateTransitionError> {
         self.buffered_dual = false;
+        self.buffered_left = false;
         self.start_attack(false)
     }
 
@@ -927,28 +958,38 @@ impl PlayerCharacterController {
             return Err(StateTransitionError::ActionLocked);
         }
         let dual = self.buffered_dual && self.dual_moveset.is_some();
+        let left = self.buffered_left && !dual;
+        let same_hand = self.dual_attack == dual && self.left_attack == left;
+        // Mirrored attacks exchange the source clip's Attack1 and Attack2 tracks.
+        let secondary = (dual || left) ^ self.left_attack;
         if let ActionState::Attack { frame, .. } = self.state_machine.state()
             && let Some(handoffs) = self.attack_step.attack_handoffs
-            && frame < handoffs[usize::from(heavy) + 2 * usize::from(dual)]
+            && frame < handoffs[usize::from(heavy) + 2 * usize::from(secondary)]
         {
             return Err(StateTransitionError::ActionLocked);
         }
-        let moveset = if dual {
+        let moveset = if left {
+            self.left_moveset
+                .as_ref()
+                .ok_or(StateTransitionError::ActionLocked)?
+        } else if dual {
             self.dual_moveset.as_ref().unwrap()
         } else {
             &self.moveset
         };
         let kind = match (heavy, self.state_machine.state(), self.attack_kind) {
-            (false, ActionState::Roll { .. }, _) if !dual => RollingAttack,
-            (false, ActionState::Backstep { .. }, _) if !dual => BackstepAttack,
-            (false, ActionState::Attack { .. }, Light(i)) => {
+            (false, ActionState::Roll { .. }, _) if !dual && !left => RollingAttack,
+            (false, ActionState::Backstep { .. }, _) if !dual && !left => BackstepAttack,
+            (false, ActionState::Attack { .. }, Light(i)) if same_hand => {
                 Light((i + 1) % moveset.r1_chain.len().max(1))
             }
-            (true, ActionState::Attack { .. }, Heavy(i)) if i + 1 < moveset.r2_chain.len() => {
+            (true, ActionState::Attack { .. }, Heavy(i))
+                if same_hand && i + 1 < moveset.r2_chain.len() =>
+            {
                 Heavy(i + 1)
             }
             (true, _, _) => Heavy(0),
-            _ if !dual && self.gait == LocomotionGait::Sprint => RunningAttack,
+            _ if !dual && !left && self.gait == LocomotionGait::Sprint => RunningAttack,
             _ => Light(0),
         };
         let mut step = moveset
@@ -995,6 +1036,7 @@ impl PlayerCharacterController {
         self.attack_step = step;
         self.heavy_attack = heavy;
         self.dual_attack = dual;
+        self.left_attack = left;
         Ok(())
     }
 
@@ -1077,9 +1119,11 @@ impl PlayerCharacterController {
             self.state_machine.buffer(Command::Parry);
         } else if input.heavy_attack_pressed {
             self.buffered_dual = input.dual_pressed;
+            self.buffered_left = input.left_pressed;
             self.state_machine.buffer(Command::Heavy);
         } else if input.attack_pressed {
             self.buffered_dual = input.dual_pressed;
+            self.buffered_left = input.left_pressed;
             self.state_machine.buffer(Command::Light);
         }
         if let Some(cmd) = self.state_machine.pending() {
@@ -1117,7 +1161,7 @@ impl PlayerCharacterController {
         }
         if !matches!(
             self.state_machine.state(),
-            ActionState::Idle | ActionState::Locomotion
+            ActionState::Idle | ActionState::Locomotion | ActionState::StanceSwitch { .. }
         ) {
             self.speed = 0.;
         }
@@ -1126,7 +1170,7 @@ impl PlayerCharacterController {
         let mut sprinting_now = false;
 
         match self.state_machine.state() {
-            ActionState::Idle | ActionState::Locomotion => {
+            ActionState::Idle | ActionState::Locomotion | ActionState::StanceSwitch { .. } => {
                 if stick_mag > 0.0 {
                     let can_sprint = !input.block
                         && (held || input.sprint)
@@ -1207,7 +1251,9 @@ impl PlayerCharacterController {
                     let active_frames = ((total_frames as f32) * (64.0 / 92.0)).round().max(1.0);
                     if (frame as f32) < active_frames {
                         let u = (frame as f32) / active_frames;
-                        let base_dist = if self.equip_load.roll_tier == RollTier::Fat {
+                        let base_dist = if self.equip_load.roll_tier.overloaded() {
+                            0.503
+                        } else if self.equip_load.roll_tier == RollTier::Fat {
                             tune.fat_roll_distance
                         } else {
                             tune.fast_roll_distance
@@ -1471,6 +1517,124 @@ mod tests {
     }
 
     #[test]
+    fn upper_body_changes_keep_gait_but_lock_attacks() {
+        use crate::equipment::{GearChange, PlayerLoadout};
+        for change in [
+            GearChange::Cycle { left: true },
+            GearChange::Cycle { left: false },
+            GearChange::Toggle { hold: false },
+            GearChange::Toggle { hold: true },
+        ] {
+            for (stick, sprint, strafe) in [
+                (Vec2::Y * 0.4, false, false),
+                (Vec2::Y, true, false),
+                (Vec2::X, false, true),
+            ] {
+                let (world, mut p) = grounded_player();
+                let input = LocomotionInput {
+                    move_stick: stick,
+                    sprint,
+                    strafe,
+                    ..Default::default()
+                };
+                p.step_frame(&world, &input);
+                let gait = p.gait;
+                p.state_machine
+                    .transition(PlayerLoadout::default().switch_action(change))
+                    .unwrap();
+                for _ in 0..20 {
+                    let prev = p.position;
+                    assert_eq!(p.try_attack(), Err(StateTransitionError::ActionLocked));
+                    p.step_frame(&world, &input);
+                    assert!(matches!(p.playback_state, ActionState::StanceSwitch { .. }));
+                    assert_eq!(p.gait, gait);
+                    assert!(p.position.distance(prev) > 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn motion_rates_align_contact_and_buffered_handoffs() {
+        use AttackKind::*;
+        for (id, duration, startup, active, rates, total, link) in [
+            (389, 90, 16, 10, [1.1, 1.2], 77, 36),
+            (214, 120, 26, 11, [0.95, 1.], 122, 42),
+            (383, 140, 35, 13, [1.2, 1.4], 106, 52),
+        ] {
+            let (world, mut p) = grounded_player();
+            let m = &mut p.moveset;
+            m.r1_chain[0].startup = startup;
+            m.r1_chain[0].active = active;
+            m.bind_handoffs(Light(0), id, duration);
+            m.apply_playback(Light(0), rates);
+            let step = m.r1_chain[0];
+            assert_eq!(
+                (step.duration_frames, step.combo_cancel_frame),
+                (total, link)
+            );
+            assert!(
+                step.seconds(total - 1) < duration as f32 / 60.
+                    && step.seconds(total) >= duration as f32 / 60.
+            );
+            for frame in 0..=link {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        attack_pressed: frame == 0 || frame == link - 8,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(p.attack_kind, Light(usize::from(frame == link)));
+                if frame < link - 1 {
+                    assert_eq!(p.try_roll(Vec3::Z), Err(StateTransitionError::ActionLocked));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn left_combo_and_heavy_spend_offhand_stamina_and_only_sweep_left() {
+        for heavy in [false, true] {
+            let (world, mut p) = grounded_player();
+            let mut left = MovesetSpec::dagger_1h();
+            left.r1_chain[0].stamina_cost = 11.;
+            left.r2_chain[0].stamina_cost = 17.;
+            p.left_moveset = Some(left);
+            let before = p.stamina;
+            let mut swept = false;
+            for frame in 0..=42 {
+                let press = frame == 0 || (!heavy && frame == 39);
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        left_pressed: press,
+                        attack_pressed: press && !heavy,
+                        heavy_attack_pressed: press && heavy,
+                        ..Default::default()
+                    },
+                );
+                if frame == 0 {
+                    assert_eq!(before - p.stamina, if heavy { 17. } else { 11. });
+                }
+                assert!(p.left_attack && !p.dual_attack);
+                let [r, l] = p.active_hands();
+                assert!(!r);
+                swept |= l;
+            }
+            assert!(swept);
+            assert_eq!(
+                p.attack_kind,
+                if heavy {
+                    AttackKind::Heavy(0)
+                } else {
+                    AttackKind::Light(1)
+                }
+            );
+        }
+    }
+
+    #[test]
     fn buffered_combo_starts_on_exact_frame_and_expires_without_followup() {
         for heavy in [false, true] {
             let (world, mut player) = grounded_player();
@@ -1646,19 +1810,13 @@ mod tests {
             (33.24, Some(767)),
             (33.25, Some(766)),
             (47.5, Some(766)),
-            (47.51, None),
+            (47.51, Some(764)),
         ] {
             let (world, mut p) = grounded_player();
             p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
             let spec = p.equip_load.roll_tier.backstep();
             assert_eq!(spec.map(|s| s.clip), clip);
-            let Some(spec) = spec else {
-                assert_eq!(
-                    p.try_backstep(),
-                    Err(StateTransitionError::EquipLoadBlocked)
-                );
-                continue;
-            };
+            let spec = spec.unwrap();
             p.try_backstep().unwrap();
             for frame in 0..=spec.attack {
                 p.step_frame(
@@ -1673,7 +1831,14 @@ mod tests {
                 );
                 assert_eq!(p.gait == LocomotionGait::Backstep, frame < spec.attack);
             }
-            assert_eq!(p.attack_kind, AttackKind::BackstepAttack);
+            assert_eq!(
+                p.attack_kind,
+                if spec.clip == 764 {
+                    AttackKind::Light(0)
+                } else {
+                    AttackKind::BackstepAttack
+                }
+            );
         }
         for (cmd, end) in [
             (Command::Light, 42),
@@ -2551,11 +2716,7 @@ mod tests {
             assert_eq!(load(weight).roll_tier, RollTier::Fat);
         }
         p.equip_load = load(47.51);
-        assert_eq!(p.equip_load.roll_tier.clip_id(), None);
-        assert_eq!(
-            p.try_roll(Vec3::Z),
-            Err(StateTransitionError::EquipLoadBlocked)
-        );
+        assert_eq!(p.equip_load.roll_tier.clip_id(), Some(590));
         p.step_frame(
             &world,
             &LocomotionInput {
@@ -2568,14 +2729,44 @@ mod tests {
     }
 
     #[test]
-    fn equip_load_and_exhaustion_block_roll() {
-        let heavy = compute_equip_load_state(6, 55.0, &[], 0.0); // > 100% Overburdened/Encumbered
-        let mut player = PlayerCharacterController::new(Vec3::ZERO, 100.0, heavy);
-        assert_eq!(
-            player.try_roll(Vec3::Z),
-            Err(StateTransitionError::EquipLoadBlocked)
-        );
-
+    fn failed_dodges_commit_without_invulnerability() {
+        for weight in [48., 60.] {
+            for roll in [true, false] {
+                let (world, mut p) = grounded_player();
+                p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
+                let stamina = p.stamina;
+                let origin = p.position;
+                for frame in 0..if roll { 90 } else { 100 } {
+                    p.step_frame(
+                        &world,
+                        &LocomotionInput {
+                            roll_pressed: frame == 0 && roll,
+                            backstep_pressed: frame == 0 && !roll,
+                            attack_pressed: frame == 12,
+                            move_stick: Vec2::Y,
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(
+                        p.gait,
+                        if roll {
+                            LocomotionGait::Roll
+                        } else {
+                            LocomotionGait::Backstep
+                        }
+                    );
+                    assert!(!p.state_machine.is_invulnerable());
+                    if frame == 0 {
+                        assert!(p.stamina < stamina);
+                    }
+                }
+                assert_eq!(p.state_machine.state(), ActionState::Idle);
+                assert!((p.position.distance(origin) - 0.5).abs() < 0.08);
+            }
+        }
+    }
+    #[test]
+    fn exhaustion_preserves_delay() {
         let light = compute_equip_load_state(20, 10.0, &[], 0.0);
         let mut p2 = PlayerCharacterController::new(Vec3::ZERO, 20.0, light);
         assert!(p2.try_roll(Vec3::Z).is_ok());

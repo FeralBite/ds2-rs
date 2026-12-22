@@ -62,6 +62,7 @@ impl Kit {
             let model = w.req_i32("Weapon Model ID")?.try_into()?;
             let category = w.req_i32("Action Category ID")?.try_into()?;
             let actions = row(&actions, category, 55 * 4)?;
+            let mut speeds = [[[1.; 2]; 7]; 3];
             let mut motions = [[0; 7]; 3];
             // The first two banks have ten actions each. Dual attacks
             // have their own three entries after the guard and parry.
@@ -75,7 +76,9 @@ impl Kit {
             {
                 for (slot, i) in indices.into_iter().enumerate() {
                     let event = u32::from_le_bytes(actions[4 * i..4 * i + 4].try_into()?);
-                    motions[bank][slot] = u32::from_le_bytes(row(&motion, event, 4)?.try_into()?);
+                    let data = row(&motion, event, 16)?;
+                    motions[bank][slot] = u32::from_le_bytes(data[..4].try_into()?);
+                    speeds[bank][slot] = [number(data, 8)?, number(data, 12)?];
                 }
             }
             let class = match motions[0][0] / 1_000_000 {
@@ -138,6 +141,7 @@ impl Kit {
                 guard,
                 stamina: record.stamina_cost,
                 costs,
+                speeds,
                 motions,
             })
         };
@@ -239,12 +243,27 @@ impl Kit {
 impl LoadedPlayerAssets {
     pub(crate) fn moveset(&self, stance: WeaponStance) -> ds2_core::MovesetSpec {
         let w = self.kit.loadout.primary().unwrap();
-        let mut result = w.moveset(stance);
         let clips = if stance == WeaponStance::Powerstance {
             &self.resolved_clips.dual
         } else {
             &self.resolved_clips.attacks
         };
+        self.fit_moveset(w, stance, clips)
+    }
+    pub(crate) fn left_moveset(&self) -> Option<ds2_core::MovesetSpec> {
+        Some(self.fit_moveset(
+            self.kit.loadout.left_melee()?,
+            WeaponStance::OneHanded,
+            &self.resolved_clips.left,
+        ))
+    }
+    fn fit_moveset(
+        &self,
+        w: EquippedWeapon,
+        stance: WeaponStance,
+        clips: &HashMap<AttackKind, String>,
+    ) -> ds2_core::MovesetSpec {
+        let mut result = w.moveset(stance);
         for (&kind, name) in clips {
             // Preserve the measured dagger contacts, including its opener.
             if !(w.class == WeaponClass::Knife
@@ -256,6 +275,21 @@ impl LoadedPlayerAssets {
             }
             let id = self.clips[name].clip_id.unwrap_or(-1);
             result.bind_handoffs(kind, id, self.clips[name].duration_frames_60hz());
+            if w.class != WeaponClass::Shield {
+                let bank = match stance {
+                    WeaponStance::OneHanded => 0,
+                    WeaponStance::Powerstance => 2,
+                    _ => 1,
+                };
+                let slot = match kind {
+                    AttackKind::Light(i) => i,
+                    AttackKind::Heavy(i) => 2 + i,
+                    AttackKind::RunningAttack => 4,
+                    AttackKind::RollingAttack => 5,
+                    AttackKind::BackstepAttack => 6,
+                };
+                result.apply_playback(kind, w.speeds[bank][slot]);
+            }
         }
         result
     }
@@ -295,8 +329,7 @@ impl LoadedPlayerAssets {
         base: &[LocalPose],
     ) -> Vec<LocalPose> {
         let mut pose = self.sample_pose(key, time, looping);
-        if self.kit.loadout.stance_clip().is_some()
-            && let Some(rig) = &self.rig
+        if let Some(rig) = &self.rig
             && let Some(i) = rig.bone_names.iter().position(|n| n == "Spine")
             && let Ok(parent) = usize::try_from(rig.parent_indices[i])
             && let (Some(gait), Some(layer)) = (rig.world(base), rig.world(&pose))
@@ -313,6 +346,30 @@ impl LoadedPlayerAssets {
         self.clips_by_id.get(&id).map(String::as_str)
     }
 
+    pub(crate) fn item_transform(&self, socket: Mat4, left: bool, bones: &[Mat4]) -> Mat4 {
+        let l = &self.kit.loadout;
+        let (w, grip) = if left {
+            (l.left[0], self.shield_grip)
+        } else {
+            (l.primary(), self.weapon_grip)
+        };
+        if w.is_some_and(|item| item.class == WeaponClass::Shield) {
+            let elbow = if left {
+                self.skeleton
+                    .bones
+                    .iter()
+                    .position(|b| b.name == "L_Forearm")
+                    .and_then(|i| bones.get(i))
+                    .map(|m| m.w_axis.truncate())
+            } else {
+                None
+            };
+            shield_transform(socket, grip, elbow, l.two_handed())
+        } else {
+            socket * grip
+        }
+    }
+
     pub(crate) fn bind_gear(&mut self) {
         let l = &self.kit.loadout;
         let primary = l.primary().unwrap();
@@ -320,36 +377,13 @@ impl LoadedPlayerAssets {
         self.shield = l.left[0]
             .filter(|_| !l.two_handed())
             .map(|w| self.kit.mesh(w));
-        let shield_poses = || {
-            let socket = |id| {
-                let key = self.clips_by_id.get(&id)?;
-                let pose = self.sample_pose(Some(key), self.clips.get(key)?.duration, false);
-                let (bones, _, right) = self.skin_pose(&pose);
-                if l.two_handed() {
-                    right
-                } else {
-                    self.skeleton
-                        .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &bones)
-                }
-            };
-            Some([
-                socket(l.stance_clip().unwrap_or(CLIP_ID_IDLE))?,
-                socket(l.guard_clips()?.0)?,
-            ])
-        };
-        let grip = |item: &Option<Mesh>, weapon: Option<EquippedWeapon>| {
+        let grip = |item: &Option<Mesh>| {
             item.as_ref()
                 .and_then(|(_, m)| m.socket_world_matrix(1, &m.compute_bind_pose_matrices()))
-                .map_or(Mat4::IDENTITY, |g| {
-                    let shield = weapon.is_some_and(|w| w.class == WeaponClass::Shield);
-                    let poses = if shield { shield_poses() } else { None };
-                    rigid_grip(g, poses, l.two_handed())
-                })
+                .map_or(Mat4::IDENTITY, |g| g.inverse())
         };
-        (self.weapon_grip, self.shield_grip) = (
-            grip(&self.right_weapon, Some(primary)),
-            grip(&self.shield, l.left[0]),
-        );
+        self.weapon_grip = grip(&self.right_weapon);
+        self.shield_grip = grip(&self.shield);
         use AttackKind::*;
         let resolve = |code: u32| {
             let prefix = format!(
@@ -366,6 +400,7 @@ impl LoadedPlayerAssets {
         };
         let mut attacks = HashMap::new();
         let mut dual = HashMap::new();
+        let mut left = HashMap::new();
         for (i, kind) in [
             Light(0),
             Light(1),
@@ -392,6 +427,12 @@ impl LoadedPlayerAssets {
                 attacks.insert(kind, key);
             }
             if i < 4
+                && let Some(w) = l.left_melee()
+                && let Some(key) = resolve(w.motions[0][i])
+            {
+                left.insert(kind, key);
+            }
+            if i < 4
                 && l.stance() == WeaponStance::Powerstance
                 && let Some(key) = resolve(primary.motions[2][i])
             {
@@ -400,12 +441,26 @@ impl LoadedPlayerAssets {
         }
         // Sample every other tick through the first swing. Cache by model
         // as well as clip because several weapons share animations.
-        if let Some((_, mesh)) = &self.right_weapon
-            && let Some(tip) = mesh.socket_world_matrix(161, &mesh.compute_bind_pose_matrices())
-        {
-            let point = self.weapon_grip.transform_point3(tip.w_axis.truncate());
-            for name in attacks.values().chain(dual.values()) {
-                let key = (primary.model, name.clone());
+        for (weapon, item, grip, bank) in [
+            (
+                Some(primary),
+                &self.right_weapon,
+                self.weapon_grip,
+                &attacks,
+            ),
+            (Some(primary), &self.right_weapon, self.weapon_grip, &dual),
+            (l.left_melee(), &self.shield, self.shield_grip, &left),
+        ] {
+            let (Some(w), Some((_, mesh))) = (weapon, item) else {
+                continue;
+            };
+            let Some(tip) = mesh.socket_world_matrix(161, &mesh.compute_bind_pose_matrices())
+            else {
+                continue;
+            };
+            let point = grip.transform_point3(tip.w_axis.truncate());
+            for name in bank.values() {
+                let key = (w.model, name.clone());
                 if self.kit.peaks.contains_key(&key) {
                     continue;
                 }
@@ -423,6 +478,7 @@ impl LoadedPlayerAssets {
                 }
             }
         }
+        self.resolved_clips.left = left;
         self.resolved_clips.attacks = attacks;
         self.resolved_clips.dual = dual;
     }
@@ -461,6 +517,8 @@ fn retail_kit() {
         (47, 64),
         (46, 46),
         (43, 36),
+        (590, 90),
+        (764, 100),
         (767, 70),
         (766, 90),
     ] {
@@ -470,6 +528,32 @@ fn retail_kit() {
         if stance == 86 {
             a.kit.loadout.cycle(true);
             a.kit.loadout.cycle(true);
+        }
+        a.bind_gear();
+        let one = if stance == 86 { 973 } else { 972 };
+        assert_eq!(a.guard_clip(), Some(a.clips_by_id[&one].as_str()));
+        for gait in [5, 47, 46, 43, 70, 72, 71, 69] {
+            for t in [0., 0.2, 0.4, 0.6] {
+                let mut pose = a.sample_pose(Some(&a.clips_by_id[&gait]), t, true);
+                let bones = a.skin_pose(&pose).0;
+                let hand = a.skeleton.socket_world_matrix(21, &bones).unwrap();
+                let plate = a.item_transform(hand, true, &bones);
+                let elbow = plate.inverse() * bones[10].w_axis;
+                assert!(elbow.z >= -1e-5, "gait {gait} t={t} elbow={elbow:?}");
+                let layer = a.upper_pose(a.guard_clip(), 20. / 60., false, &pose);
+                crate::pose::PoseBlender::upper_body(
+                    &a.rig.as_ref().unwrap().bone_names,
+                    &mut pose,
+                    layer,
+                    false,
+                    1.,
+                );
+                let bones = a.skin_pose(&pose).0;
+                let socket = a.skeleton.socket_world_matrix(21, &bones).unwrap();
+                let item = a.item_transform(socket, true, &bones);
+                assert!(item.z_axis.z > 0.85, "guard {one} gait {gait} {item:?}");
+                assert!(item.y_axis.y > 0.99);
+            }
         }
         a.kit.loadout.toggle(true);
         a.bind_gear();
@@ -492,8 +576,9 @@ fn retail_kit() {
                         true,
                         1.,
                     );
-                    let socket = a.skin_pose(&pose).2.unwrap();
-                    let transform = socket * a.weapon_grip;
+                    let (bones, _, socket) = a.skin_pose(&pose);
+                    let socket = socket.unwrap();
+                    let transform = a.item_transform(socket, false, &bones);
                     let face = transform.transform_vector3(glam::Vec3::NEG_Z);
                     if gait == 5 && t == 0. {
                         println!(
@@ -576,6 +661,34 @@ fn retail_kit() {
                 assert_eq!(a.resolved_clips.attacks[&kind], a.clips_by_id[&id]);
             }
         }
+        let shield = a.kit.loadout.left[0];
+        a.kit.loadout.left[0] = a.kit.loadout.right[0];
+        a.bind_gear();
+        let left = a.left_moveset().unwrap();
+        for (kind, id) in roles.into_iter().zip(banks[1]).take(4) {
+            assert_eq!(a.resolved_clips.left[&kind], a.clips_by_id[&id]);
+            let step = left.step(kind).unwrap();
+            let expected = match id {
+                389 => Some((77, 36)),
+                407 => Some((86, 36)),
+                214 => Some((122, 42)),
+                193 => Some((132, 63)),
+                383 => Some((106, 52)),
+                236 => Some((136, 65)),
+                _ => None,
+            };
+            if let Some(timing) = expected {
+                assert_eq!((step.duration_frames, step.combo_cancel_frame), timing);
+            }
+            assert_eq!(
+                step.duration_frames,
+                a.moveset(WeaponStance::OneHanded)
+                    .step(kind)
+                    .unwrap()
+                    .duration_frames
+            );
+        }
+        a.kit.loadout.left[0] = shield;
         a.kit.loadout.cycle(false);
     }
     a.kit.loadout.cycle(true);
