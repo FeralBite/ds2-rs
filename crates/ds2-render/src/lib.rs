@@ -661,7 +661,8 @@ mod tests {
 
         let skin_mats = [Mat4::from_translation(Vec3::new(0.0, 0.25, 0.0))];
         scene
-            .set_player_actor(
+            .set_actor(
+                0,
                 &renderer,
                 &textures,
                 char_world,

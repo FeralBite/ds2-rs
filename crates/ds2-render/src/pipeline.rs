@@ -457,6 +457,7 @@ pub struct ScenePipeline {
     pub pipeline_double_sided: wgpu::RenderPipeline,
     pub blended_culled: wgpu::RenderPipeline,
     pub blended_double_sided: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
     pub debug_line_pipeline: wgpu::RenderPipeline,
     pub camera_buffer: wgpu::Buffer,
     pub lighting_buffer: wgpu::Buffer,
@@ -632,46 +633,50 @@ impl ScenePipeline {
                 bind_group_layouts: &[Some(&global_layout)],
                 immediate_size: 0,
             });
-        let debug_line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ds2-debug-line-pipeline"),
-            layout: Some(&debug_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &debug_shader,
-                entry_point: Some("vs_line"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(DebugLineVertex::layout())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &debug_shader,
-                entry_point: Some("fs_line"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_lines = |compare| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ds2-debug-line-pipeline"),
+                layout: Some(&debug_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &debug_shader,
+                    entry_point: Some("vs_line"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(DebugLineVertex::layout())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(compare),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &debug_shader,
+                    entry_point: Some("fs_line"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
+        let debug_line_pipeline = make_lines(wgpu::CompareFunction::LessEqual);
+        let overlay_pipeline = make_lines(wgpu::CompareFunction::Always);
         let camera_init = CameraUniform::from_matrix(Mat4::IDENTITY, glam::Vec3::ZERO);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ds2-camera-uniform"),
@@ -733,6 +738,7 @@ impl ScenePipeline {
             blended_culled,
             blended_double_sided,
             debug_line_pipeline,
+            overlay_pipeline,
             camera_buffer,
             lighting_buffer,
             global_bind_group,
@@ -772,7 +778,7 @@ struct GpuAttachedItem {
     instance_buffer: wgpu::Buffer,
 }
 
-struct GpuPlayerActor {
+struct GpuActor {
     instance_buffer: wgpu::Buffer,
     parts: Vec<GpuSkinnedPart>,
     attached_items: Vec<GpuAttachedItem>,
@@ -805,7 +811,9 @@ pub struct GpuScene {
     _textures: Vec<GpuTexture>,
     material_bind_groups: Vec<wgpu::BindGroup>,
     models: Vec<GpuModel>,
-    player_actor: Option<GpuPlayerActor>,
+    actors: std::collections::BTreeMap<usize, GpuActor>,
+    overlay: Option<wgpu::Buffer>,
+    overlay_count: u32,
     debug_line_buffer: Option<wgpu::Buffer>,
     debug_line_vertex_count: u32,
     debug_wireframe_visible: bool,
@@ -874,17 +882,20 @@ impl GpuScene {
             _textures: gpu_textures,
             material_bind_groups,
             models,
-            player_actor: None,
+            actors: Default::default(),
+            overlay: None,
+            overlay_count: 0,
             debug_line_buffer: None,
             debug_line_vertex_count: 0,
             debug_wireframe_visible: false,
         })
     }
 
-    /// Uploads a skinned player character (multiple armor/body parts) and rigidly attached items
+    /// Uploads a skinned character (multiple armor/body parts) and rigidly attached items
     /// (weapons/shields) to render alongside static map geometry.
-    pub fn set_player_actor(
+    pub fn set_actor(
         &mut self,
+        id: usize,
         renderer: &Renderer,
         textures_by_stem: &HashMap<String, DdsImage>,
         character_world: Mat4,
@@ -898,7 +909,7 @@ impl GpuScene {
 
         let inst_data = [InstanceTransform::from_mat4(character_world)];
         let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ds2-player-instance"),
+            label: Some("ds2-actor-instance"),
             contents: bytemuck::cast_slice(&inst_data),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
@@ -921,12 +932,14 @@ impl GpuScene {
             }
             let palette = BonePaletteUniform::from_matrices(part.skin_matrices);
             let bone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ds2-player-bone-palette"),
+                label: Some("ds2-actor-bone-palette"),
                 contents: bytemuck::bytes_of(&palette),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST,
             });
             let bone_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ds2-player-bone-bg"),
+                label: Some("ds2-actor-bone-bg"),
                 layout: &self.pipeline.bone_bind_group_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
@@ -969,24 +982,28 @@ impl GpuScene {
             });
         }
 
-        self.player_actor = Some(GpuPlayerActor {
-            instance_buffer,
-            parts,
-            attached_items,
-        });
+        self.actors.insert(
+            id,
+            GpuActor {
+                instance_buffer,
+                parts,
+                attached_items,
+            },
+        );
         Ok(())
     }
 
-    /// Updates the player character's world matrix, per-part bone palettes, and attached item
+    /// Updates the character's world matrix, per-part bone palettes, and attached item
     /// world matrices without rebuilding GPU geometry buffers.
-    pub fn update_player_actor(
-        &mut self,
+    pub fn update_actor(
+        &self,
+        id: usize,
         renderer: &Renderer,
         character_world: Mat4,
         part_palettes: &[&[Mat4]],
         attached_worlds: &[Mat4],
     ) {
-        let Some(actor) = &self.player_actor else {
+        let Some(actor) = self.actors.get(&id) else {
             return;
         };
         let char_inst = InstanceTransform::from_mat4(character_world);
@@ -1075,6 +1092,97 @@ impl GpuScene {
             });
         self.debug_line_buffer = Some(buf);
         self.debug_line_vertex_count = verts.len() as u32;
+    }
+
+    /// Stream combat volumes independently of the static map wireframe.
+    pub fn combat_overlay(
+        &mut self,
+        renderer: &Renderer,
+        camera: &CameraUniform,
+        lock: Option<Vec3>,
+        capsules: &[([Vec3; 2], f32, [f32; 4])],
+    ) {
+        let mut vertices = Vec::new();
+        let mut line = |a: Vec3, b: Vec3, color| {
+            vertices.extend([a, b].map(|p| DebugLineVertex {
+                position: p.to_array(),
+                color,
+            }))
+        };
+        let circle = |i: usize| (i as f32 * std::f32::consts::TAU / 32.).sin_cos();
+        if self.debug_wireframe_visible {
+            for &([a, b], r, color) in capsules {
+                let axis = (b - a).normalize_or(Vec3::Y);
+                let (u, v) = axis.any_orthonormal_pair();
+                for i in 0..32 {
+                    let offset = |j| {
+                        let (s, c) = circle(j);
+                        (u * s + v * c) * r
+                    };
+                    for p in [a, b] {
+                        line(p + offset(i), p + offset(i + 1), color);
+                    }
+                    if i % 8 == 0 {
+                        line(a + offset(i), b + offset(i), color);
+                    }
+                    if i < 16 {
+                        for (p, d) in [(a, -axis), (b, axis)] {
+                            for side in [u, v] {
+                                let arc = |j| {
+                                    let (s, c) = circle(j);
+                                    p + (side * c + d * s) * r
+                                };
+                                line(arc(i), arc(i + 1), color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(chest) = lock {
+            // Billboard at constant screen size, even at the lock break distance.
+            let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+            let inverse = vp.inverse();
+            let center = vp * chest.extend(1.);
+            if center.w > 0. {
+                let right = inverse.x_axis.truncate().normalize();
+                let up = inverse.y_axis.truncate();
+                for (radius, color) in [
+                    (0.023, [0., 0., 0., 1.]),
+                    (0.020, [1., 1., 1., 1.]),
+                    (0.017, [1., 1., 1., 1.]),
+                    (0.014, [0., 0., 0., 1.]),
+                ] {
+                    let point = |i| {
+                        let (s, c) = circle(i);
+                        chest + (right * up.length() * c + up * s) * radius * center.w
+                    };
+                    for i in 0..32 {
+                        line(point(i), point(i + 1), color);
+                    }
+                }
+            }
+        }
+        self.overlay_count = vertices.len() as u32;
+        if vertices.is_empty() {
+            return;
+        }
+        let bytes = bytemuck::cast_slice(&vertices);
+        if self
+            .overlay
+            .as_ref()
+            .is_none_or(|b| b.size() < bytes.len() as u64)
+        {
+            self.overlay = Some(renderer.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("combat lines"),
+                size: bytes.len().next_power_of_two() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        renderer
+            .queue()
+            .write_buffer(self.overlay.as_ref().unwrap(), 0, bytes);
     }
 
     /// Shows or hides the uploaded debug wireframe bounding boxes.
@@ -1193,7 +1301,7 @@ impl GpuScene {
                         );
                     }
                 }
-                if let Some(actor) = &self.player_actor {
+                for actor in self.actors.values() {
                     for part in &actor.parts {
                         draw(
                             &part.submeshes,
@@ -1216,6 +1324,14 @@ impl GpuScene {
                 pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
                 pass.set_vertex_buffer(0, line_buf.slice(..));
                 pass.draw(0..self.debug_line_vertex_count, 0..1);
+            }
+            if self.overlay_count > 0
+                && let Some(buffer) = &self.overlay
+            {
+                pass.set_pipeline(&self.pipeline.overlay_pipeline);
+                pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..self.overlay_count, 0..1);
             }
         }
 
@@ -1658,6 +1774,62 @@ mod tests {
     use crate::tests::synthetic_bc1_dds_4x4;
 
     #[test]
+    fn actors_keep_independent_gpu_palettes() {
+        let renderer = Renderer::new_headless(true).unwrap();
+        let mut scene = GpuScene::upload(
+            &renderer,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap();
+        let body = crate::tests::synthetic_map();
+        let parts = [SkinnedMeshInput {
+            name: "body",
+            flver: &body,
+            skin_matrices: &[],
+        }];
+        for id in 0..2 {
+            scene
+                .set_actor(id, &renderer, &HashMap::new(), Mat4::IDENTITY, &parts, &[])
+                .unwrap();
+        }
+        let transforms = [Mat4::from_translation(Vec3::X), Mat4::from_rotation_y(1.)];
+        for (id, m) in transforms.iter().enumerate() {
+            scene.update_actor(id, &renderer, *m, &[std::slice::from_ref(m)], &[]);
+        }
+        let device = renderer.device();
+        let size = std::mem::size_of::<BonePaletteUniform>() as u64;
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size * 2,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for id in 0..2 {
+            encoder.copy_buffer_to_buffer(
+                &scene.actors[&id].parts[0].bone_buffer,
+                0,
+                &read,
+                id as u64 * size,
+                size,
+            );
+        }
+        renderer.queue().submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = read.slice(..).get_mapped_range().unwrap();
+        for (data, m) in bytes.chunks_exact(size as usize).zip(transforms) {
+            assert_eq!(
+                data,
+                bytemuck::bytes_of(&BonePaletteUniform::from_matrices(&[m]))
+            );
+        }
+    }
+
+    #[test]
     fn skipped_part_does_not_shift_bone_uniforms() {
         let renderer = Renderer::new_headless(true).unwrap();
         let textures = HashMap::new();
@@ -1677,9 +1849,9 @@ mod tests {
             skin_matrices: &[],
         });
         scene
-            .set_player_actor(&renderer, &textures, Mat4::IDENTITY, &parts, &[])
+            .set_actor(0, &renderer, &textures, Mat4::IDENTITY, &parts, &[])
             .unwrap();
-        let uploaded = &scene.player_actor.as_ref().unwrap().parts;
+        let uploaded = &scene.actors[&0].parts;
         assert_eq!(uploaded.len(), 1);
         assert_eq!(uploaded[0].palette_index, 1);
     }

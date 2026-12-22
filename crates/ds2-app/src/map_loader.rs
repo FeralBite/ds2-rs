@@ -1,6 +1,8 @@
 //! VFS map scene loader combining `.msb` placements, `.tpfbhd`/`.tpfbdt` textures, and
 //! `.mapbhd`/`.mapbdt` `FLVER2` models.
 
+mod enemy;
+pub use enemy::EnemyAssets;
 mod rig_debug;
 mod skinning;
 use skinning::PartSkin;
@@ -92,6 +94,7 @@ pub struct LoadedMapScene {
     pub connect_collision_parts_loaded: usize,
     pub object_collision_parts_loaded: usize,
     pub player_assets: Option<LoadedPlayerAssets>,
+    pub enemy_assets: Option<EnemyAssets>,
 }
 
 // Majula's large instanced boulders have only partial coverage in the baked
@@ -261,9 +264,9 @@ fn write_player_clips(
     Ok(())
 }
 
-// The c0001 clips cover every channel except CharacterWorldSpaceTM. Ignore
+// The c0001 and c1000 clips cover every channel except CharacterWorldSpaceTM. Ignore
 // unrelated or partial maps rather than silently assigning a limb twice.
-fn player_channel_map(bundle: &MorphemeBundle) -> Option<&[u16]> {
+fn full_channel_map(bundle: &MorphemeBundle) -> Option<&[u16]> {
     let rig = bundle.rigs.first()?;
     let n = rig.bone_names.len();
     let first = usize::from(rig.bone_names.first()? == "CharacterWorldSpaceTM");
@@ -317,7 +320,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     let rig = bundle.rigs.first().context("missing AnimRigDef")?;
     let clip = roll.context("missing FastRoll")?;
     let time = clip.duration * 0.5;
-    let pose = rig.sample_pose(player_channel_map(&bundle), &clip, time, false);
+    let pose = rig.sample_pose(full_channel_map(&bundle), &clip, time, false);
     let bind = rig
         .world(&rig.bind_locals)
         .context("invalid AnimRigDef bind pose")?;
@@ -753,7 +756,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     );
                     rig = Some(first_rig.clone());
                 }
-                anim_to_rig = player_channel_map(&bundle).map(<[u16]>::to_vec);
+                anim_to_rig = full_channel_map(&bundle).map(<[u16]>::to_vec);
             } else if lower.ends_with(".nsa")
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
             {
@@ -1180,6 +1183,17 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         connect_collision_parts_loaded,
         object_collision_parts_loaded,
         player_assets,
+        enemy_assets: if map_id == crate::DEFAULT_MAP_ID {
+            match EnemyAssets::load(vfs) {
+                Ok(assets) => Some(assets),
+                Err(error) => {
+                    warn!(%error,"c1000 unavailable, skipping test enemies");
+                    None
+                }
+            }
+        } else {
+            None
+        },
     })
 }
 
@@ -1256,7 +1270,7 @@ mod tests {
             anim_to_rig_maps: vec![vec![1], vec![2, 2], vec![0, 1], vec![1, 3], vec![2, 1]],
             ..Default::default()
         };
-        assert_eq!(player_channel_map(&bundle), Some([2, 1].as_slice()));
+        assert_eq!(full_channel_map(&bundle), Some([2, 1].as_slice()));
     }
 
     #[test]

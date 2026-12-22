@@ -123,6 +123,9 @@ pub struct CollisionWorld {
     convex_vertex_count: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct OpponentCollider(ColliderHandle);
+
 impl Default for CollisionWorld {
     fn default() -> Self {
         Self::new()
@@ -291,6 +294,23 @@ impl CollisionWorld {
             hit.time_of_impact,
             Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z),
         ))
+    }
+
+    /// Stationary opponents use separate movement and damage volumes.
+    pub fn add_opponent(&mut self, foot: Vec3) -> OpponentCollider {
+        let center = foot + Vec3::Y * 0.94;
+        OpponentCollider(
+            self.world.colliders.insert(
+                ColliderBuilder::capsule_y(0.62, 0.32)
+                    .translation(Vector::from_array(center.to_array()))
+                    .build(),
+            ),
+        )
+    }
+
+    pub fn set_opponent_alive(&mut self, handle: OpponentCollider, alive: bool) {
+        self.world.colliders[handle.0].set_enabled(alive);
+        self.step();
     }
 
     /// Returns a reference to the underlying `rapier3d` [`PhysicsWorld`].
@@ -476,11 +496,13 @@ pub struct PlayerCharacterController {
     pub heavy_attack: bool,
     pub moveset: MovesetSpec,
     pub tuning: LocomotionTuning,
+    pub attack_instance_id: u64,
     pub attack_kind: AttackKind,
     attack_step: AttackStepSpec,
     pub jump_phase: JumpPhase,
     pub phase_frame: u32,
     pub pivot_frame: u32,
+    travel_direction: Vec3,
     speed: f32,
     jump_launch_speed: f32,
     dodge: DodgeSprintInput,
@@ -495,12 +517,14 @@ impl PlayerCharacterController {
         let moveset = MovesetSpec::default();
         Self {
             tuning: LocomotionTuning::default(),
+            attack_instance_id: 0,
             attack_kind: AttackKind::Light(0),
             attack_step: moveset.r1_chain[0],
             moveset,
             jump_phase: JumpPhase::Takeoff,
             phase_frame: 0,
             pivot_frame: 0,
+            travel_direction: Vec3::Z,
             speed: 0.,
             jump_launch_speed: 0.,
             position: spawn_position,
@@ -667,6 +691,7 @@ impl PlayerCharacterController {
             dodge: step.roll_cancel_frame.max(startup + active),
             movement: step.move_cancel_frame.max(startup + active),
         });
+        self.attack_instance_id += 1;
         self.attack_kind = kind;
         self.attack_step = step;
         self.heavy_attack = heavy;
@@ -820,7 +845,7 @@ impl PlayerCharacterController {
                     } else {
                         self.gait = gait;
                     }
-                    if !input.strafe {
+                    if !input.strafe || can_sprint {
                         self.facing_yaw = turn_towards(
                             self.facing_yaw,
                             wish_dir.x.atan2(wish_dir.z),
@@ -834,15 +859,16 @@ impl PlayerCharacterController {
                     let target = if braking { 0. } else { speed };
                     self.speed +=
                         (target - self.speed).clamp(-tune.braking * dt, tune.acceleration * dt);
-                    horiz_vel = if input.strafe {
+                    self.travel_direction = if input.strafe && !can_sprint {
                         wish_dir
                     } else {
                         forward(self.facing_yaw)
-                    } * self.speed;
+                    };
+                    horiz_vel = self.travel_direction * self.speed;
                     let _ = self.state_machine.transition(ActionState::Locomotion);
                 } else {
                     self.speed = (self.speed - tune.braking * dt).max(0.);
-                    horiz_vel = forward(self.facing_yaw) * self.speed;
+                    horiz_vel = self.travel_direction * self.speed;
                     self.gait = LocomotionGait::Idle;
                     let _ = self.state_machine.transition(ActionState::Idle);
                 }
@@ -904,7 +930,12 @@ impl PlayerCharacterController {
                 ..
             } => {
                 self.gait = LocomotionGait::Attack;
-                if frame < self.attack_step.windup_turn_frames.min(startup) && stick_mag > 0. {
+                if input.strafe && frame < startup {
+                    self.facing_yaw = turn_towards(self.facing_yaw, input.camera_yaw, 18.);
+                } else if !input.strafe
+                    && frame < self.attack_step.windup_turn_frames.min(startup)
+                    && stick_mag > 0.
+                {
                     self.facing_yaw = turn_towards(
                         self.facing_yaw,
                         wish_dir.x.atan2(wish_dir.z),
@@ -922,6 +953,9 @@ impl PlayerCharacterController {
             }
         }
 
+        if input.strafe && matches!(self.gait, LocomotionGait::Idle | LocomotionGait::Strafe) {
+            self.facing_yaw = turn_towards(self.facing_yaw, input.camera_yaw, tune.turn_rate);
+        }
         self.sprint_retap_frames =
             if self.gait == LocomotionGait::Jog || self.gait == LocomotionGait::Walk {
                 self.sprint_retap_frames.saturating_sub(1)
@@ -1100,6 +1134,7 @@ mod tests {
                 vec![AttackKind::Light(1), AttackKind::Light(0)]
             };
             for kind in steps {
+                let instance = player.attack_instance_id;
                 let cancel = player.attack_step.combo_cancel_frame;
                 for frame in 1..=cancel {
                     let input = if frame == cancel - 3 {
@@ -1111,6 +1146,7 @@ mod tests {
                     assert_eq!(player.playback_state.current_frame(), frame % cancel);
                 }
                 assert_eq!(player.attack_kind, kind);
+                assert_eq!(player.attack_instance_id, instance + 1);
             }
             for _ in 1..player.attack_step.duration_frames {
                 player.step_frame(&world, &Default::default());
@@ -1301,6 +1337,52 @@ mod tests {
             );
             assert!((player.facing_yaw - rate * FIXED_DT_60HZ).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn defeated_opponent_stops_blocking_until_respawn() {
+        let mut world = CollisionWorld::new();
+        let body = world.add_opponent(Vec3::Z * 2.);
+        world.step();
+        let blocked = |w: &CollisionWorld| w.cast_ray_normal(Vec3::Y, Vec3::Z, 3.).is_some();
+        assert!(blocked(&world));
+        world.set_opponent_alive(body, false);
+        assert!(!blocked(&world));
+        world.set_opponent_alive(body, true);
+        assert!(blocked(&world));
+    }
+
+    #[test]
+    fn locked_movement_separates_facing_from_travel() {
+        let (world, mut p) = grounded_player();
+        let mut input = LocomotionInput {
+            strafe: true,
+            move_stick: Vec2::X,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            p.step_frame(&world, &input);
+        }
+        assert!(p.position.x > 0.7 && p.position.z.abs() < 0.01);
+        assert_eq!(p.facing_yaw, 0.);
+        input.sprint = true;
+        for _ in 0..20 {
+            p.step_frame(&world, &input);
+        }
+        assert_eq!(p.gait, LocomotionGait::Sprint);
+        assert!((p.facing_yaw - std::f32::consts::FRAC_PI_2).abs() < 0.01);
+        input.attack_pressed = true;
+        for _ in 0..12 {
+            p.step_frame(&world, &input);
+            input.attack_pressed = false;
+        }
+        assert!(p.facing_yaw.abs() < 0.01);
+        let (_, mut p) = grounded_player();
+        input.sprint = false;
+        input.roll_pressed = true;
+        input.camera_yaw = std::f32::consts::FRAC_PI_2;
+        p.step_frame(&world, &input);
+        assert!(p.facing_yaw.cos() < -0.99);
     }
 
     #[test]
