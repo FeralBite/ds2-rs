@@ -35,6 +35,12 @@ pub enum ActionState {
         iframes: u32,
         total_frames: u32,
     },
+    StanceSwitch {
+        frame: u32,
+        clip: i32,
+        duration: u32,
+        change: crate::equipment::GearChange,
+    },
     Jump {
         frame: u32,
         clip_frames: u32,
@@ -78,24 +84,15 @@ impl ActionState {
     /// Returns the default 60 Hz cancel-window start frame for locked actions, if any.
     pub fn default_cancel_start_frame(&self) -> Option<u32> {
         match *self {
-            ActionState::Roll { total_frames, .. } => {
-                if total_frames >= 100 {
-                    Some(crate::FAT_ROLL_CANCEL_FRAME.min(total_frames))
-                } else {
-                    Some(crate::FAST_ROLL_CANCEL_FRAME.min(total_frames))
-                }
+            ActionState::Roll { total_frames, .. } | ActionState::Backstep { total_frames, .. } => {
+                Some(total_frames)
             }
-            ActionState::Backstep { total_frames, .. } => Some(24.min(total_frames)),
             ActionState::Attack {
                 startup,
                 active,
                 recovery,
                 ..
-            } => Some(
-                startup
-                    .saturating_add(active)
-                    .saturating_add(recovery.div_ceil(2)),
-            ),
+            } => Some(startup.saturating_add(active).saturating_add(recovery)),
             _ => None,
         }
     }
@@ -103,7 +100,8 @@ impl ActionState {
     /// Returns the current frame index for timed states (`0` for non-timed states).
     pub fn current_frame(&self) -> u32 {
         match *self {
-            ActionState::Parry { frame, .. }
+            ActionState::StanceSwitch { frame, .. }
+            | ActionState::Parry { frame, .. }
             | ActionState::Critical { frame, .. }
             | ActionState::BackstabAttempt { frame, .. }
             | ActionState::GuardRecoil { frame }
@@ -121,6 +119,7 @@ impl ActionState {
 pub(crate) enum Command {
     Light,
     Heavy,
+    Parry,
     Roll,
     Backstep,
 }
@@ -275,6 +274,9 @@ impl CharacterStateMachine {
             .and_then(|(cmd, left)| (left > 1).then(|| (cmd, left - 1)));
         use ActionState::*;
         let timed = match &mut self.state {
+            StanceSwitch {
+                frame, duration, ..
+            } => Some((frame, *duration)),
             GuardRecoil { frame } => Some((frame, 24)),
             GuardBroken { frame } => Some((frame, 100)),
             Parry {
@@ -296,6 +298,7 @@ impl CharacterStateMachine {
             *frame = frame.saturating_add(1);
             if *frame >= end {
                 self.state = Idle;
+                self.windows = None;
                 self.cancel_start_override = None;
             }
             return;
@@ -347,6 +350,7 @@ impl CharacterStateMachine {
                 let next = frame.saturating_add(1);
                 if next >= total_frames {
                     self.cancel_start_override = None;
+                    self.windows = None;
                     ActionState::Idle
                 } else {
                     ActionState::Backstep {

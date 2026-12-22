@@ -362,6 +362,8 @@ pub(super) struct Encounter {
     pub player: Combatant,
     pub shield: ShieldSpec,
     pub blocking: bool,
+    pub attachments: [Option<Mat4>; 2],
+    riposte_requested: bool,
     pub guard_item: Option<Mat4>,
     pub guard_riposte: bool,
     paired: Option<usize>,
@@ -384,6 +386,8 @@ impl Default for Encounter {
             player: player_fighter(),
             shield: Default::default(),
             blocking: false,
+            attachments: [None; 2],
+            riposte_requested: false,
             guard_item: None,
             guard_riposte: false,
             paired: None,
@@ -478,6 +482,7 @@ impl Encounter {
             WeaponStance::OneHanded
         });
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
+        player.parry_spec = l.guard().filter(|_| !l.two_handed());
         self.shield = l.guard().unwrap_or_default();
         self.packets = [
             w.packet(l.attrs, l.two_handed()),
@@ -567,6 +572,8 @@ impl Encounter {
         self.player = player_fighter();
         self.paired = None;
         self.blocking = false;
+        self.attachments = [None; 2];
+        self.riposte_requested = false;
         self.guard_item = None;
         self.guard_riposte = false;
         self.death_ticks = 0;
@@ -598,6 +605,20 @@ impl Encounter {
             ActionState::BackstabAttempt { .. } | ActionState::Critical { .. }
         ) {
             self.paired = None;
+        }
+        // A confirmed parry can reserve its contextual riposte, but cannot
+        // skip the shield recovery. Recheck range and victim at handoff.
+        if let ActionState::Parry { frame, .. } = state {
+            if frame >= 50 {
+                input.attack_pressed |= std::mem::take(&mut self.riposte_requested);
+            } else if input.attack_pressed
+                && self.enemies.iter().any(|e| e.ai.state == AiState::Parried)
+            {
+                self.riposte_requested = true;
+                input.attack_pressed = false;
+            }
+        } else {
+            self.riposte_requested = false;
         }
         if input.attack_pressed && !input.dual_pressed && player.stamina > 0. {
             for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
@@ -637,21 +658,6 @@ impl Encounter {
                         break;
                     }
                 }
-            }
-        } else if input.parry_pressed {
-            if player.grounded
-                && !player.exhausted
-                && self
-                    .shield
-                    .parry(&mut player.state_machine, &mut player.stamina)
-            {
-                player.start_regen_delay();
-                println!("[PARRY] start");
-            } else {
-                println!(
-                    "[PARRY] rejected grounded={} stamina={} state={state:?}",
-                    player.grounded, player.stamina
-                );
             }
         }
         if let Some(i) = self.paired {
@@ -729,6 +735,14 @@ impl Encounter {
             }
         ) {
             self.reach = Reach::for_action(player.playback_state, foot, player.facing_yaw);
+            if let Some(reach) = &mut self.reach
+                && reach.parry
+                && let Some(item) = self.guard_item
+            {
+                let segment = [-0.20, 0.20].map(|y| item.transform_point3(Vec3::Y * y));
+                reach.shape.start = segment;
+                reach.shape.end = segment;
+            }
         }
         let hurt = Sweep {
             start: player_hurt(previous_foot),
@@ -1007,6 +1021,15 @@ impl Encounter {
         camera: &ds2_render::CameraUniform,
     ) {
         let mut shapes = Vec::new();
+        for item in self.attachments.into_iter().flatten() {
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                shapes.push((
+                    [item.w_axis.truncate(), item.transform_point3(axis * 0.16)],
+                    0.,
+                    axis.extend(1.).to_array(),
+                ));
+            }
+        }
         // Draw the animated attachment in addition to the gameplay reach.
         if let Some(item) = self.guard_item {
             shapes.push((
@@ -1091,7 +1114,14 @@ fn retail_majula_melee() -> anyhow::Result<()> {
             socket.unwrap() * player.weapon_grip,
         );
         let blade = matrix.transform_point3(tip) - matrix.transform_point3(base);
-        assert!(blade.normalize().z > 0.75, "clip {id}: {blade:?}");
+        assert!(
+            blade.normalize().z > 0.45
+                && blade.normalize().abs_diff_eq(
+                    -socket.unwrap().y_axis.truncate() * Vec3::new(-1., 1., -1.),
+                    1e-4
+                ),
+            "clip {id}: {blade:?}"
+        );
     }
     let mut fallback = weapon.clone();
     fallback.dummies.clear();
@@ -1248,8 +1278,8 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         app.tick(Vec2::Y);
     }
     // The second linked heavy reaches full extension around tick 62.
-    for tick in 0..115 {
-        app.queued.heavy_attack_pressed = matches!(tick, 0 | 35);
+    for tick in 0..145 {
+        app.queued.heavy_attack_pressed = matches!(tick, 0 | 48);
         app.tick(Vec2::ZERO);
     }
     assert_eq!(app.player.attack_kind, ds2_core::AttackKind::Heavy(1));
@@ -1258,11 +1288,47 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     app.gpu_scene = Some(gpu);
     app.renderer = Some(renderer);
     use winit::keyboard::KeyCode::*;
+    for hold in [false, true] {
+        app.gear(KeyX, hold);
+        app.gear(Digit1, false);
+        for tick in 0..30 {
+            app.tick(Vec2::ZERO);
+            assert_eq!(app.shield.is_some(), tick < 15);
+        }
+        app.key_block = true;
+        for _ in 0..25 {
+            app.tick(Vec2::Y);
+        }
+        assert!(app.encounter.blocking);
+        assert_eq!(app.encounter.guard_item, app.weapon);
+        app.key_block = false;
+        app.gear(KeyX, false);
+        for _ in 0..20 {
+            app.tick(Vec2::ZERO);
+        }
+        assert!(app.shield.is_some());
+        assert_eq!(
+            app.scene
+                .player_assets
+                .as_ref()
+                .unwrap()
+                .kit
+                .loadout
+                .stance(),
+            WeaponStance::OneHanded
+        );
+    }
     for key in [Digit1, Digit1, Digit1, F6, F7, Digit2] {
         app.gear(key, false);
+        for _ in 0..30 {
+            app.tick(Vec2::ZERO);
+        }
         assert!(app.fatal_error.is_none());
     }
     app.gear(KeyX, true);
+    for _ in 0..30 {
+        app.tick(Vec2::ZERO);
+    }
     assert_eq!(app.player.equip_load.roll_tier, ds2_core::RollTier::Fat);
     assert!(app.player.dual_moveset.is_some());
     for _ in 0..35 {
@@ -1442,7 +1508,7 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         assert!(
             (shield_pose * handle)
                 .w_axis
-                .abs_diff_eq(socket.w_axis + socket.z_axis * 0.025, 1e-5)
+                .abs_diff_eq(socket.w_axis, 1e-5)
         );
         assert!((-shield_pose.z_axis).dot(socket.z_axis) > 0.98);
         if id == 5 {
@@ -1488,6 +1554,20 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     ));
     assert_eq!(app.encounter.player.hp, 750);
     app.queued.attack_pressed = true;
+    for _ in 0..54 {
+        if matches!(
+            app.player.state_machine.state(),
+            ActionState::Critical { .. }
+        ) {
+            break;
+        }
+        assert_eq!(app.encounter.enemies[0].fighter.hp, 420);
+        app.tick(Vec2::ZERO);
+    }
+    assert!(matches!(
+        app.player.playback_state,
+        ActionState::Critical { frame: 0, .. }
+    ));
     for _ in 0..115 {
         app.tick(Vec2::ZERO);
     }

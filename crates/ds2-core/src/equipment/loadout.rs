@@ -92,7 +92,58 @@ pub struct PlayerLoadout {
     pub rings: [Option<EquippedRing>; 4],
     stance: WeaponStance,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GearChange {
+    Cycle { left: bool },
+    Toggle { hold: bool },
+}
+
+/// Forward, back, left and right SideWalk / SideWalkJog clips.
+pub fn strafe_clip(stick: glam::Vec2) -> i32 {
+    let index = if stick.x.abs() > stick.y.abs() {
+        if stick.x > 0. { 3 } else { 2 }
+    } else if stick.y > 0. {
+        0
+    } else {
+        1
+    };
+    if crate::apply_sotfs_analog_deadzone(stick).length() >= 0.5 {
+        [55, 58, 57, 54][index]
+    } else {
+        [70, 72, 71, 69][index]
+    }
+}
+
 impl PlayerLoadout {
+    pub fn apply_change(&mut self, change: GearChange) {
+        match change {
+            GearChange::Cycle { left } => self.cycle(left),
+            GearChange::Toggle { hold } => self.toggle(hold),
+        }
+    }
+
+    pub fn switch_action(&self, change: GearChange) -> crate::ActionState {
+        let mut target = self.clone();
+        target.apply_change(change);
+        let (clip, duration) = match change {
+            GearChange::Cycle { left: true } => (117, 30),
+            GearChange::Cycle { left: false } => (24, 30),
+            _ => match target.stance() {
+                WeaponStance::OneHanded => (29, 20),
+                WeaponStance::Powerstance if target.stance_clip() == Some(99) => (99, 40),
+                WeaponStance::Powerstance => (101, 30),
+                WeaponStance::TwoHandedRight => (116, 30),
+                WeaponStance::TwoHandedLeft => (117, 30),
+            },
+        };
+        crate::ActionState::StanceSwitch {
+            frame: 0,
+            clip,
+            duration,
+            change,
+        }
+    }
+
     /// Viewer test presets. At 68.5 units VIT 10 overloads the kit,
     /// while VIT 40 lets the Royal Soldier's Ring cross the fast threshold.
     pub fn cycle_test_vitality(&mut self) {
@@ -116,6 +167,26 @@ impl PlayerLoadout {
             (_, Shield) if self.primary()?.model == 1010 => 86,
             (_, Shield) => 85,
         })
+    }
+
+    /// The _03_ bank is walk for a00 and attacks for weapon families.
+    /// Hold the class pose over each shared gait, including lock-on strafes.
+    pub fn stance_gait(
+        &self,
+        gait: crate::LocomotionGait,
+        stick: glam::Vec2,
+    ) -> Option<(i32, i32)> {
+        use crate::LocomotionGait::*;
+        let pose = self.stance_clip()?;
+        let base = match gait {
+            Idle => 5,
+            Walk => 47,
+            Jog => 46,
+            Sprint => 43,
+            Strafe => strafe_clip(stick),
+            _ => return None,
+        };
+        Some((base, pose))
     }
 
     /// Raise (hold last sample, reverse on release) and light contact.
@@ -232,32 +303,31 @@ impl PlayerLoadout {
     }
 }
 
-/// Shield Dummy 1 has -Z toward the emblem. Dummy 21 uses +Z out.
-/// For Dummy 20 take the midpoint of the stance and raised guard forward
-/// directions expressed in the sword socket frame. Keep the grip rigid
-/// through bashes. The small shield has a different wrist twist.
-pub fn shield_grip(handle: glam::Mat4, right: bool, small: bool) -> glam::Mat4 {
-    use glam::{Mat4, Vec3};
-    let rotation = if right {
-        let (normal, down) = if small {
-            (Vec3::new(-0.68, 0.39, -0.13), Vec3::new(0.18, 0.82, -0.54))
-        } else {
-            (Vec3::new(-0.77, 0.28, 0.12), Vec3::new(-0.06, 0.96, 0.28))
-        };
-        let z = -normal.normalize();
-        let y = z.cross(down).normalize();
-        Mat4::from_cols(
-            y.cross(z).extend(0.),
-            y.extend(0.),
-            z.extend(0.),
-            glam::Vec4::W,
-        )
-    } else {
-        Mat4::from_rotation_y(std::f32::consts::PI)
+/// Socket and grip are already in FLVER coordinates. For shields, use
+/// the authored rest and guard wrists to fit a single rigid handle frame.
+/// Plate -Z faces away from the palm and +Y points to the top edge.
+pub fn rigid_grip(
+    handle: glam::Mat4,
+    shield_poses: Option<[glam::Mat4; 2]>,
+    two_handed: bool,
+) -> glam::Mat4 {
+    use glam::{Mat4, Vec3, Vec4};
+    let Some([rest, raised]) = shield_poses else {
+        return handle.inverse();
     };
-    rotation
-        * Mat4::from_translation(Vec3::NEG_Z * if right { 0.045 } else { 0.025 })
-        * handle.inverse()
+    let rest = rest.inverse();
+    let raised = raised.inverse();
+    // The offhand rests at the character's left (+X). Two-hand guards
+    // carry the plate in front (-Z) in both poses.
+    let inward = if two_handed { Vec3::Z } else { Vec3::NEG_X };
+    let z = (rest.transform_vector3(inward) + raised.transform_vector3(Vec3::Z))
+        .normalize_or(Vec3::NEG_Z);
+    let down = rest.transform_vector3(Vec3::NEG_Y) + raised.transform_vector3(Vec3::NEG_Y);
+    let x = down
+        .reject_from_normalized(z)
+        .normalize_or(z.any_orthonormal_vector());
+    let basis = Mat4::from_cols(x.extend(0.), z.cross(x).extend(0.), z.extend(0.), Vec4::W);
+    basis * handle.inverse()
 }
 
 #[cfg(test)]
@@ -379,18 +449,108 @@ mod tests {
     }
 
     #[test]
-    fn shield_faces_forward_in_sampled_socket_frames() {
+    fn rigid_socket_aligns_handle_and_outward_axes() {
         use glam::{Mat4, Vec3};
-        for (right, small, forward) in [
-            (false, false, Vec3::new(0.017, -0.287, 0.958)),
-            (true, false, Vec3::new(-0.93, 0.05, -0.36)),
-            (true, false, Vec3::new(-0.608, 0.514, 0.605)),
-            (true, true, Vec3::new(-0.89, -0.10, -0.44)),
-            (true, true, Vec3::new(-0.461, 0.871, 0.171)),
+        let swap = Mat4::from_cols(
+            Vec3::X.extend(0.),
+            Vec3::Z.extend(0.),
+            Vec3::Y.extend(0.),
+            glam::Vec4::W,
+        );
+        for side in [-1., 1.] {
+            let bone = swap
+                * (Mat4::from_translation(Vec3::X * side) * Mat4::from_rotation_z(side))
+                * swap;
+            let socket = bone * Mat4::from_translation(Vec3::Z * 0.1);
+            for shield in [false, true] {
+                let handle = Mat4::from_translation(Vec3::X * 0.03) * Mat4::from_rotation_y(side);
+                let poses = shield.then_some([socket, socket]);
+                let item = socket * rigid_grip(handle, poses, true);
+                assert!((item * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
+                let (axis, expected) = if shield {
+                    (Vec3::NEG_Z, Vec3::NEG_Z.extend(0.))
+                } else {
+                    (Vec3::NEG_Y, -socket.y_axis)
+                };
+                assert!(
+                    item.transform_vector3(handle.transform_vector3(axis))
+                        .abs_diff_eq(expected.truncate(), 1e-5)
+                );
+                assert!((item.determinant() - 1.).abs() < 1e-5);
+            }
+        }
+    }
+    #[test]
+    fn two_hand_gaits_keep_class_pose() {
+        use crate::LocomotionGait::*;
+        use glam::Vec2;
+        for (class, pose) in [
+            (WeaponClass::Knife, 94),
+            (WeaponClass::StraightSword, 92),
+            (WeaponClass::Greatsword, 91),
+            (WeaponClass::Shield, 85),
         ] {
-            let grip = shield_grip(Mat4::IDENTITY, right, small);
-            assert!(grip.transform_vector3(Vec3::NEG_Z).dot(forward) > 0.7);
-            assert!(grip.w_axis.truncate().dot(forward) > 0.02);
+            for left in [true, false] {
+                let mut l = PlayerLoadout::default();
+                l.right[0] = Some(weapon(class, 10.));
+                l.left[0] = l.right[0];
+                l.toggle(left);
+                for (gait, stick, id) in [
+                    (Idle, Vec2::ZERO, 5),
+                    (Walk, Vec2::Y, 47),
+                    (Jog, Vec2::Y, 46),
+                    (Sprint, Vec2::Y, 43),
+                    (Strafe, Vec2::X, 54),
+                    (Strafe, -Vec2::X * 0.4, 71),
+                ] {
+                    assert_eq!(l.stance_gait(gait, stick), Some((id, pose)));
+                }
+            }
+        }
+    }
+    #[test]
+    fn switches_commit_once_at_midpoint() {
+        use crate::ActionState::*;
+        use GearChange::*;
+        let mut l = PlayerLoadout::default();
+        let knife = weapon(WeaponClass::Knife, 12.);
+        l.right = [Some(knife); 3];
+        l.left = [Some(weapon(WeaponClass::Shield, 12.)), Some(knife), None];
+        l.attrs.strength = 99;
+        l.attrs.dexterity = 99;
+        let tap = Toggle { hold: false };
+        let hold = Toggle { hold: true };
+        let mut sm = crate::CharacterStateMachine::new();
+        for (change, id, target) in [
+            (tap, 116, TwoHandedRight),
+            (tap, 29, OneHanded),
+            (hold, 117, TwoHandedLeft),
+            (tap, 29, OneHanded),
+            (Cycle { left: false }, 24, OneHanded),
+            (Cycle { left: true }, 117, OneHanded),
+            (hold, 101, Powerstance),
+            (tap, 29, OneHanded),
+        ] {
+            sm.transition(l.switch_action(change)).unwrap();
+            while let StanceSwitch {
+                frame,
+                clip,
+                duration,
+                ..
+            } = sm.state()
+            {
+                assert_eq!(clip, id);
+                assert!(sm.transition(l.switch_action(tap)).is_err());
+                if frame == duration / 2 {
+                    l.apply_change(change);
+                }
+                sm.tick_frame();
+            }
+            for _ in 0..80 {
+                sm.tick_frame();
+                assert_eq!(sm.state(), Idle);
+                assert_eq!(l.stance(), target);
+            }
         }
     }
     #[test]

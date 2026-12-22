@@ -55,6 +55,11 @@ impl ShieldSpec {
             active: self.active,
             recovery: self.recovery,
         });
+        fsm.set_windows(crate::state_machine::CancelFrames {
+            combo: 50,
+            dodge: 60,
+            movement: 66,
+        });
         *stamina -= self.stamina_cost.max(0.);
         true
     }
@@ -201,7 +206,7 @@ impl CriticalSpec {
         let confirming = self.kind == CriticalKind::Backstab
             && matches!(player.state(), ActionState::BackstabAttempt { frame, confirm } if (confirm..=GRAB_END).contains(&frame));
         let follow_up = self.kind == CriticalKind::Riposte
-            && matches!(player.state(), ActionState::Parry { .. });
+            && matches!(player.state(), ActionState::Parry { frame: 50.., .. });
         if !free(player.state()) && !confirming && !follow_up {
             return false;
         }

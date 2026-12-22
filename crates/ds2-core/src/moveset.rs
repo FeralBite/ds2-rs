@@ -18,6 +18,11 @@ pub struct AttackStepSpec {
     pub active: u32,
     pub windup_turn_frames: u32,
     pub combo_cancel_frame: u32,
+    #[serde(default)]
+    pub attack_handoffs: Option<[u32; 4]>,
+    /// Keep the stamina cooldown independent of voluntary handoffs.
+    #[serde(default)]
+    pub recovery_start: Option<u32>,
     pub roll_cancel_frame: u32,
     pub move_cancel_frame: u32,
     pub fallback_distance: f32,
@@ -41,7 +46,20 @@ impl Default for MovesetSpec {
 impl MovesetSpec {
     /// Fallback profile for simulations without an equipment catalog.
     pub fn dagger_1h() -> Self {
-        Self::baseline()
+        use AttackKind::*;
+        let mut spec = Self::baseline();
+        for (kind, id, duration) in [
+            (Light(0), 228, 90),
+            (Light(1), 222, 90),
+            (Heavy(0), 164, 120),
+            (Heavy(1), 326, 120),
+            (RollingAttack, 340, 120),
+            (BackstepAttack, 362, 120),
+            (RunningAttack, 362, 120),
+        ] {
+            spec.bind_handoffs(kind, id, duration);
+        }
+        spec
     }
     pub(crate) fn baseline() -> Self {
         let mut spec = Self::one_handed(90, 120, 120);
@@ -83,6 +101,8 @@ impl MovesetSpec {
             active: 6,
             windup_turn_frames: 8,
             combo_cancel_frame: 21,
+            attack_handoffs: None,
+            recovery_start: None,
             roll_cancel_frame: 24,
             move_cancel_frame: 29,
             fallback_distance: 0.62,
@@ -94,6 +114,8 @@ impl MovesetSpec {
             active: 8,
             windup_turn_frames: 15,
             combo_cancel_frame: 35,
+            attack_handoffs: None,
+            recovery_start: None,
             roll_cancel_frame: 40,
             move_cancel_frame: 47,
             fallback_distance: 0.94,
@@ -140,14 +162,7 @@ impl MovesetSpec {
     /// Center the contact interval on measured blade travel and keep
     /// cancellation after contact. Clip ticks use unscaled authored time.
     pub fn fit_clip(&mut self, kind: AttackKind, duration: u32, peak: u32) {
-        use AttackKind::*;
-        let step = match kind {
-            Light(i) => self.r1_chain.get_mut(i),
-            Heavy(i) => self.r2_chain.get_mut(i),
-            RunningAttack => Some(&mut self.running_attack),
-            BackstepAttack => Some(&mut self.backstep_attack),
-            RollingAttack => Some(&mut self.rolling_attack),
-        };
+        let step = self.step_mut(kind);
         let Some(step) = step else { return };
         if duration < step.active || peak >= duration {
             return;
@@ -160,6 +175,83 @@ impl MovesetSpec {
         step.combo_cancel_frame = step.combo_cancel_frame.max(end + 3).min(duration);
         step.roll_cancel_frame = step.roll_cancel_frame.max(end + 5).min(duration);
         step.move_cancel_frame = step.move_cancel_frame.max(end + 10).min(duration);
+    }
+
+    fn step_mut(&mut self, kind: AttackKind) -> Option<&mut AttackStepSpec> {
+        use AttackKind::*;
+        match kind {
+            Light(i) => self.r1_chain.get_mut(i),
+            Heavy(i) => self.r2_chain.get_mut(i),
+            RunningAttack => Some(&mut self.running_attack),
+            BackstepAttack => Some(&mut self.backstep_attack),
+            RollingAttack => Some(&mut self.rolling_attack),
+        }
+    }
+
+    /// c0001 CancelControl duration ends, converted to 60 Hz ticks.
+    /// Attack1L/H, Attack2L/H, Avoid, Move. Keep authored contact intact
+    /// when a sampled weapon peak falls after a control event.
+    pub fn bind_handoffs(&mut self, kind: AttackKind, id: i32, duration: u32) {
+        let mut frames = match id {
+            228 => [42, 48, 28, 36, 46, 58],
+            222 => [34, 40, 28, 36, 40, 52],
+            164 => [48, 54, 40, 51, 50, 72],
+            326 => [48, 60, 48, 60, 54, 76],
+            362 => [60, 60, 60, 60, 54, 72],
+            340 => [56, 60, 50, 54, 54, 74],
+            389 => [40, 46, 40, 46, 40, 56],
+            377 => [40, 44, 40, 44, 40, 56],
+            407 => [44, 50, 36, 46, 54, 76],
+            237 => [54, 68, 50, 60, 60, 82],
+            500 => [60, 60, 60, 60, 54, 76],
+            476 => [46, 50, 42, 46, 40, 52],
+            301 => [48, 50, 43, 51, 58, 80],
+            282 => [50, 54, 46, 50, 62, 84],
+            308 => [46, 46, 46, 46, 54, 76],
+            325 => [60, 60, 60, 60, 69, 94],
+            361 => [48, 54, 48, 54, 60, 80],
+            214 => [40, 54, 40, 51, 50, 70],
+            251 => [44, 54, 42, 51, 54, 74],
+            193 => [54, 64, 50, 60, 78, 94],
+            172 => [48, 54, 46, 50, 63, 88],
+            227 => [68, 74, 64, 68, 84, 100],
+            220 => [68, 74, 64, 68, 84, 100],
+            156 => [100, 100, 100, 100, 100, 130],
+            328 => [90, 100, 90, 100, 106, 136],
+            352 => [76, 80, 76, 80, 82, 98],
+            331 => [60, 60, 60, 60, 60, 78],
+            383 => [64, 70, 64, 70, 78, 100],
+            370 => [68, 68, 98, 98, 82, 104],
+            236 => [62, 76, 57, 73, 87, 110],
+            209 => [62, 76, 57, 73, 71, 96],
+            490 => [76, 80, 76, 80, 79, 100],
+            475 => [76, 80, 72, 76, 77, 96],
+            417 => [44, 54, 40, 51, 54, 76],
+            427 => [44, 54, 40, 51, 54, 76],
+            438 => [44, 54, 40, 51, 56, 76],
+            292 => [54, 68, 50, 60, 64, 76],
+            276 => [66, 68, 66, 68, 64, 76],
+            312 => [68, 90, 63, 68, 68, 110],
+            346 => [70, 70, 70, 70, 80, 82],
+            _ => [duration; 6],
+        };
+        let Some(step) = self.step_mut(kind) else {
+            return;
+        };
+        step.duration_frames = duration;
+        for f in &mut frames {
+            *f = (*f).max(step.startup + step.active).min(duration);
+        }
+        let [light, heavy, left_light, left_heavy, dodge, movement] = frames;
+        step.recovery_start.get_or_insert(step.move_cancel_frame);
+        step.attack_handoffs = Some([light, heavy, left_light, left_heavy]);
+        step.combo_cancel_frame = if matches!(kind, AttackKind::Heavy(_)) {
+            heavy
+        } else {
+            light
+        };
+        step.roll_cancel_frame = dodge;
+        step.move_cancel_frame = movement;
     }
 
     pub fn step(&self, kind: AttackKind) -> Option<AttackStepSpec> {

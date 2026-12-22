@@ -62,7 +62,43 @@ pub const FAT_ROLL_CANCEL_FRAME: u32 = 60;
 /// Backstep total duration (60 Hz frames).
 pub const BACKSTEP_TOTAL_FRAMES: u32 = 70;
 /// Backstep cancel window start frame.
-pub const BACKSTEP_CANCEL_FRAME: u32 = 24;
+pub const BACKSTEP_CANCEL_FRAME: u32 = 30;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BackstepSpec {
+    pub clip: i32,
+    pub frames: u32,
+    pub distance: f32,
+    pub cost: f32,
+    pub attack: u32,
+    pub dodge: u32,
+}
+impl RollTier {
+    pub fn backstep(self) -> Option<BackstepSpec> {
+        let (clip, frames, distance, cost, attack, dodge) = match self {
+            Self::Fast => (
+                767,
+                BACKSTEP_TOTAL_FRAMES,
+                2.304276,
+                BACKSTEP_STAMINA_COST,
+                BACKSTEP_CANCEL_FRAME,
+                28,
+            ),
+            // ShortTired trajectory and CancelControl. Cost is a tuning
+            // fallback, using the roll budget for a heavy dodge.
+            Self::Fat => (766, 90, 0.499885, ROLL_STAMINA_COST, 40, 34),
+            _ => return None,
+        };
+        Some(BackstepSpec {
+            clip,
+            frames,
+            distance,
+            cost,
+            attack,
+            dodge,
+        })
+    }
+}
 /// Maximum press-to-release duration (seconds) for a tap to trigger a dodge rather than Sprint.
 pub const DODGE_TAP_MAX_DURATION_SEC: f32 = 0.250;
 
@@ -532,6 +568,7 @@ pub struct ActionClipFrames {
     pub fast_roll: Option<u32>,
     pub fat_roll: Option<u32>,
     pub backstep: Option<u32>,
+    pub fat_backstep: Option<u32>,
     pub attack: Option<u32>,
     pub heavy_attack: Option<u32>,
     pub jump: Option<u32>,
@@ -686,6 +723,7 @@ pub struct PlayerCharacterController {
     pub heavy_attack: bool,
     pub moveset: MovesetSpec,
     pub dual_moveset: Option<MovesetSpec>,
+    pub parry_spec: Option<crate::defense::ShieldSpec>,
     pub dual_attack: bool,
     buffered_dual: bool,
     pub tuning: LocomotionTuning,
@@ -715,6 +753,7 @@ impl PlayerCharacterController {
             attack_step: moveset.r1_chain[0],
             moveset,
             dual_moveset: None,
+            parry_spec: None,
             dual_attack: false,
             buffered_dual: false,
             jump_phase: JumpPhase::Takeoff,
@@ -815,8 +854,7 @@ impl PlayerCharacterController {
         }
         self.spend_stamina(ROLL_STAMINA_COST)?;
         self.state_machine.transition(next)?;
-        // CancelControl_Attack1L/2L ends before Avoid. Movement shares
-        // the dodge window so holding a direction cannot eat a queued roll.
+        // No Move event on these tracks. Only a matching command can hand off early.
         self.state_machine.set_windows(CancelFrames {
             combo: if self.equip_load.roll_tier == RollTier::Fast {
                 30
@@ -824,7 +862,7 @@ impl PlayerCharacterController {
                 52
             },
             dodge: cancel_frame,
-            movement: cancel_frame,
+            movement: total_frames,
         });
         self.action_direction = if world_dir.length_squared() > 1e-4 {
             world_dir.normalize()
@@ -838,18 +876,31 @@ impl PlayerCharacterController {
 
     /// Requests a backstep honoring stamina and cancel windows.
     pub fn try_backstep(&mut self) -> Result<(), StateTransitionError> {
+        let spec = self
+            .equip_load
+            .roll_tier
+            .backstep()
+            .ok_or(StateTransitionError::EquipLoadBlocked)?;
         let next = ActionState::Backstep {
             frame: 0,
             startup_frames: BACKSTEP_STARTUP_FRAMES_60FPS,
             iframes: self.backstep_iframes_60fps,
-            total_frames: self.clip_frames.backstep.unwrap_or(BACKSTEP_TOTAL_FRAMES),
+            total_frames: if self.equip_load.roll_tier == RollTier::Fast {
+                self.clip_frames.backstep.unwrap_or(spec.frames)
+            } else {
+                self.clip_frames.fat_backstep.unwrap_or(spec.frames)
+            },
         };
         if !self.state_machine.can_enter(next) {
             return Err(StateTransitionError::ActionLocked);
         }
-        self.spend_stamina(BACKSTEP_STAMINA_COST)?;
-        self.state_machine
-            .transition_with_cancel_window(next, Some(BACKSTEP_CANCEL_FRAME))?;
+        self.spend_stamina(spec.cost)?;
+        self.state_machine.transition(next)?;
+        self.state_machine.set_windows(CancelFrames {
+            combo: spec.attack,
+            dodge: spec.dodge,
+            movement: spec.frames,
+        });
         let (sy, cy) = self.facing_yaw.sin_cos();
         self.action_direction = Vec3::new(-sy, 0.0, -cy);
         Ok(())
@@ -876,6 +927,12 @@ impl PlayerCharacterController {
             return Err(StateTransitionError::ActionLocked);
         }
         let dual = self.buffered_dual && self.dual_moveset.is_some();
+        if let ActionState::Attack { frame, .. } = self.state_machine.state()
+            && let Some(handoffs) = self.attack_step.attack_handoffs
+            && frame < handoffs[usize::from(heavy) + 2 * usize::from(dual)]
+        {
+            return Err(StateTransitionError::ActionLocked);
+        }
         let moveset = if dual {
             self.dual_moveset.as_ref().unwrap()
         } else {
@@ -904,6 +961,10 @@ impl PlayerCharacterController {
             self.clip_frames.attack
         } {
             step.duration_frames = total;
+            step.attack_handoffs = None;
+            step.recovery_start = None;
+            step.combo_cancel_frame = total;
+            step.roll_cancel_frame = total;
             step.move_cancel_frame = total;
             step.windup_turn_frames = 0;
         }
@@ -922,7 +983,10 @@ impl PlayerCharacterController {
         self.spend_stamina(step.stamina_cost)?;
         self.state_machine.transition(next)?;
         self.state_machine.set_windows(CancelFrames {
-            combo: step.combo_cancel_frame.max(startup + active),
+            combo: step
+                .attack_handoffs
+                .map_or(step.combo_cancel_frame, |a| *a.iter().min().unwrap())
+                .max(startup + active),
             dodge: step.roll_cancel_frame.max(startup + active),
             movement: step.move_cancel_frame.max(startup + active),
         });
@@ -942,7 +1006,7 @@ impl PlayerCharacterController {
     }
 
     fn start_jump(&mut self) -> Result<(), StateTransitionError> {
-        if !self.state_machine.is_in_cancel_window() {
+        if !self.state_machine.can_enter(ActionState::Locomotion) {
             return Err(StateTransitionError::ActionLocked);
         }
         self.spend_stamina(30.0)?;
@@ -1009,6 +1073,8 @@ impl PlayerCharacterController {
             } else {
                 self.state_machine.buffer(Command::Backstep);
             }
+        } else if input.parry_pressed && self.parry_spec.is_some() {
+            self.state_machine.buffer(Command::Parry);
         } else if input.heavy_attack_pressed {
             self.buffered_dual = input.dual_pressed;
             self.state_machine.buffer(Command::Heavy);
@@ -1021,6 +1087,20 @@ impl PlayerCharacterController {
                 Command::Light | Command::Heavy => self.start_attack(cmd == Command::Heavy),
                 Command::Roll => self.try_roll(self.buffered_roll_dir),
                 Command::Backstep => self.try_backstep(),
+                Command::Parry if !crate::defense::free(self.state_machine.state()) => {
+                    Err(StateTransitionError::ActionLocked)
+                }
+                Command::Parry => {
+                    if self.grounded
+                        && !self.exhausted
+                        && self.parry_spec.is_some_and(|shield| {
+                            shield.parry(&mut self.state_machine, &mut self.stamina)
+                        })
+                    {
+                        self.start_regen_delay();
+                    }
+                    Ok(())
+                }
             };
             if result != Err(StateTransitionError::ActionLocked) {
                 self.state_machine.clear_buffer();
@@ -1029,7 +1109,7 @@ impl PlayerCharacterController {
         if stick_mag > 0.
             && matches!(
                 self.state_machine.state(),
-                ActionState::Attack { .. } | ActionState::Roll { .. }
+                ActionState::Attack { .. } | ActionState::Roll { .. } | ActionState::Parry { .. }
             )
             && self.state_machine.pending().is_none()
         {
@@ -1160,10 +1240,11 @@ impl PlayerCharacterController {
                 ..
             } => {
                 self.gait = LocomotionGait::Backstep;
-                // Keep the measured 2.304 m impulse independent of the recovery length.
-                let travel = total_frames.clamp(1, BACKSTEP_CANCEL_FRAME);
+                let spec = self.equip_load.roll_tier.backstep();
+                let travel = total_frames.clamp(1, 24);
+                let distance = spec.map_or(0., |s| s.distance);
                 if frame < travel {
-                    horiz_vel = self.action_direction * (2.304 / (travel as f32 * dt));
+                    horiz_vel = self.action_direction * (distance / (travel as f32 * dt));
                 }
             }
             ActionState::Attack {
@@ -1234,14 +1315,27 @@ impl PlayerCharacterController {
                 self.stamina_delay_frames = STAMINA_REGEN_DELAY_FRAMES;
             }
         } else if self.stamina_delay_frames > 0 {
-            // Start the cooldown at recovery, not at the first windup tick.
-            if !matches!(
-                self.state_machine.state(),
-                ActionState::Roll { .. }
-                    | ActionState::Attack { .. }
-                    | ActionState::Backstep { .. }
-            ) || self.state_machine.can_enter(ActionState::Locomotion)
-            {
+            // The dodge cooldown starts at recovery even with no queued action.
+            let recovering = match self.state_machine.state() {
+                ActionState::Roll { frame, .. } => {
+                    frame
+                        >= if self.equip_load.roll_tier == RollTier::Fast {
+                            FAST_ROLL_CANCEL_FRAME
+                        } else {
+                            FAT_ROLL_CANCEL_FRAME
+                        }
+                }
+                ActionState::Backstep { frame, .. } => frame >= 24,
+                ActionState::Attack { frame, .. } => {
+                    frame
+                        >= self
+                            .attack_step
+                            .recovery_start
+                            .unwrap_or(self.attack_step.move_cancel_frame)
+                }
+                _ => true,
+            };
+            if recovering {
                 self.stamina_delay_frames -= 1;
             }
         } else {
@@ -1414,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn dagger_active_taps_wait_for_the_requested_window() {
+    fn dagger_late_taps_wait_for_the_requested_window() {
         for heavy in [false, true] {
             for cmd in [Command::Light, Command::Heavy, Command::Roll] {
                 let (world, mut p) = grounded_player();
@@ -1423,9 +1517,9 @@ mod tests {
                 let cancel = if cmd == Command::Roll {
                     step.roll_cancel_frame
                 } else {
-                    step.combo_cancel_frame
+                    step.attack_handoffs.unwrap()[usize::from(cmd == Command::Heavy)]
                 };
-                let tap = step.startup + step.active - 1;
+                let tap = cancel - 5;
                 assert!(cancel > tap);
                 for frame in 0..=cancel {
                     p.step_frame(
@@ -1500,6 +1594,110 @@ mod tests {
                 assert_eq!(p.gait == LocomotionGait::Attack, frame == cancel);
             }
             assert_eq!(p.attack_kind, kind);
+        }
+    }
+
+    #[test]
+    fn rolls_resist_movement_and_buffer_parry_at_end() {
+        for (tier, total) in [(RollTier::Fast, 92), (RollTier::Fat, 108)] {
+            let (world, mut p) = flat_jump_world();
+            p.equip_load.roll_tier = tier;
+            p.parry_spec = Some(Default::default());
+            p.try_roll(Vec3::Z).unwrap();
+            for frame in 0..total {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        block: true,
+                        move_stick: Vec2::X,
+                        attack_pressed: frame == 1,
+                        roll_pressed: frame == 20,
+                        parry_pressed: frame == total - 8,
+                        ..Default::default()
+                    },
+                );
+                assert!(matches!(p.playback_state,ActionState::Roll{frame:f,..} if f==frame));
+            }
+            for frame in 0..=50 {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        block: true,
+                        move_stick: Vec2::Y,
+                        attack_pressed: frame == 45,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    matches!(p.playback_state, ActionState::Parry { .. }),
+                    frame < 50
+                );
+            }
+            assert!(matches!(
+                p.playback_state,
+                ActionState::Attack { frame: 0, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn retail_commitment_and_load_tiers() {
+        for (weight, clip) in [
+            (33.24, Some(767)),
+            (33.25, Some(766)),
+            (47.5, Some(766)),
+            (47.51, None),
+        ] {
+            let (world, mut p) = grounded_player();
+            p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
+            let spec = p.equip_load.roll_tier.backstep();
+            assert_eq!(spec.map(|s| s.clip), clip);
+            let Some(spec) = spec else {
+                assert_eq!(
+                    p.try_backstep(),
+                    Err(StateTransitionError::EquipLoadBlocked)
+                );
+                continue;
+            };
+            p.try_backstep().unwrap();
+            for frame in 0..=spec.attack {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        move_stick: Vec2::X,
+                        block: true,
+                        roll_pressed: frame == 1,
+                        attack_pressed: frame == spec.attack - 4,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(p.gait == LocomotionGait::Backstep, frame < spec.attack);
+            }
+            assert_eq!(p.attack_kind, AttackKind::BackstepAttack);
+        }
+        for (cmd, end) in [
+            (Command::Light, 42),
+            (Command::Heavy, 48),
+            (Command::Roll, 46),
+        ] {
+            let (world, mut p) = grounded_player();
+            p.moveset.bind_handoffs(AttackKind::Light(0), 228, 90);
+            p.try_attack().unwrap();
+            for frame in 0..=end {
+                let press = frame == end - 4;
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        move_stick: Vec2::Y,
+                        block: true,
+                        attack_pressed: frame == 1 || press && cmd == Command::Light,
+                        heavy_attack_pressed: press && cmd == Command::Heavy,
+                        roll_pressed: frame == 20 || press && cmd == Command::Roll,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(p.playback_state.current_frame(), frame % end);
+            }
         }
     }
 
@@ -1815,7 +2013,7 @@ mod tests {
                     },
                 );
             }
-            let frames = if moving { FAST_ROLL_CANCEL_FRAME } else { 70 };
+            let frames = if moving { FAST_ROLL_TOTAL_FRAMES } else { 70 };
             let mut invulnerable = 0;
             for frame in 0..frames {
                 let stick = if frame > 0 {
@@ -2072,7 +2270,7 @@ mod tests {
             let (world, mut player) = grounded_player();
             player.clip_frames = ActionClipFrames {
                 fat_roll: Some(96),
-                backstep: Some(73),
+                fat_backstep: Some(73),
                 attack: Some(81),
                 ..Default::default()
             };
@@ -2224,7 +2422,7 @@ mod tests {
         assert!(sm.is_in_cancel_window());
         assert!(sm.transition(ActionState::Locomotion).is_ok());
 
-        // Attack cancel window opens at startup(12) + active(6) + ceil(16/2)(8) = 26
+        // Unprofiled attacks must finish their recovery.
         sm.transition(ActionState::Attack {
             frame: 0,
             startup: 12,
@@ -2232,14 +2430,14 @@ mod tests {
             recovery: 16,
         })
         .unwrap();
-        for _ in 0..25 {
+        for _ in 0..33 {
             sm.tick_frame();
         }
         assert_eq!(
             sm.transition(ActionState::Idle),
             Err(StateTransitionError::ActionLocked)
         );
-        sm.tick_frame(); // frame 26
+        sm.tick_frame(); // frame 34
         assert!(sm.transition(ActionState::Idle).is_ok());
     }
 
