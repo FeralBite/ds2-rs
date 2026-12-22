@@ -21,6 +21,7 @@ pub mod fmg;
 pub mod hkx;
 pub mod morpheme;
 pub mod msb;
+pub mod ngp;
 pub mod param;
 pub mod paramdef;
 pub mod regulation;

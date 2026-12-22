@@ -2,7 +2,9 @@ use super::*;
 use crate::map_loader::EnemyAssets;
 use ds2_core::{
     Combatant, DamagePacket, DefenseProfile, HitOutcome,
+    ai::{AiState, EnemyAiStateMachine},
     melee::{LockOn, Sweep, SwingHits, Target},
+    navmesh::NavMesh,
     physics::OpponentCollider,
 };
 use glam::Quat;
@@ -14,9 +16,17 @@ pub(super) struct Enemy {
     body: OpponentCollider,
     fighter: Combatant,
     blender: crate::pose::PoseBlender,
-    age: u32,
+    home: Vec3,
+    ai: EnemyAiStateMachine,
+    hits: SwingHits,
+    hand: [Vec3; 2],
+    route: Vec<Vec3>,
+    replan: u8,
     pub palette: Vec<Mat4>,
     chest: Vec3,
+}
+fn player_fighter() -> Combatant {
+    Combatant::new(750, 100., DefenseProfile::default())
 }
 fn fighter() -> Combatant {
     Combatant::new(
@@ -35,28 +45,71 @@ impl Enemy {
             self.foot,
         )
     }
-    fn pose(&mut self, assets: &EnemyAssets, player: Vec3) {
-        let dir = player - self.foot;
-        let seconds = self.age as f32 * FIXED_DT_60HZ;
-        let (clip, time, kind) = match self.fighter.fsm.state() {
-            ActionState::Dead => (&assets.death, seconds, PoseKind::Action),
-            ActionState::Stagger { remaining_frames } => (
-                &assets.stagger,
-                (24 - remaining_frames) as f32 * FIXED_DT_60HZ,
-                PoseKind::Action,
-            ),
-            _ => {
-                if dir.length() < 12. {
-                    self.yaw = dir.x.atan2(dir.z);
-                }
-                (&assets.idle, seconds, PoseKind::Loop)
+    fn steer(&mut self, world: &mut CollisionWorld, nav: Option<&NavMesh>, target: Vec3) {
+        use AiState::*;
+        let moving = matches!(self.ai.state, Chase | Leash);
+        if !moving {
+            self.replan = 0;
+        }
+        if !moving && !matches!(self.ai.state, CombatSpacing | Windup) {
+            return;
+        }
+        let mut goal = target;
+        if moving {
+            if self.replan == 0 {
+                self.route = nav
+                    .and_then(|n| n.path(self.foot, target))
+                    .unwrap_or_else(|| vec![target]);
+                self.route.reverse();
+                self.replan = 12;
             }
+            self.replan -= 1;
+            while self.route.len() > 1
+                && horizontal(*self.route.last().unwrap() - self.foot).length() < 0.12
+            {
+                self.route.pop();
+            }
+            let Some(&waypoint) = self.route.last() else {
+                return;
+            };
+            goal = waypoint;
+        }
+        let d = horizontal(goal - self.foot);
+        let angle = d.x.atan2(d.z) - self.yaw;
+        self.yaw += angle.sin().atan2(angle.cos()).clamp(-0.10, 0.10);
+        if moving && angle.cos() > 0.3 {
+            let delta = d.clamp_length_max(self.ai.spec.speed * FIXED_DT_60HZ);
+            self.foot = world.move_opponent(self.body, self.foot, delta);
+        }
+    }
+    fn pose(&mut self, assets: &EnemyAssets) {
+        use AiState::*;
+        let seconds = self.ai.frame as f32 * FIXED_DT_60HZ;
+        let (clip, time, kind) = match self.ai.state {
+            Dead => (&assets.death, seconds, PoseKind::Action),
+            Staggered => (
+                &assets.stagger,
+                seconds.min(assets.stagger.duration),
+                PoseKind::Reaction,
+            ),
+            Chase | Leash => (&assets.walk, seconds, PoseKind::Loop),
+            Windup | Attack | Recover => (
+                &assets.attack,
+                self.ai.attack_frame() as f32 * FIXED_DT_60HZ,
+                PoseKind::Attack,
+            ),
+            _ => (&assets.idle, seconds, PoseKind::Loop),
         };
+        let world = self.world();
         let pose = assets.sample(clip, time, kind == PoseKind::Loop);
         let current = self
             .blender
             .update(Some(&clip.name), kind, time, FIXED_DT_60HZ, pose);
         let (palette, chest) = assets.skin_pose(current);
+        let hand = world.transform_point3(assets.hand(current));
+        // A short melee segment extends from the posed fist along the swing radius.
+        let reach = horizontal(hand - world.transform_point3(chest)).normalize_or_zero();
+        self.hand = [hand, hand + reach * 0.86];
         self.palette = palette;
         self.chest = self.world().transform_point3(chest);
     }
@@ -74,14 +127,37 @@ impl Enemy {
 const HURT_RADIUS: f32 = 0.38;
 const BLADE_RADIUS: f32 = 0.065;
 
-#[derive(Default)]
+fn horizontal(mut v: Vec3) -> Vec3 {
+    v.y = 0.;
+    v
+}
+fn player_hurt(foot: Vec3) -> [Vec3; 2] {
+    [foot + Vec3::Y * 0.36, foot + Vec3::Y * 1.42]
+}
 pub(super) struct Encounter {
+    pub player: Combatant,
+    pub death_ticks: u32,
     pub enemies: Vec<Enemy>,
     pub lock: LockOn,
     hits: SwingHits,
     pub hitstop: u8,
     blade: Option<[Vec3; 2]>,
     active: Option<Sweep>,
+}
+
+impl Default for Encounter {
+    fn default() -> Self {
+        Self {
+            player: player_fighter(),
+            death_ticks: 0,
+            enemies: vec![],
+            lock: Default::default(),
+            hits: Default::default(),
+            hitstop: 0,
+            blade: None,
+            active: None,
+        }
+    }
 }
 
 fn blade_points(weapon: &ds2_formats::Flver2) -> Option<[Vec3; 2]> {
@@ -147,11 +223,16 @@ impl Encounter {
                 body: world.add_opponent(foot),
                 fighter: fighter(),
                 blender: Default::default(),
-                age: 0,
+                home: foot,
+                ai: Default::default(),
+                hits: Default::default(),
+                hand: [foot; 2],
+                route: vec![],
+                replan: 0,
                 palette: vec![],
                 chest: foot,
             };
-            enemy.pose(assets, MAJULA_PLAYER_SPAWN);
+            enemy.pose(assets);
             result.enemies.push(enemy);
         }
         world.step();
@@ -160,11 +241,22 @@ impl Encounter {
     pub fn reset(&mut self, world: &mut CollisionWorld, assets: &EnemyAssets) {
         for e in &mut self.enemies {
             e.fighter = fighter();
-            e.age = 0;
+            e.ai = EnemyAiStateMachine {
+                spec: e.ai.spec,
+                ..Default::default()
+            };
+            e.hits = Default::default();
+            e.foot = e.home;
+            e.yaw = std::f32::consts::PI;
+            e.replan = 0;
+            e.route.clear();
+            world.place_opponent(e.body, e.home);
             e.blender = Default::default();
-            e.pose(assets, MAJULA_PLAYER_SPAWN);
+            e.pose(assets);
             world.set_opponent_alive(e.body, true);
         }
+        self.player = player_fighter();
+        self.death_ticks = 0;
         self.lock = Default::default();
         self.hits = Default::default();
         self.active = None;
@@ -188,7 +280,9 @@ impl Encounter {
         &mut self,
         world: &mut CollisionWorld,
         assets: &EnemyAssets,
-        player: &PlayerCharacterController,
+        player: &mut PlayerCharacterController,
+        previous_foot: Vec3,
+        nav: Option<&NavMesh>,
         weapon: Option<[Mat4; 2]>,
     ) {
         self.active = weapon.zip(self.blade).map(|([a, b], points)| Sweep {
@@ -196,12 +290,60 @@ impl Encounter {
             end: points.map(|p| b.transform_point3(p)),
             radius: BLADE_RADIUS,
         });
+        self.player.tick_frame();
+        self.player.fsm = ds2_core::CharacterStateMachine::for_playback(player.playback_state);
+        self.player.stamina = player.stamina;
+        let foot = player.foot_position();
+        let hurt = Sweep {
+            start: player_hurt(previous_foot),
+            end: player_hurt(foot),
+            radius: 0.35,
+        };
         let mut contacts = Vec::new();
         for (index, e) in self.enemies.iter_mut().enumerate() {
             let start = e.hurt();
             e.fighter.tick_frame();
-            e.age = e.age.saturating_add(1);
-            e.pose(assets, player.foot_position());
+            let dir = horizontal(foot - e.foot);
+            let facing = Vec3::new(e.yaw.sin(), 0., e.yaw.cos()).dot(dir.normalize_or_zero());
+            let was = e.ai.state;
+            e.ai.tick(
+                e.fighter.fsm.state(),
+                foot.distance(e.foot),
+                facing,
+                horizontal(e.home - e.foot).length(),
+            );
+            if e.ai.state != was {
+                e.replan = 0;
+                if e.ai.state == AiState::Windup {
+                    let spec = e.ai.spec;
+                    let _ = e.fighter.fsm.transition(ActionState::Attack {
+                        frame: 0,
+                        startup: spec.startup,
+                        active: spec.active,
+                        recovery: spec.recovery,
+                    });
+                } else if e.ai.state == AiState::Leash {
+                    e.fighter.fsm = Default::default();
+                }
+            }
+            let goal = if e.ai.state == AiState::Leash {
+                e.home
+            } else {
+                foot
+            };
+            e.steer(world, nav, goal);
+            let hand = e.hand;
+            e.pose(assets);
+            if e.ai.state == AiState::Attack
+                && let Some(hit) = (Sweep {
+                    start: hand,
+                    end: e.hand,
+                    radius: 0.15,
+                })
+                .contact(hurt)
+            {
+                contacts.push((index, hit, true));
+            }
             if e.fighter.hp > 0
                 && let Some(blade) = self.active
                 && let Some(hit) = blade.contact(Sweep {
@@ -210,12 +352,32 @@ impl Encounter {
                     radius: HURT_RADIUS,
                 })
             {
-                contacts.push((index, hit));
+                contacts.push((index, hit, false));
             }
         }
-        contacts.sort_by(|a, b| a.1.time.total_cmp(&b.1.time));
-        for (index, hit) in contacts {
+        world.step();
+        contacts.sort_by(|a, b| a.1.time.total_cmp(&b.1.time).then(a.2.cmp(&b.2)));
+        for (index, hit, incoming) in contacts {
             let e = &mut self.enemies[index];
+            if incoming {
+                let spec = e.ai.spec;
+                let packet = DamagePacket::simple_physical(spec.damage, spec.poise_damage);
+                if let Some(HitOutcome::Hit {
+                    hp_damage,
+                    poise_broken,
+                }) = e.hits.strike(e.ai.swing, 0, &mut self.player, &packet)
+                {
+                    self.hitstop = 3;
+                    if poise_broken || self.player.hp == 0 {
+                        player.state_machine = self.player.fsm;
+                    }
+                    println!(
+                        "c1000#{} -> player damage={} hp={} poise={:.1}",
+                        e.id, hp_damage, self.player.hp, self.player.poise
+                    );
+                }
+                continue;
+            }
             let mut packet =
                 DamagePacket::simple_physical(100., if player.heavy_attack { 45. } else { 23. });
             packet.motion_multiplier = if player.heavy_attack { 1.55 } else { 1. };
@@ -227,14 +389,16 @@ impl Encounter {
                 .hits
                 .strike(player.attack_instance_id, e.id, &mut e.fighter, &packet)
             {
-                self.hitstop = 3;
                 let dead = e.fighter.hp == 0;
+                // Avoid stacking a long impact hold on the incoming stagger fade.
+                self.hitstop = self.hitstop.max(if poise_broken && !dead { 1 } else { 3 });
                 if dead {
                     world.set_opponent_alive(e.body, false);
                 }
                 if dead || poise_broken {
-                    e.age = 0;
-                    e.pose(assets, player.foot_position());
+                    // Hold the already sampled impact pose through hitstop. Start the
+                    // transition only on the next unfrozen simulation tick.
+                    e.ai.interrupt(dead);
                 }
                 println!(
                     "{:?} -> c1000#{} damage={} {:?} hp={} poise={:.1} stagger={} death={}",
@@ -261,6 +425,9 @@ impl Encounter {
         for e in &self.enemies {
             scene.update_actor(e.id, renderer, e.world(), &[&e.palette], &[]);
             if e.fighter.hp > 0 {
+                if e.ai.state == AiState::Attack {
+                    shapes.push((e.hand, 0.15, [1., 0.5, 0., 1.]));
+                }
                 shapes.push((e.hurt(), HURT_RADIUS, [1., 0.16, 0.12, 1.]));
             }
         }
@@ -279,7 +446,19 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     let mut vfs = ds2_vfs::VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
     let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let nav = scene.navmesh.as_ref().unwrap();
+    assert_eq!(nav.triangles().count(), 3888);
     let player = scene.player_assets.as_ref().unwrap();
+    assert!(
+        player.clips_by_id[&695]
+            .to_ascii_lowercase()
+            .contains("dmgstagger")
+    );
+    assert!(
+        player.clips_by_id[&705]
+            .to_ascii_lowercase()
+            .contains("dienormalslash_f")
+    );
     for id in [64, 60, 66, 62, 55, 58, 57, 54] {
         assert!(
             player.clips_by_id[&id]
@@ -299,6 +478,24 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     let mut app = ViewerApp::new(scene, false);
     assert_eq!(app.encounter.enemies.len(), 2);
     app.camera_mode = CameraMode::ThirdPerson;
+    for e in &app.encounter.enemies {
+        let route = app
+            .scene
+            .navmesh
+            .as_ref()
+            .unwrap()
+            .path(e.home, app.player.foot_position())
+            .unwrap();
+        assert!(!route.is_empty());
+    }
+    for _ in 0..280 {
+        app.tick(Vec2::ZERO);
+        if app.encounter.player.hp < 750 {
+            break;
+        }
+    }
+    assert!(app.encounter.player.hp < 750);
+    app.respawn();
     for _ in 0..30 {
         app.tick(Vec2::ZERO);
     }
@@ -323,6 +520,11 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         &[],
     )?;
     app.upload_actors(&renderer, &mut gpu)?;
+    gpu.set_debug_geometry(
+        &renderer,
+        &[],
+        app.scene.navmesh.as_ref().unwrap().triangles(),
+    );
     gpu.set_debug_wireframe_visible(true);
     let camera = app.third_person_camera.uniform(16. / 9.);
     app.encounter.draw(&mut gpu, &renderer, &camera);
@@ -347,7 +549,18 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         app.queued.attack_pressed = tick % 12 == 0;
         app.tick(Vec2::ZERO);
         let e = &app.encounter.enemies[i];
-        stagger |= matches!(e.fighter.fsm.state(), ActionState::Stagger { .. });
+        if !stagger && matches!(e.fighter.fsm.state(), ActionState::Stagger { .. }) {
+            stagger = true;
+            let palette = e.palette.clone();
+            assert!(app.encounter.hitstop > 0);
+            while app.encounter.hitstop > 0 {
+                app.tick(Vec2::ZERO);
+                assert_eq!(app.encounter.enemies[i].palette, palette);
+            }
+            app.tick(Vec2::ZERO);
+            assert_ne!(app.encounter.enemies[i].palette, palette);
+        }
+        let e = &app.encounter.enemies[i];
         if e.fighter.hp == 0 {
             break;
         }
@@ -361,13 +574,43 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     let e = &app.encounter.enemies[i];
     println!("dead chest {:?}", e.chest);
     assert!(e.chest.y - e.foot.y < 0.7);
-    app.encounter.reset(
-        &mut app.collision_world,
-        app.scene.enemy_assets.as_ref().unwrap(),
+    for _ in 0..600 {
+        if app.encounter.player.hp == 0 {
+            break;
+        }
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.player.hp, 0);
+    for _ in 0..160 {
+        app.tick(Vec2::Y);
+        if app.encounter.player.hp > 0 {
+            break;
+        }
+    }
+    assert_eq!(app.encounter.player.hp, 750);
+    assert_eq!(app.player.position, MAJULA_PLAYER_SPAWN);
+    assert_eq!(app.player.stamina, app.player.max_stamina);
+    for e in &mut app.encounter.enemies {
+        assert_eq!(e.fighter.hp, 420);
+        assert_eq!(e.foot, e.home);
+        // Isolate the original queued heavy combo from incoming staggers.
+        e.ai.spec.aggro = 0.;
+    }
+    for _ in 0..30 {
+        app.tick(Vec2::ZERO);
+    }
+    app.third_person_camera.update_from_player(
+        app.player.foot_position(),
+        &app.collision_world,
+        (0., 0.),
+        Vec2::ZERO,
+        FIXED_DT_60HZ,
     );
-    assert_eq!(app.encounter.enemies[i].fighter.hp, 420);
     app.select(0);
-    assert_eq!(app.encounter.lock.0, Some(target));
+    let i = app.encounter.lock.0.unwrap() - 1;
+    for _ in 0..105 {
+        app.tick(Vec2::Y);
+    }
     for tick in 0..82 {
         app.queued.heavy_attack_pressed = matches!(tick, 0 | 35);
         app.tick(Vec2::ZERO);
@@ -375,4 +618,54 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     assert_eq!(app.player.attack_kind, ds2_core::AttackKind::Heavy(1));
     assert!(app.encounter.enemies[i].fighter.hp < 220);
     Ok(())
+}
+
+#[test]
+fn roll_window_stagger_and_death_reset() {
+    let mut app = ViewerApp::with_gamepad(Default::default(), false, None);
+    let mut hits = SwingHits::default();
+    let packet = DamagePacket::simple_physical(120., 45.);
+    let target = &mut app.encounter.player;
+    target.fsm = ds2_core::CharacterStateMachine::for_playback(ActionState::Roll {
+        frame: 9,
+        total_frames: 30,
+        iframes: 10,
+    });
+    assert_eq!(
+        hits.strike(1, 0, target, &packet),
+        Some(HitOutcome::EvadedByIframes)
+    );
+    target.tick_frame();
+    assert!(matches!(
+        hits.strike(1, 0, target, &packet),
+        Some(HitOutcome::Hit {
+            poise_broken: true,
+            ..
+        })
+    ));
+    assert_eq!(target.poise, target.defense.max_poise);
+    target.tick_frame();
+    assert_eq!(hits.strike(1, 0, target, &packet), None);
+    assert_eq!(
+        target.fsm.state(),
+        ActionState::Stagger {
+            remaining_frames: 23
+        }
+    );
+    hits.strike(2, 0, target, &DamagePacket::simple_physical(1000., 45.));
+    assert_eq!(target.fsm.state(), ActionState::Dead);
+    app.player.position = Vec3::ZERO;
+    app.player.stamina = 0.;
+    app.encounter.hitstop = 3;
+    for _ in 0..153 {
+        app.queued.attack_pressed = true;
+        app.tick(Vec2::Y);
+        assert_eq!(app.player.position, Vec3::ZERO);
+    }
+    assert_eq!(app.encounter.death_ticks, 150);
+    app.tick(Vec2::Y);
+    assert_eq!(app.encounter.player, player_fighter());
+    assert_eq!(app.player.position, MAJULA_PLAYER_SPAWN);
+    assert_eq!(app.player.stamina, app.player.max_stamina);
+    assert_eq!(app.player.state_machine.state(), ActionState::Idle);
 }

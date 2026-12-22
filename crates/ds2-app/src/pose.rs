@@ -26,6 +26,7 @@ pub enum PoseKind {
     Loop,
     Action,
     Attack,
+    Reaction,
 }
 
 #[derive(Default)]
@@ -66,7 +67,13 @@ impl PoseBlender {
                 self.durations.locomotion
             };
             self.outgoing = std::mem::take(&mut self.current);
-            self.elapsed = 0.;
+            // Reactions begin on the first step AFTER the impact freeze. The
+            // outgoing pose was already displayed for the entire hitstop.
+            self.elapsed = if kind == PoseKind::Reaction {
+                dt.max(0.)
+            } else {
+                0.
+            };
             self.clip = clip.map(str::to_owned);
             self.kind = kind;
         } else {
@@ -154,4 +161,27 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn reaction_advances_on_resume_and_restarts_from_current_pose() {
+    use glam::Vec3;
+    let mut b = PoseBlender::default();
+    let dt = 1. / 60.;
+    let at = |x| vec![LocalPose::at(Vec3::X * x)];
+    b.update(Some("idle"), PoseKind::Loop, 0., dt, at(0.));
+    let first = b.update(Some("hit"), PoseKind::Reaction, dt, dt, at(1.))[0];
+    assert!((0.01..0.5).contains(&first.translation.x));
+    for _ in 0..3 {
+        assert_eq!(
+            b.update(Some("hit"), PoseKind::Reaction, dt, 0., at(1.))[0],
+            first
+        );
+    }
+    let next = b.update(Some("hit"), PoseKind::Reaction, dt * 2., dt, at(1.))[0];
+    assert!(next.translation.x > first.translation.x);
+    assert_eq!(
+        b.update(Some("hit"), PoseKind::Reaction, 0., 0., at(0.))[0],
+        next
+    );
 }

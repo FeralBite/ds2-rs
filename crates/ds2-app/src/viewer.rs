@@ -162,6 +162,9 @@ impl ViewerApp {
             }
         };
 
+        Self::with_gamepad(scene, t_pose_enabled, gilrs)
+    }
+    fn with_gamepad(scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
         let mut collision_world = scene.build_collision_world();
         let encounter = Encounter::spawn(&scene, &mut collision_world);
         let equip_load = compute_equip_load_state(12, 22.0, &[], 0.0);
@@ -296,6 +299,19 @@ impl ViewerApp {
                 assets.evaluate_t_pose()
             } else {
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
+                    ActionState::Stagger { remaining_frames } => {
+                        self.active_loop_clip = None;
+                        (
+                            assets.clips_by_id.get(&695).map(String::as_str),
+                            24u32.saturating_sub(remaining_frames) as f32 * dt,
+                            false,
+                        )
+                    }
+                    ActionState::Dead => (
+                        assets.clips_by_id.get(&705).map(String::as_str),
+                        self.encounter.death_ticks as f32 * dt,
+                        false,
+                    ),
                     state @ (ActionState::Roll { .. }
                     | ActionState::Backstep { .. }
                     | ActionState::Attack { .. }) => {
@@ -384,11 +400,42 @@ impl ViewerApp {
         }
     }
 
+    fn respawn(&mut self) {
+        if let Some(assets) = &self.scene.enemy_assets {
+            self.encounter.reset(&mut self.collision_world, assets);
+        } else {
+            self.encounter = Default::default();
+        }
+        let mut fresh = PlayerCharacterController::new(
+            MAJULA_PLAYER_SPAWN,
+            self.player.max_stamina,
+            self.player.equip_load,
+        );
+        fresh.clip_frames = self.player.clip_frames;
+        self.player = fresh;
+        self.blender = Default::default();
+        self.active_loop_clip = None;
+        self.queued = Default::default();
+        self.update_player_pose(Vec2::ZERO);
+    }
     fn tick(&mut self, move_vec: Vec2) {
         if self.encounter.hitstop > 0 {
             self.encounter.hitstop -= 1;
             return;
         }
+        if self.encounter.player.hp == 0 {
+            self.queued = Default::default();
+            self.encounter.lock = Default::default();
+            self.player.playback_state = ActionState::Dead;
+            if self.encounter.death_ticks >= 150 {
+                self.respawn();
+            } else {
+                self.update_player_pose(Vec2::ZERO);
+                self.encounter.death_ticks += 1;
+            }
+            return;
+        }
+        let previous_foot = self.player.foot_position();
         let lock = self.encounter.locked();
         let yaw = lock
             .map(|p| {
@@ -422,8 +469,14 @@ impl ViewerApp {
                 }
                 _ => None,
             };
-            self.encounter
-                .tick(&mut self.collision_world, assets, &self.player, weapon);
+            self.encounter.tick(
+                &mut self.collision_world,
+                assets,
+                &mut self.player,
+                previous_foot,
+                self.scene.navmesh.as_ref(),
+                weapon,
+            );
         }
     }
 
@@ -617,7 +670,11 @@ impl ApplicationHandler for ViewerApp {
                 },
             })
             .collect();
-        gpu_scene.set_debug_aabbs(&renderer, &debug_aabbs);
+        gpu_scene.set_debug_geometry(
+            &renderer,
+            &debug_aabbs,
+            self.scene.navmesh.iter().flat_map(|n| n.triangles()),
+        );
         gpu_scene.set_debug_wireframe_visible(self.collision_debug_enabled);
 
         if let Err(error) = self.upload_actors(&renderer, &mut gpu_scene) {
@@ -629,7 +686,7 @@ impl ApplicationHandler for ViewerApp {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, T=t-pose, F2=colliders, WASD+Shift+Space/Ctrl, Esc=release/exit)"
+            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, T=t-pose, F2=colliders+navmesh, WASD+Shift+Space/Ctrl, Esc=release/exit)"
         );
 
         self.window = Some(window);
@@ -732,9 +789,7 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::KeyE => self.input.up = pressed,
                         KeyCode::F5 if pressed && !event.repeat => {
-                            if let Some(assets) = &self.scene.enemy_assets {
-                                self.encounter.reset(&mut self.collision_world, assets);
-                            }
+                            self.respawn();
                         }
                         KeyCode::KeyQ if self.camera_mode == CameraMode::ThirdPerson => {
                             if pressed && !event.repeat {

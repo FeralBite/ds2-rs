@@ -137,7 +137,14 @@ impl CharacterStateMachine {
         }
     }
 
-    /// Returns the current [`ActionState`].
+    /// Build a combat snapshot for the interval just integrated.
+    pub fn for_playback(state: ActionState) -> Self {
+        Self {
+            state,
+            ..Self::new()
+        }
+    }
+
     pub fn state(&self) -> ActionState {
         self.state
     }
