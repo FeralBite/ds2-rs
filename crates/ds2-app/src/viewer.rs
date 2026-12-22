@@ -411,7 +411,17 @@ impl ViewerApp {
                     )
                 };
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
-                    ActionState::Parry { frame, .. } => action(505, frame as f32 * dt),
+                    ActionState::Parry {
+                        frame, weapon_clip, ..
+                    } => {
+                        // Dagger motion 21010290 slows to 0.8 after AttackSpeedControl ends.
+                        let tick = if weapon_clip == Some(508) && frame > 18 {
+                            18. + (frame - 18) as f32 * 0.8
+                        } else {
+                            frame as f32
+                        };
+                        action(weapon_clip.unwrap_or(505), tick * dt)
+                    }
                     ActionState::GuardRecoil { frame } => action(
                         assets.kit.loadout.guard_clips().map_or(976, |c| c.1),
                         frame as f32 * dt,
@@ -519,9 +529,14 @@ impl ViewerApp {
                     }
                 };
                 let mut target = assets.sample_pose(clip_name, sample_time_sec, looping);
-                if matches!(self.player.playback_state, ActionState::Parry { .. })
-                    || (matches!(self.player.playback_state, ActionState::Attack { .. })
-                        && self.player.left_attack)
+                if matches!(
+                    self.player.playback_state,
+                    ActionState::Parry {
+                        weapon_clip: None,
+                        ..
+                    }
+                ) || (matches!(self.player.playback_state, ActionState::Attack { .. })
+                    && self.player.left_attack)
                 {
                     assets.mirror_parry(&mut target);
                 }

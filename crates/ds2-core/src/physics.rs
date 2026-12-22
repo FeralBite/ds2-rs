@@ -693,6 +693,7 @@ pub struct LocomotionInput {
     pub critical_position: Option<Vec3>,
     pub block: bool,
     pub parry_pressed: bool,
+    pub shield_bash_pressed: bool,
     /// Optional exact horizontal roll speed (`m/s`) derived from `.nsa` root motion.
     pub roll_root_motion_speed: Option<f32>,
 }
@@ -940,10 +941,11 @@ impl PlayerCharacterController {
     pub fn try_attack(&mut self) -> Result<(), StateTransitionError> {
         self.buffered_dual = false;
         self.buffered_left = false;
-        self.start_attack(false)
+        self.start_attack(Command::Light)
     }
 
-    fn start_attack(&mut self, heavy: bool) -> Result<(), StateTransitionError> {
+    fn start_attack(&mut self, command: Command) -> Result<(), StateTransitionError> {
+        let heavy = command != Command::Light;
         use AttackKind::*;
         // CancelControl_Attack1H/2H ends later than the light follow-up.
         if heavy
@@ -978,6 +980,7 @@ impl PlayerCharacterController {
             &self.moveset
         };
         let kind = match (heavy, self.state_machine.state(), self.attack_kind) {
+            (true, _, _) if command == Command::ShieldBash => ShieldBash,
             (false, ActionState::Roll { .. }, _) if !dual && !left => RollingAttack,
             (false, ActionState::Backstep { .. }, _) if !dual && !left => BackstepAttack,
             (false, ActionState::Attack { .. }, Light(i)) if same_hand => {
@@ -1117,6 +1120,10 @@ impl PlayerCharacterController {
             }
         } else if input.parry_pressed && self.parry_spec.is_some() {
             self.state_machine.buffer(Command::Parry);
+        } else if input.shield_bash_pressed {
+            self.buffered_dual = false;
+            self.buffered_left = false;
+            self.state_machine.buffer(Command::ShieldBash);
         } else if input.heavy_attack_pressed {
             self.buffered_dual = input.dual_pressed;
             self.buffered_left = input.left_pressed;
@@ -1128,7 +1135,7 @@ impl PlayerCharacterController {
         }
         if let Some(cmd) = self.state_machine.pending() {
             let result = match cmd {
-                Command::Light | Command::Heavy => self.start_attack(cmd == Command::Heavy),
+                Command::Light | Command::Heavy | Command::ShieldBash => self.start_attack(cmd),
                 Command::Roll => self.try_roll(self.buffered_roll_dir),
                 Command::Backstep => self.try_backstep(),
                 Command::Parry if !crate::defense::free(self.state_machine.state()) => {
@@ -1363,6 +1370,10 @@ impl PlayerCharacterController {
         } else if self.stamina_delay_frames > 0 {
             // The dodge cooldown starts at recovery even with no queued action.
             let recovering = match self.state_machine.state() {
+                ActionState::Parry {
+                    weapon_clip: Some(_),
+                    ..
+                } => false,
                 ActionState::Roll { frame, .. } => {
                     frame
                         >= if self.equip_load.roll_tier == RollTier::Fast {
@@ -1676,7 +1687,12 @@ mod tests {
         for heavy in [false, true] {
             for cmd in [Command::Light, Command::Heavy, Command::Roll] {
                 let (world, mut p) = grounded_player();
-                p.start_attack(heavy).unwrap();
+                p.start_attack(if heavy {
+                    Command::Heavy
+                } else {
+                    Command::Light
+                })
+                .unwrap();
                 let step = p.attack_step;
                 let cancel = if cmd == Command::Roll {
                     step.roll_cancel_frame

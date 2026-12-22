@@ -62,6 +62,8 @@ pub enum ActionState {
         frame: u32,
     },
     Parry {
+        #[serde(default)]
+        weapon_clip: Option<i32>,
         frame: u32,
         startup: u32,
         active: u32,
@@ -81,6 +83,11 @@ pub enum ActionState {
 }
 
 impl ActionState {
+    pub fn is_parry_active(self) -> bool {
+        matches!(self, Self::Parry { frame, startup, active, .. }
+            if (startup..startup.saturating_add(active)).contains(&frame))
+    }
+
     /// Returns the default 60 Hz cancel-window start frame for locked actions, if any.
     pub fn default_cancel_start_frame(&self) -> Option<u32> {
         match *self {
@@ -119,6 +126,7 @@ impl ActionState {
 pub(crate) enum Command {
     Light,
     Heavy,
+    ShieldBash,
     Parry,
     Roll,
     Backstep,
@@ -284,6 +292,7 @@ impl CharacterStateMachine {
                 startup,
                 active,
                 recovery,
+                ..
             } => Some((
                 frame,
                 startup.saturating_add(*active).saturating_add(*recovery),

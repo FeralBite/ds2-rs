@@ -284,6 +284,7 @@ impl LoadedPlayerAssets {
                 let slot = match kind {
                     AttackKind::Light(i) => i,
                     AttackKind::Heavy(i) => 2 + i,
+                    AttackKind::ShieldBash => unreachable!("shield-only action"),
                     AttackKind::RunningAttack => 4,
                     AttackKind::RollingAttack => 5,
                     AttackKind::BackstepAttack => 6,
@@ -439,6 +440,13 @@ impl LoadedPlayerAssets {
                 dual.insert(kind, key);
             }
         }
+        if l.two_handed() && primary.class == WeaponClass::Shield {
+            // Slot 51 uses the fist strike for Small Leather and the shield slam for Drangleic.
+            let id = if primary.model == 1010 { 310 } else { 312 };
+            if let Some(name) = self.clips_by_id.get(&id) {
+                attacks.insert(ShieldBash, name.clone());
+            }
+        }
         // Sample every other tick through the first swing. Cache by model
         // as well as clip because several weapons share animations.
         for (weapon, item, grip, bank) in [
@@ -517,6 +525,9 @@ fn retail_kit() {
         (47, 64),
         (46, 46),
         (43, 36),
+        (508, 90),
+        (505, 90),
+        (347, 140),
         (590, 90),
         (764, 100),
         (767, 70),
@@ -559,6 +570,11 @@ fn retail_kit() {
         a.bind_gear();
         assert!(a.shield.is_none());
         assert_eq!(a.kit.loadout.stance_clip(), Some(stance));
+        let bash = if stance == 86 { 310 } else { 312 };
+        assert_eq!(
+            a.resolved_clips.attacks[&AttackKind::ShieldBash],
+            a.clips_by_id[&bash]
+        );
         assert_eq!(a.guard_clip(), Some(a.clips_by_id[&guard].as_str()));
         let m = &a.right_weapon.as_ref().unwrap().1;
         let handle = m

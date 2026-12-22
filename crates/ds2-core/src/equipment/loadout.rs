@@ -65,6 +65,9 @@ impl EquippedWeapon {
         {
             tune(step, i);
         }
+        if self.class == WeaponClass::Shield && index == 1 {
+            moves.shield_bash = Some(moves.r2_chain[0]);
+        }
         tune(&mut moves.running_attack, 4);
         tune(&mut moves.backstep_attack, 6);
         tune(&mut moves.rolling_attack, 5);
@@ -224,12 +227,36 @@ impl PlayerLoadout {
         )
     }
 
+    /// WeaponActionCategory slot 51 -> WeaponAttackMotion -> c0001 binder ID.
+    /// Standing startup, active and recovery at 60 Hz (SotFS Parry frame
+    /// table, darksouls2.wiki.gg/wiki/Parry). NSA tails extend past recovery.
+    pub fn parry_spec(&self) -> Option<ShieldSpec> {
+        let guard = self.guard()?;
+        if !self.two_handed() {
+            return Some(guard);
+        }
+        let (clip, startup, active, recovery) = match self.primary()?.class {
+            WeaponClass::Knife => (508, 12, 8, 42),
+            WeaponClass::StraightSword => (505, 18, 6, 35),
+            WeaponClass::Greatsword => (347, 30, 10, 39),
+            WeaponClass::Shield => return None,
+        };
+        Some(ShieldSpec {
+            weapon_parry_clip: Some(clip),
+            startup,
+            active,
+            recovery,
+            ..guard
+        })
+    }
+
     /// L1 is held for guard and edge-triggered for attacks. L2 enters
     /// as a parry request until the stance selects a melee action.
     pub fn route_left(&self, input: &mut crate::LocomotionInput, rising: bool) {
         if self.two_handed() {
-            input.heavy_attack_pressed |= input.parry_pressed;
-            input.parry_pressed = false;
+            if self.parry_spec().is_none() {
+                input.shield_bash_pressed = std::mem::take(&mut input.parry_pressed);
+            }
         } else if self.guard().is_none() {
             input.dual_pressed =
                 self.stance() == WeaponStance::Powerstance && (rising || input.parry_pressed);
@@ -398,6 +425,127 @@ mod tests {
             },
         }
     }
+    fn trigger(l: &PlayerLoadout, l2: bool) -> crate::PlayerCharacterController {
+        let mut p =
+            crate::PlayerCharacterController::new(glam::Vec3::Y, 100., l.defense_and_load().1);
+        p.grounded = true;
+        p.moveset = l.primary().unwrap().moveset(if l.two_handed() {
+            l.stance()
+        } else {
+            OneHanded
+        });
+        p.left_moveset = l.left_melee().map(|w| w.moveset(OneHanded));
+        p.dual_moveset =
+            (l.stance() == Powerstance).then(|| l.primary().unwrap().moveset(Powerstance));
+        p.parry_spec = l.parry_spec();
+        let mut input = crate::LocomotionInput {
+            parry_pressed: l2,
+            heavy_attack_pressed: !l2,
+            ..Default::default()
+        };
+        l.route_left(&mut input, false);
+        p.step_frame(&crate::CollisionWorld::new(), &input);
+        p
+    }
+
+    #[test]
+    fn two_handed_parry_uses_primary_and_commits_through_recovery() {
+        use crate::{ActionState, AttackKind, LocomotionInput};
+        use WeaponClass::*;
+        let world = crate::CollisionWorld::new();
+        for (class, clip, startup, active, recovery) in [
+            (Knife, 508, 12, 8, 42),
+            (StraightSword, 505, 18, 6, 35),
+            (Greatsword, 347, 30, 10, 39),
+        ] {
+            for stance in [TwoHandedRight, TwoHandedLeft] {
+                let mut l = PlayerLoadout {
+                    stance,
+                    ..Default::default()
+                };
+                l.right[0] = Some(weapon(Shield, 10.));
+                l.left[0] = Some(weapon(class, 25.));
+                if stance == TwoHandedRight {
+                    std::mem::swap(&mut l.right, &mut l.left);
+                }
+                let heavy = trigger(&l, false);
+                assert!(matches!(heavy.playback_state, ActionState::Attack { .. }));
+                assert_eq!(heavy.attack_kind, AttackKind::Heavy(0));
+                let mut p = trigger(&l, true);
+                for frame in 0..startup + active + recovery {
+                    if frame > 0 {
+                        p.step_frame(
+                            &world,
+                            &LocomotionInput {
+                                move_stick: glam::Vec2::Y,
+                                attack_pressed: frame == 50,
+                                roll_pressed: frame == 60,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    assert_eq!(
+                        p.playback_state,
+                        ActionState::Parry {
+                            frame,
+                            weapon_clip: Some(clip),
+                            startup,
+                            active,
+                            recovery,
+                        }
+                    );
+                    assert_eq!(
+                        p.playback_state.is_parry_active(),
+                        (startup..startup + active).contains(&frame)
+                    );
+                    assert_eq!(p.active_hands(), [false; 2]);
+                    assert_eq!(p.stamina, 80.);
+                    assert_eq!(p.stamina_delay_frames, crate::STAMINA_REGEN_DELAY_FRAMES);
+                }
+                assert!(crate::defense::free(p.state_machine.state()));
+            }
+        }
+    }
+
+    #[test]
+    fn left_trigger_preserves_one_hand_dual_and_shield_actions() {
+        use crate::{ActionState, AttackKind};
+        let mut l = PlayerLoadout::default();
+        l.attrs.strength = 20;
+        l.attrs.dexterity = 20;
+        l.right[0] = Some(weapon(WeaponClass::Knife, 20.));
+        l.left[0] = l.right[0];
+        for stance in [OneHanded, Powerstance] {
+            l.stance = stance;
+            let p = trigger(&l, true);
+            assert!(matches!(p.playback_state, ActionState::Attack { .. }));
+            assert_eq!(p.attack_kind, AttackKind::Heavy(0));
+            assert_eq!(
+                (p.left_attack, p.dual_attack),
+                (stance == OneHanded, stance == Powerstance)
+            );
+        }
+        for model in [1010, 1230] {
+            l.left[0] = Some(EquippedWeapon {
+                model,
+                ..weapon(WeaponClass::Shield, 10.)
+            });
+            l.stance = OneHanded;
+            assert!(matches!(
+                trigger(&l, true).playback_state,
+                ActionState::Parry {
+                    weapon_clip: None,
+                    startup: 12,
+                    active: 12,
+                    ..
+                }
+            ));
+            l.stance = TwoHandedLeft;
+            assert_eq!(trigger(&l, true).attack_kind, AttackKind::ShieldBash);
+            assert_eq!(trigger(&l, false).attack_kind, AttackKind::Heavy(0));
+        }
+    }
+
     #[test]
     fn stance_requirements_and_swaps() {
         let mut l = PlayerLoadout::default();
