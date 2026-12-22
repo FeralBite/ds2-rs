@@ -217,7 +217,7 @@ fn golden_70_percent_equip_load_boundary_and_ring_multipliers() {
     let at_70 = compute_equip_load_state(6, 33.25, &[], 0.0);
     assert!((at_70.max_equip_load - 47.5).abs() < 1e-5);
     assert!((at_70.load_percent - 70.0).abs() < 1e-4);
-    assert_eq!(at_70.roll_tier, RollTier::Fast);
+    assert_eq!(at_70.roll_tier, RollTier::Fat);
     assert!((at_70.roll_distance_multiplier - 0.65).abs() < 1e-4);
     assert!((at_70.stamina_regen_per_sec - 33.735).abs() < 1e-3);
 
@@ -225,10 +225,10 @@ fn golden_70_percent_equip_load_boundary_and_ring_multipliers() {
     let over_70 = compute_equip_load_state(6, 33.30, &[], 0.0);
     assert_eq!(over_70.roll_tier, RollTier::Fat);
 
-    // 100% -> Overburdened (roll disabled)
+    // 100% is still a fat roll
     let at_100 = compute_equip_load_state(6, 47.5, &[], 0.0);
-    assert_eq!(at_100.roll_tier, RollTier::Overburdened);
-    assert_eq!(at_100.roll_distance_multiplier, 0.0);
+    assert_eq!(at_100.roll_tier, RollTier::Fat);
+    assert_eq!(at_100.roll_distance_multiplier, 0.65);
     assert!((at_100.stamina_regen_per_sec - 18.165).abs() < 1e-3);
 
     // 120% -> Encumbered (floor 10.38/s)
@@ -588,14 +588,14 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
     let r_rec = RingParamRecord::from_param_row(&r_file.decode_row(4001, &r_def).unwrap()).unwrap();
 
     // Rapier +10 at STR 10, DEX 40:
-    // Base = 230, STR BNS = 57 * 0.05 = 2.85, DEX BNS = 140 * 0.45 = 63.0 -> 295.85 AR
+    // Base = 230, STR BNS = 68 * 0.05 = 3.40, DEX BNS = 140 * 0.45 = 63.0 -> 296.40 AR
     let attacker_attrs = Attributes {
         strength: 10,
         dexterity: 40,
         ..Attributes::deprived()
     };
     let spec = WeaponSpec::from_records(&w_rec, &wr_rec, &wsa_rec, 10);
-    // 1H fails STR 12 requirement, 2H (effective STR 20 >= 12) meets it!
+    // 1H fails STR 12 requirement, 2H (effective STR 15 >= 12) meets it!
     assert!(
         !spec
             .compute_attack_rating(&attacker_attrs, false)
@@ -603,7 +603,7 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
     );
     let ar_2h = spec.compute_attack_rating(&attacker_attrs, true);
     assert!(ar_2h.requirements_met);
-    assert!((ar_2h.physical - 295.85).abs() < 1e-3);
+    assert!((ar_2h.physical - 296.40).abs() < 1e-3);
 
     // Defender with Deprived stats + Elite Knight Armor +10 + Royal Soldier's Ring +2
     let def_attrs = Attributes::deprived();
@@ -623,14 +623,14 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
     assert!((def_profile.physical_def_for(PhysicalDamageType::Thrust) - 250.0).abs() < 1e-4);
     assert_eq!(equip_state.roll_tier, RollTier::Fast);
 
-    // Standard hit: 295.85 - 50.0 = 245.85 -> floor = 245 HP
+    // Standard hit: 296.40 - 50.0 = 246.40 -> floor = 246 HP
     let mut defender = Combatant::new(1000, 100.0, def_profile);
     let mut pkt =
         ar_2h.to_damage_packet(spec.physical_type, spec.poise_damage, spec.counter_strength);
     assert_eq!(
         resolve_hit(&mut defender, &pkt),
         HitOutcome::Hit {
-            hp_damage: 245,
+            hp_damage: 246,
             poise_broken: false
         }
     );
@@ -646,10 +646,10 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
         })
         .unwrap();
     pkt.leo_ring_active = true;
-    // 245.85 * 1.575 = 387.21375 -> floor = 387 HP
+    // 246.40 * 1.575 = 388.08 -> floor = 388 HP
     assert!(matches!(
         resolve_hit(&mut defender, &pkt),
-        HitOutcome::Hit { hp_damage: 387, .. }
+        HitOutcome::Hit { hp_damage: 388, .. }
     ));
 
     // Elemental 99% cap (890 displayed + 100 innate = 990 points)

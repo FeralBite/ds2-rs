@@ -4,7 +4,7 @@
 //! - [`bhd_bdt`]: `BHD5` archive index headers and `BDF4` (`BDT`) data containers
 //! - [`bnd4`]: `BND4` binder containers
 //! - [`dcx`]: `DCX` (`DFLT`/zlib and `ZSTD`) compression containers
-//! - [`regulation`]: `enc_regulation.bnd.dcx` AES-CBC decryption wrapper
+//! - [`regulation`]: `enc_regulation.bnd.dcx` AES-128-CTR and AES-CBC wrappers
 //! - [`paramdef`]: `PARAMDEF` typed schema definitions and bitfield readers
 //! - [`param`]: `PARAM` gameplay parameter tables and row decoding
 //! - [`fmg`]: `FMG` localized UTF-16LE string tables
@@ -25,6 +25,7 @@ pub mod ngp;
 pub mod param;
 pub mod paramdef;
 pub mod regulation;
+pub mod ring_effect;
 pub mod tpf;
 
 pub use bnd4::{Bnd4Archive, Bxf4Archive};
@@ -51,7 +52,8 @@ pub use paramdef::{
 };
 pub use regulation::{
     DS2_REGULATION_AES_IV_ENV, DS2_REGULATION_AES_KEY_ENV, RegulationAesKey, RegulationKeyConfig,
-    decrypt_regulation_bytes, encrypt_regulation_cbc, unwrap_regulation_archive,
+    decrypt_regulation_bytes, encrypt_regulation_cbc, encrypt_regulation_ctr,
+    unwrap_regulation_archive, unwrap_regulation_ctr,
 };
 pub use tpf::{TpfHeader, TpfPackage, TpfTextureEntry};
 

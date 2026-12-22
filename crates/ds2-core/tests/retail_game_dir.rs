@@ -2,7 +2,7 @@
 //!
 //! Marked `#[ignore]` so GitHub Actions CI passes without copyrighted retail assets.
 
-use ds2_formats::{FmgTable, ParamDef, ParamTable, RegulationKeyConfig, unwrap_regulation_archive};
+use ds2_formats::{FmgTable, ParamDef, ParamTable, RegulationKeyConfig, unwrap_regulation_ctr};
 use ds2_vfs::{DS2_GAME_DIR_ENV, VfsPath, VirtualFileSystem, resolve_game_dir_from_env};
 
 #[test]
@@ -60,7 +60,7 @@ fn loads_real_retail_param_and_fmg_from_ds2_game_dir() {
             .read("enc_regulation.bnd.dcx")
             .expect("read enc_regulation.bnd.dcx");
         let archive =
-            unwrap_regulation_archive(&enc_bytes, &reg_key).expect("unwrap enc_regulation.bnd.dcx");
+            unwrap_regulation_ctr(&enc_bytes, &reg_key).expect("unwrap enc_regulation.bnd.dcx");
         assert!(!archive.is_empty());
     }
 }

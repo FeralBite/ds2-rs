@@ -1,4 +1,4 @@
-//! Clean-room `enc_regulation.bnd.dcx` AES-CBC unwrapper.
+//! Clean-room `enc_regulation.bnd.dcx` AES-128-CTR and AES-CBC unwrappers.
 //!
 //! No copyrighted decryption keys are embedded in this crate. Callers must supply a key
 //! via [`RegulationKeyConfig`] or the `DS2_REGULATION_AES_KEY` (and optional
@@ -157,6 +157,69 @@ impl RegulationKeyConfig {
 
         Ok(cfg)
     }
+}
+
+// Retail header bytes 11..32 are opaque. CTR has no padding or authentication.
+fn apply_ctr(
+    data: &mut [u8],
+    nonce: &[u8],
+    config: &RegulationKeyConfig,
+) -> Result<(), FormatError> {
+    let RegulationAesKey::Aes128(key) = &config.key else {
+        return Err(FormatError::InvalidKey {
+            format: "enc_regulation",
+            detail: "retail CTR requires AES-128".into(),
+        });
+    };
+    let cipher = Aes128::new(&Array::from(*key));
+    let mut counter = [0; 16];
+    counter[0] = 0x80;
+    counter[1..12].copy_from_slice(nonce);
+    let mut value = u128::from_be_bytes(counter);
+    for chunk in data.chunks_mut(16) {
+        value += 1;
+        let mut stream = Array::from(value.to_be_bytes());
+        cipher.encrypt_block(&mut stream);
+        for (byte, mask) in chunk.iter_mut().zip(stream.iter()) {
+            *byte ^= mask;
+        }
+    }
+    Ok(())
+}
+
+/// Encode a synthetic retail-format fixture. Use a unique nonce for every payload.
+pub fn encrypt_regulation_ctr(
+    data: &[u8],
+    config: &RegulationKeyConfig,
+    nonce: [u8; 11],
+) -> Result<Vec<u8>, FormatError> {
+    let mut out = vec![0; 32];
+    out[..11].copy_from_slice(&nonce);
+    out.extend_from_slice(data);
+    apply_ctr(&mut out[32..], &nonce, config)?;
+    Ok(out)
+}
+
+/// Read a retail SotFS CTR envelope with a caller-supplied key.
+pub fn unwrap_regulation_ctr(
+    data: &[u8],
+    config: &RegulationKeyConfig,
+) -> Result<Bnd4Archive<'static>, FormatError> {
+    let mut bytes = data
+        .get(32..)
+        .ok_or(FormatError::UnexpectedEof {
+            context: "CTR header",
+            offset: data.len(),
+            needed: 32usize.saturating_sub(data.len()),
+        })?
+        .to_vec();
+    apply_ctr(&mut bytes, &data[..11], config)?;
+    if !is_dcx(&bytes) && !bytes.starts_with(b"BND4") {
+        return Err(FormatError::EncryptedPayload {
+            format: "enc_regulation",
+        });
+    }
+    Bnd4Archive::parse_owned(decompress_if_dcx(&bytes)?.into_owned())
 }
 
 /// Decrypts an AES-CBC wrapped `enc_regulation.bnd.dcx` buffer into a `DCX\0` or `BND4` byte stream.
@@ -382,6 +445,30 @@ mod tests {
     use crate::dcx::encode_dcx_dflt;
 
     use super::*;
+
+    #[test]
+    fn retail_ctr_header_and_partial_block() {
+        let cfg = RegulationKeyConfig::from_key_bytes(&[0; 16]).unwrap();
+        let payload = vec![42; 4099];
+        let bnd = encode_bnd4(
+            true,
+            &[Bnd4WriteEntry {
+                id: 1,
+                path: "test.param",
+                payload: &payload,
+                compress_zlib: false,
+            }],
+        );
+        for bytes in [bnd.clone(), encode_dcx_dflt(&bnd)] {
+            let mut enc = encrypt_regulation_ctr(&bytes, &cfg, [7; 11]).unwrap();
+            enc[11..32].fill(99);
+            let archive = unwrap_regulation_ctr(&enc, &cfg).unwrap();
+            assert_eq!(&*archive.entry_bytes(0).unwrap(), payload);
+            enc[0] ^= 1;
+            assert!(unwrap_regulation_ctr(&enc, &cfg).is_err());
+            assert!(unwrap_regulation_ctr(&enc[..31], &cfg).is_err());
+        }
+    }
 
     #[test]
     fn roundtrips_aes128_and_aes256_cbc_regulation_bnd_dcx() {

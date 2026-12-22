@@ -39,8 +39,11 @@ impl Default for MovesetSpec {
 }
 
 impl MovesetSpec {
-    /// Temporary starter profile until WeaponParam supplies per-weapon windows.
+    /// Fallback profile for simulations without an equipment catalog.
     pub fn dagger_1h() -> Self {
+        Self::baseline()
+    }
+    pub(crate) fn baseline() -> Self {
         let mut spec = Self::one_handed(90, 120, 120);
         // Socket travel peaks around ticks 21–24 (light), 30–33 (heavy)
         // and 33–36 (dash). Leave a short follow-through before blending.
@@ -132,6 +135,31 @@ impl MovesetSpec {
                 ..light
             },
         }
+    }
+
+    /// Center the contact interval on measured blade travel and keep
+    /// cancellation after contact. Clip ticks use unscaled authored time.
+    pub fn fit_clip(&mut self, kind: AttackKind, duration: u32, peak: u32) {
+        use AttackKind::*;
+        let step = match kind {
+            Light(i) => self.r1_chain.get_mut(i),
+            Heavy(i) => self.r2_chain.get_mut(i),
+            RunningAttack => Some(&mut self.running_attack),
+            BackstepAttack => Some(&mut self.backstep_attack),
+            RollingAttack => Some(&mut self.rolling_attack),
+        };
+        let Some(step) = step else { return };
+        if duration < step.active || peak >= duration {
+            return;
+        }
+        step.duration_frames = duration;
+        step.startup = peak
+            .saturating_sub(step.active / 2 + 1)
+            .min(duration - step.active);
+        let end = step.startup + step.active;
+        step.combo_cancel_frame = step.combo_cancel_frame.max(end + 3).min(duration);
+        step.roll_cancel_frame = step.roll_cancel_frame.max(end + 5).min(duration);
+        step.move_cancel_frame = step.move_cancel_frame.max(end + 10).min(duration);
     }
 
     pub fn step(&self, kind: AttackKind) -> Option<AttackStepSpec> {

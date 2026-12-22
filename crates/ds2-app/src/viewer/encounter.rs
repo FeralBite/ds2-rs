@@ -367,7 +367,10 @@ pub(super) struct Encounter {
     pub death_ticks: u32,
     pub enemies: Vec<Enemy>,
     pub lock: LockOn,
-    hits: SwingHits,
+    hits: [SwingHits; 2],
+    packets: [DamagePacket; 2],
+    offhand: Option<[Vec3; 2]>,
+    second: Option<Sweep>,
     pub hitstop: u8,
     blade: Option<[Vec3; 2]>,
     active: Option<Sweep>,
@@ -386,6 +389,9 @@ impl Default for Encounter {
             enemies: vec![],
             lock: Default::default(),
             hits: Default::default(),
+            packets: [DamagePacket::simple_physical(100., 23.); 2],
+            offhand: None,
+            second: None,
             hitstop: 0,
             blade: None,
             active: None,
@@ -428,6 +434,59 @@ fn blade_points(weapon: &ds2_formats::Flver2) -> Option<[Vec3; 2]> {
 }
 
 impl Encounter {
+    pub fn equip(
+        &mut self,
+        assets: &crate::map_loader::LoadedPlayerAssets,
+        player: &mut PlayerCharacterController,
+    ) {
+        use ds2_core::equipment::WeaponStance;
+        let l = &assets.kit.loadout;
+        let (def, load) = l.defense_and_load();
+        self.player.poise = (self.player.poise + def.max_poise - self.player.defense.max_poise)
+            .clamp(0., def.max_poise);
+        self.player.defense = def;
+        self.player.stamina_regen_per_sec = load.stamina_regen_per_sec;
+        player.equip_load = load;
+        let w = l.primary().unwrap();
+        let stance = l.stance();
+        player.moveset = assets.moveset(if l.two_handed() {
+            stance
+        } else {
+            WeaponStance::OneHanded
+        });
+        player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
+        self.shield = l.guard().unwrap_or_default();
+        self.packets = [
+            w.packet(l.attrs, l.two_handed()),
+            l.left[0].unwrap().packet(l.attrs, false),
+        ];
+        self.blade = assets
+            .right_weapon
+            .as_ref()
+            .and_then(|(_, m)| blade_points(m));
+        self.offhand = assets.shield.as_ref().and_then(|(_, m)| blade_points(m));
+        self.active = None;
+        self.second = None;
+        println!(
+            "{} / {} | {} | {} | {stance:?} | AR {} | poise {:.1} | load {:.1}% ({:?})",
+            l.right[0].unwrap().name,
+            l.left[0].unwrap().name,
+            if l.armor[0].unwrap().0.id == 11100100 {
+                "Imported"
+            } else {
+                "Havel"
+            },
+            if l.rings[0].is_some() {
+                "Royal Soldier's Ring"
+            } else {
+                "no ring"
+            },
+            w.rating(l.attrs, l.two_handed()).total_display(),
+            def.max_poise,
+            load.load_percent,
+            load.roll_tier
+        );
+    }
     pub fn spawn(scene: &LoadedMapScene, world: &mut CollisionWorld) -> Self {
         let mut result = Self::default();
         let Some(assets) = &scene.enemy_assets else {
@@ -514,7 +573,7 @@ impl Encounter {
         ) {
             self.paired = None;
         }
-        if input.attack_pressed {
+        if input.attack_pressed && !input.dual_pressed {
             for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
                 let spec = kind.spec();
                 let ready = player.grounded
@@ -621,13 +680,15 @@ impl Encounter {
         player: &mut PlayerCharacterController,
         previous_foot: Vec3,
         nav: Option<&NavMesh>,
-        weapon: Option<[Mat4; 2]>,
+        weapons: [Option<[Mat4; 2]>; 2],
     ) {
-        self.active = weapon.zip(self.blade).map(|([a, b], points)| Sweep {
+        let sweep = |([a, b], points): ([Mat4; 2], [Vec3; 2])| Sweep {
             start: points.map(|p| a.transform_point3(p)),
             end: points.map(|p| b.transform_point3(p)),
             radius: BLADE_RADIUS,
-        });
+        };
+        self.active = weapons[0].zip(self.blade).map(sweep);
+        self.second = weapons[1].zip(self.offhand).map(sweep);
         self.player.tick_frame();
         self.player.fsm = ds2_core::CharacterStateMachine::for_playback(player.playback_state);
         self.player.stamina = player.stamina;
@@ -665,11 +726,7 @@ impl Encounter {
             {
                 e.ai.frame = frame;
                 e.pose(assets);
-                if let Some(hit) = kind.spec().strike(
-                    frame,
-                    &mut e.fighter,
-                    DamagePacket::simple_physical(100., 0.),
-                ) {
+                if let Some(hit) = kind.spec().strike(frame, &mut e.fighter, self.packets[0]) {
                     e.recent_damage = 180;
                     info!(?kind, ?hit, hp = e.fighter.hp, "critical hit");
                     self.hitstop = 4;
@@ -739,24 +796,26 @@ impl Encounter {
                     )
                 });
                 if let Some(hit) = interception.or_else(|| attack.contact(hurt)) {
-                    contacts.push((index, hit, true, interception.is_some()));
+                    contacts.push((index, hit, true, interception.is_some(), 0));
                 }
             }
-            if e.fighter.hp > 0
-                && !e.ai.protected()
-                && let Some(blade) = self.active
-                && let Some(hit) = blade.contact(Sweep {
-                    start,
-                    end: e.hurt(),
-                    radius: HURT_RADIUS,
-                })
-            {
-                contacts.push((index, hit, false, false));
+            if e.fighter.hp > 0 && !e.ai.protected() {
+                for (hand, blade) in [self.active, self.second].into_iter().enumerate() {
+                    if let Some(hit) = blade.and_then(|b| {
+                        b.contact(Sweep {
+                            start,
+                            end: e.hurt(),
+                            radius: HURT_RADIUS,
+                        })
+                    }) {
+                        contacts.push((index, hit, false, false, hand));
+                    }
+                }
             }
         }
         world.step();
         contacts.sort_by(|a, b| a.1.time.total_cmp(&b.1.time).then(a.2.cmp(&b.2)));
-        for (index, hit, incoming, intercepted) in contacts {
+        for (index, hit, incoming, intercepted, hand) in contacts {
             let e = &mut self.enemies[index];
             if incoming {
                 let spec = e.ai.spec;
@@ -810,16 +869,16 @@ impl Encounter {
                 self.hitstop = 3;
                 continue;
             }
-            let mut packet =
-                DamagePacket::simple_physical(100., if player.heavy_attack { 45. } else { 23. });
+            let mut packet = self.packets[hand];
+            if player.heavy_attack {
+                packet.poise_damage *= 2.;
+            }
             packet.motion_multiplier = if player.heavy_attack { 1.55 } else { 1. };
             packet.sweet_spot = hit.zone();
             if let Some(HitOutcome::Hit {
                 hp_damage,
                 poise_broken,
-            }) = self
-                .hits
-                .strike(player.attack_instance_id, e.id, &mut e.fighter, &packet)
+            }) = self.hits[hand].strike(player.attack_instance_id, e.id, &mut e.fighter, &packet)
             {
                 e.recent_damage = 180;
                 let dead = e.fighter.hp == 0;
@@ -890,6 +949,11 @@ impl Encounter {
                 true,
             );
         }
+        hud.bar(
+            [0.028, 0.08, 0.23, 0.006],
+            self.player.poise / self.player.defense.max_poise.max(0.01),
+            amber,
+        );
     }
     pub fn draw(
         &self,
@@ -921,7 +985,7 @@ impl Encounter {
                 shapes.push((e.hurt(), HURT_RADIUS, [1., 0.16, 0.12, 1.]));
             }
         }
-        if let Some(blade) = self.active {
+        for blade in self.active.into_iter().chain(self.second) {
             for segment in [blade.start, blade.end] {
                 shapes.push((segment, blade.radius, [0., 1., 1., 1.]));
             }
@@ -1060,6 +1124,9 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         app.player.foot_position()
     );
     assert!(app.player.foot_position().distance(enemy.foot) < 0.95);
+    // A full 40-poise target now dies before the fifth 10-poise
+    // dagger hit can stagger it. Start this hitstop fixture at half poise.
+    app.encounter.enemies[i].fighter.poise = 20.;
     let mut stagger = false;
     for tick in 0..360 {
         app.queued.attack_pressed = tick % 12 == 0;
@@ -1127,12 +1194,39 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     for _ in 0..105 {
         app.tick(Vec2::Y);
     }
-    for tick in 0..82 {
+    // The second linked heavy reaches full extension around tick 62.
+    for tick in 0..115 {
         app.queued.heavy_attack_pressed = matches!(tick, 0 | 35);
         app.tick(Vec2::ZERO);
     }
     assert_eq!(app.player.attack_kind, ds2_core::AttackKind::Heavy(1));
     assert!(app.encounter.enemies[i].fighter.hp < 220);
+    app.respawn();
+    app.gpu_scene = Some(gpu);
+    app.renderer = Some(renderer);
+    use winit::keyboard::KeyCode::*;
+    for key in [Digit1, Digit1, Digit1, F6, F7, Digit2] {
+        app.gear(key, false);
+        assert!(app.fatal_error.is_none());
+    }
+    app.gear(KeyX, true);
+    assert_eq!(app.player.equip_load.roll_tier, ds2_core::RollTier::Fat);
+    assert!(app.player.dual_moveset.is_some());
+    for _ in 0..35 {
+        app.tick(Vec2::ZERO);
+    }
+    app.key_block = true;
+    let mut swept = false;
+    for _ in 0..40 {
+        app.tick(Vec2::ZERO);
+        swept |= app.encounter.active.is_some() && app.encounter.second.is_some();
+    }
+    assert!(swept && app.player.dual_attack);
+    let renderer = app.renderer.as_ref().unwrap();
+    crate::render_headless_frame(renderer, app.gpu_scene.as_ref().unwrap(), &camera, 640, 360);
+    renderer
+        .device()
+        .poll(wgpu::PollType::wait_indefinitely())?;
     Ok(())
 }
 
@@ -1260,9 +1354,9 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
     let assets = scene.player_assets.as_ref().unwrap();
     let (name, shield) = assets.shield.as_ref().unwrap();
-    assert!(name.to_lowercase().ends_with("sd_1010_m.flv"));
+    assert!(name.to_lowercase().ends_with("sd_1230_m.flv"));
     assert!(!shield.meshes.is_empty());
-    assert!(assets.textures.contains_key("sd_1010_m_d"));
+    assert!(assets.textures.contains_key("sd_1230_m_d"));
     let handle = shield
         .socket_world_matrix(1, &shield.compute_bind_pose_matrices())
         .unwrap();
@@ -1323,8 +1417,8 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     for _ in 0..80 {
         app.tick(Vec2::ZERO);
     }
-    assert_eq!(app.encounter.player.hp, 730);
-    assert_eq!(app.player.stamina, app.player.max_stamina - 35.);
+    assert_eq!(app.encounter.player.hp, 750);
+    assert_eq!(app.player.stamina, app.player.max_stamina - 31.5);
     app.key_block = false;
     for _ in 0..300 {
         let e = &app.encounter.enemies[0];
@@ -1339,12 +1433,12 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         app.player.state_machine.state(),
         ActionState::Parry { .. }
     ));
-    assert_eq!(app.encounter.player.hp, 730);
+    assert_eq!(app.encounter.player.hp, 750);
     app.queued.attack_pressed = true;
     for _ in 0..115 {
         app.tick(Vec2::ZERO);
     }
-    assert_eq!(app.encounter.enemies[0].fighter.hp, 151);
+    assert_eq!(app.encounter.enemies[0].fighter.hp, 162);
     assert!(app.player.state_machine.is_invulnerable());
     for _ in 0..90 {
         app.tick(Vec2::ZERO);

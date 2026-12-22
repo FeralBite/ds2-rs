@@ -1,6 +1,7 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
 mod encounter;
+use ds2_core::equipment::WeaponStance;
 use encounter::Encounter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ fn action_sample<'a>(
         }
         ActionState::Roll { .. } => clips.fast_roll.as_ref(),
         ActionState::Backstep { .. } => clips.backstep.as_ref(),
+        ActionState::Attack { .. } if player.dual_attack => clips.dual.get(&player.attack_kind),
         ActionState::Attack { .. } => clips.attacks.get(&player.attack_kind),
         _ => None,
     }?;
@@ -138,6 +140,8 @@ struct ViewerApp {
     weapon: Option<Mat4>,
     shield: Option<Mat4>,
     key_block: bool,
+    stance_start: Option<Instant>,
+    last_block: bool,
     pad_block: bool,
     sim_accumulator: f32,
     active_loop_clip: Option<String>,
@@ -174,11 +178,19 @@ impl ViewerApp {
     }
     fn with_gamepad(scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
         let mut collision_world = scene.build_collision_world();
-        let encounter = Encounter::spawn(&scene, &mut collision_world);
-        let equip_load = compute_equip_load_state(12, 22.0, &[], 0.0);
+        let mut encounter = Encounter::spawn(&scene, &mut collision_world);
+        let equip_load = scene
+            .player_assets
+            .as_ref()
+            .map(|a| a.kit.loadout.defense_and_load().1)
+            .unwrap_or_else(|| compute_equip_load_state(12, 0., &[], 0.));
         let mut player = PlayerCharacterController::new(MAJULA_PLAYER_SPAWN, 100.0, equip_load);
         if let Some(assets) = &scene.player_assets {
             player.clip_frames = assets.action_clip_frames();
+            encounter.equip(assets, &mut player);
+            println!(
+                "Third person: 1/2 cycle right/left, F6 armor, F7 Royal Soldier's Ring, X or tap Y/Triangle two-hand right, Shift+X or hold Y/Triangle powerstance or two-hand left, G/L1 block or dual light, V/L2 parry or strong, F4 HUD"
+            );
         }
 
         Self {
@@ -197,6 +209,8 @@ impl ViewerApp {
             weapon: None,
             shield: None,
             key_block: false,
+            stance_start: None,
+            last_block: false,
             pad_block: false,
             sim_accumulator: 0.0,
             active_loop_clip: None,
@@ -239,16 +253,56 @@ impl ViewerApp {
         }
     }
 
+    fn gear(&mut self, key: KeyCode, hold: bool) {
+        if self.camera_mode != CameraMode::ThirdPerson
+            || !ds2_core::defense::free(self.player.state_machine.state())
+        {
+            return;
+        }
+        let Some(a) = &mut self.scene.player_assets else {
+            return;
+        };
+        match key {
+            KeyCode::Digit1 => a.kit.loadout.cycle(false),
+            KeyCode::Digit2 => a.kit.loadout.cycle(true),
+            KeyCode::F6 => a.swap_armor(),
+            KeyCode::F7 => a.toggle_ring(),
+            _ => a.kit.loadout.toggle(hold),
+        }
+        if key != KeyCode::F7 && key != KeyCode::F6 {
+            a.bind_gear();
+        }
+        self.encounter.equip(a, &mut self.player);
+        self.update_player_pose(Vec2::ZERO);
+        if key != KeyCode::F7
+            && let Some(mut scene) = self.gpu_scene.take()
+        {
+            if let Some(renderer) = &self.renderer
+                && let Err(e) = self.upload_player(renderer, &mut scene)
+            {
+                self.fatal_error = Some(e);
+            }
+            self.gpu_scene = Some(scene);
+        }
+    }
+
     fn poll_gamepad(&mut self) {
         let Some(gilrs) = &mut self.gilrs else {
             return;
         };
         let mut toggle = false;
+        let mut stance = None;
         while let Some(event) = gilrs.next_event() {
+            if let EventType::ButtonReleased(Button::North, _) = event.event
+                && let Some(start) = self.stance_start.take()
+            {
+                stance = Some(start.elapsed() >= Duration::from_millis(350));
+            }
             if self.camera_mode == CameraMode::ThirdPerson
                 && let EventType::ButtonPressed(button, _) = event.event
             {
                 match button {
+                    Button::North => self.stance_start = Some(Instant::now()),
                     Button::LeftTrigger2 => self.queued.parry_pressed = true,
                     Button::RightThumb => toggle = true,
                     Button::East => self.queued.dodge_pressed = true,
@@ -291,6 +345,16 @@ impl ViewerApp {
             }
         }
 
+        if self
+            .stance_start
+            .is_some_and(|start| start.elapsed() >= Duration::from_millis(350))
+        {
+            stance = Some(true);
+            self.stance_start = None;
+        }
+        if let Some(hold) = stance {
+            self.gear(KeyCode::KeyX, hold);
+        }
         if toggle {
             self.select(0);
         }
@@ -398,19 +462,22 @@ impl ViewerApp {
                         )
                     }
                     _ => {
-                        let loop_clip =
-                            battle_clip(self.encounter.locked().is_some(), self.player.gait, stick)
-                                .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
-                                .or(match self.player.gait {
-                                    LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
-                                    LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
-                                    LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
-                                    LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
-                                    LocomotionGait::Sprint => {
-                                        assets.resolved_clips.sprint.as_deref()
-                                    }
-                                    _ => assets.resolved_clips.idle.as_deref(),
-                                });
+                        let loop_clip = battle_clip(
+                            self.encounter.locked().is_some()
+                                && (self.player.gait != LocomotionGait::Idle
+                                    || assets.kit.loadout.stance() == WeaponStance::OneHanded),
+                            self.player.gait,
+                            stick,
+                        )
+                        .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
+                        .or(match self.player.gait {
+                            LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
+                            LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
+                            LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
+                            LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
+                            LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
+                            _ => assets.resolved_clips.idle.as_deref(),
+                        });
                         if self.active_loop_clip.as_deref() != loop_clip {
                             self.active_loop_clip = loop_clip.map(str::to_owned);
                             self.loop_anim_time_sec = 0.0;
@@ -430,13 +497,7 @@ impl ViewerApp {
                         ds2_core::defense::free(self.player.playback_state),
                         &rig.bone_names,
                         &mut target,
-                        |time| {
-                            assets.sample_pose(
-                                assets.clips_by_id.get(&972).map(String::as_str),
-                                time,
-                                false,
-                            )
-                        },
+                        |time| assets.sample_pose(assets.guard_clip(), time, false),
                     );
                 }
                 let kind = if looping {
@@ -488,6 +549,9 @@ impl ViewerApp {
             self.player.equip_load,
         );
         fresh.clip_frames = self.player.clip_frames;
+        if let Some(a) = &self.scene.player_assets {
+            self.encounter.equip(a, &mut fresh);
+        }
         self.player = fresh;
         self.blender = Default::default();
         self.active_loop_clip = None;
@@ -527,7 +591,24 @@ impl ViewerApp {
             dodge_down: self.space_held || self.gamepad_east_held,
             ..std::mem::take(&mut self.queued)
         };
+        let rising = input.block && !self.last_block;
+        self.last_block = input.block;
+        if let Some(a) = &self.scene.player_assets {
+            let l = &a.kit.loadout;
+            if l.two_handed() {
+                input.heavy_attack_pressed |= input.parry_pressed;
+                input.parry_pressed = false;
+            } else if l.guard().is_none() {
+                input.dual_pressed =
+                    l.stance() == WeaponStance::Powerstance && (rising || input.parry_pressed);
+                input.attack_pressed |= rising && input.dual_pressed;
+                input.heavy_attack_pressed |= input.parry_pressed && input.dual_pressed;
+                input.block = false;
+                input.parry_pressed = false;
+            }
+        }
         self.encounter.prepare(&mut self.player, &mut input);
+        let previous_left = self.shield;
         let previous = self.weapon;
         self.player
             .step_with_motion(&self.collision_world, &input, |player| {
@@ -547,18 +628,26 @@ impl ViewerApp {
                 }
                 _ => None,
             };
+            let dual = self.player.dual_attack;
             self.encounter.tick(
                 &mut self.collision_world,
                 assets,
                 &mut self.player,
                 previous_foot,
                 self.scene.navmesh.as_ref(),
-                weapon,
+                [
+                    weapon,
+                    if weapon.is_some() && dual {
+                        previous_left.zip(self.shield).map(|(a, b)| [a, b])
+                    } else {
+                        None
+                    },
+                ],
             );
         }
     }
 
-    fn upload_actors(&self, renderer: &Renderer, gpu_scene: &mut GpuScene) -> anyhow::Result<()> {
+    fn upload_player(&self, renderer: &Renderer, gpu_scene: &mut GpuScene) -> anyhow::Result<()> {
         if let Some(assets) = &self.scene.player_assets {
             let (wb, palettes, right_sock) = if self.t_pose_enabled {
                 assets.evaluate_t_pose()
@@ -612,6 +701,10 @@ impl ViewerApp {
             )?;
         }
 
+        Ok(())
+    }
+    fn upload_actors(&self, renderer: &Renderer, gpu_scene: &mut GpuScene) -> anyhow::Result<()> {
+        self.upload_player(renderer, gpu_scene)?;
         if let Some(assets) = &self.scene.enemy_assets {
             for e in &self.encounter.enemies {
                 let part = SkinnedMeshInput {
@@ -849,6 +942,15 @@ impl ApplicationHandler for ViewerApp {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
+                        KeyCode::KeyX
+                        | KeyCode::Digit1
+                        | KeyCode::Digit2
+                        | KeyCode::F6
+                        | KeyCode::F7
+                            if pressed && !event.repeat =>
+                        {
+                            self.gear(code, self.input.sprint)
+                        }
                         KeyCode::KeyG => {
                             self.key_block = pressed && self.camera_mode == CameraMode::ThirdPerson
                         }

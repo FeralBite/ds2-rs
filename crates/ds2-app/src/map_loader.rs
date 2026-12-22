@@ -2,6 +2,7 @@
 //! `.mapbhd`/`.mapbdt` `FLVER2` models.
 
 mod enemy;
+mod gear;
 pub use enemy::EnemyAssets;
 mod rig_debug;
 mod skinning;
@@ -67,6 +68,7 @@ pub struct ResolvedPlayerClips {
     pub fat_roll: Option<String>,
     pub backstep: Option<String>,
     pub attacks: HashMap<AttackKind, String>,
+    pub dual: HashMap<AttackKind, String>,
     pub jump: Option<String>,
     pub fall: Option<String>,
     pub landing: Option<String>,
@@ -159,6 +161,7 @@ impl LoadedMapScene {
 /// Loaded player master skeleton, armor parts, right-hand weapon, Morpheme rig, and `.nsa` clips.
 #[derive(Debug, Clone)]
 pub struct LoadedPlayerAssets {
+    pub(crate) kit: gear::Kit,
     pub skeleton: Flver2,
     pub rig: Option<MorphemeRig>,
     pub anim_to_rig: Option<Vec<u16>>,
@@ -394,6 +397,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 const DAGGER_CLIPS: [(AttackKind, &str, &str, i32); 7] = [
     (AttackKind::Light(0), "R1_1", "a21_01_0010_", 389),
     (AttackKind::Light(1), "R1_2", "a21_01_0020_", 377),
@@ -739,11 +743,16 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
 
         item
     };
-    let right_weapon = load_item(&[
-        "model/parts/weapon/wp_1000_m.bnd",
-        "model/parts/weapon/wp_1010_m.bnd",
-    ]);
-    let shield = load_item(&["model/parts/shield/sd_1010_m.bnd"]);
+    let mut kit = gear::Kit::load(vfs)?;
+    kit.meshes(&mut load_item)?;
+    anyhow::ensure!(
+        loaded_part_ids
+            .iter()
+            .filter(|(_, id)| (21100100..=21100103).contains(id))
+            .count()
+            == 4,
+        "incomplete Imported Set"
+    );
     // Human[Skin][AO_0] on the Imported Manchettes uses a shared body
     // diffuse. Allow a loose common TPF override before using a neutral skin tone.
     if let Ok(bytes) =
@@ -839,20 +848,11 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         anim_to_rig,
         parts,
         loaded_part_ids,
-        // Dummy 1 has +X up along the grip and +Z toward the wearer.
-        // Dummy 21 points outward, so reverse the handle normal about grip up.
-        weapon_grip: right_weapon
-            .as_ref()
-            .and_then(|(_, mesh)| mesh.socket_world_matrix(1, &mesh.compute_bind_pose_matrices()))
-            .map_or(Mat4::IDENTITY, dagger_grip),
-        shield_grip: shield
-            .as_ref()
-            .and_then(|(_, mesh)| mesh.socket_world_matrix(1, &mesh.compute_bind_pose_matrices()))
-            .map_or(Mat4::IDENTITY, |grip| {
-                Mat4::from_rotation_y(std::f32::consts::PI) * grip.inverse()
-            }),
-        shield,
-        right_weapon,
+        kit,
+        weapon_grip: Mat4::IDENTITY,
+        shield_grip: Mat4::IDENTITY,
+        shield: None,
+        right_weapon: None,
         textures,
         clips,
         clips_by_id,
@@ -889,12 +889,6 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let resolve_and_log = |role: &str, id: i32, prefixes: &[&str]| {
         log_clip(role, assets.find_clip_by_id_or_prefixes(id, prefixes))
     };
-    let mut attacks = HashMap::new();
-    for (kind, role, prefix, id) in DAGGER_CLIPS {
-        if let Some(name) = log_clip(role, resolve_role(&assets.clips, prefix, id, true)) {
-            attacks.insert(kind, name);
-        }
-    }
     let named = |role, prefix, id| log_clip(role, resolve_role(&assets.clips, prefix, id, false));
     assets.resolved_clips = ResolvedPlayerClips {
         idle: resolve_and_log("Idle", CLIP_ID_IDLE, &["a00_00_0000"]),
@@ -908,7 +902,8 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             CLIP_ID_BACKSTEP,
             &["a00_11_0031", "a00_11_0051"],
         ),
-        attacks,
+        attacks: Default::default(),
+        dual: Default::default(),
         jump: named("JumpTakeoff", "a00_13_0020_", 947),
         fall: named("FallLoop", "a00_14_0010_", 637),
         landing: named("RollLanding", "a00_14_0020_", 620),
@@ -916,6 +911,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         jog_turn: named("JogTurn180", "a00_04_0071_", 39),
     };
 
+    assets.bind_gear();
     Ok(assets)
 }
 
@@ -1203,7 +1199,7 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         }
     }
 
-    let player_assets = load_player_assets(vfs).ok();
+    let player_assets = Some(load_player_assets(vfs)?);
 
     info!(
         map_id,
