@@ -65,8 +65,8 @@ pub const DODGE_TAP_MAX_DURATION_SEC: f32 = 0.250;
 pub const CAPSULE_RADIUS: f32 = 0.35;
 /// Default player capsule half-height (`m`, total height `1.70 m`).
 pub const CAPSULE_HALF_HEIGHT: f32 = 0.50;
-/// Maximum walkable slope angle (`50°`).
-pub const MAX_SLOPE_CLIMB_ANGLE_RAD: f32 = 50.0 * std::f32::consts::PI / 180.0;
+/// Maximum walkable slope angle (`60°`).
+pub const MAX_SLOPE_CLIMB_ANGLE_RAD: f32 = 60.0 * std::f32::consts::PI / 180.0;
 /// Maximum autostep height (`m`).
 pub const AUTOSTEP_MAX_HEIGHT: f32 = 0.38;
 /// Ground-snap distance descending ramps/stairs (`m`).
@@ -142,19 +142,21 @@ fn slide_past_actor(delta: Vec3, normal: Vec3, gap: f32) -> Vec3 {
     delta + normal * (minimum - delta.dot(normal)).max(0.)
 }
 
-fn terrain_controller() -> KinematicCharacterController {
+fn terrain_controller(tuning: &LocomotionTuning) -> KinematicCharacterController {
     KinematicCharacterController {
         up: Vector::Y,
-        offset: CharacterLength::Absolute(0.02),
-        slide: true,
+        offset: CharacterLength::Absolute(tuning.offset),
+        slide: tuning.slide,
         autostep: Some(CharacterAutostep {
-            max_height: CharacterLength::Absolute(AUTOSTEP_MAX_HEIGHT),
-            min_width: CharacterLength::Absolute(0.20),
+            max_height: CharacterLength::Absolute(tuning.autostep_max_height),
+            min_width: CharacterLength::Absolute(tuning.autostep_min_width),
             include_dynamic_bodies: false,
         }),
-        max_slope_climb_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
-        min_slope_slide_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
-        snap_to_ground: Some(CharacterLength::Absolute(GROUND_SNAP_DISTANCE)),
+        max_slope_climb_angle: tuning.max_slope_climb_angle,
+        min_slope_slide_angle: tuning
+            .min_slope_slide_angle
+            .max(tuning.max_slope_climb_angle),
+        snap_to_ground: Some(CharacterLength::Absolute(tuning.snap_to_ground)),
         normal_nudge_factor: 1.0e-4,
     }
 }
@@ -391,12 +393,20 @@ impl CollisionWorld {
         center: Vec3,
         shape: Capsule,
         delta: Vec3,
+        tuning: &LocomotionTuning,
     ) -> EffectiveCharacterMovement {
         let terrain = |h, _: &rapier3d::geometry::Collider| !self.opponents.contains(&h);
         let queries = self
             .world
             .query_pipeline_with_filter(QueryFilter::default().predicate(&terrain));
-        terrain_controller().move_shape(
+        // Keep Rapier's contact sweep active at rest. A zero displacement
+        // takes its separate depenetration path, which can lose floor contact.
+        let delta = if delta == Vec3::ZERO {
+            -Vec3::Y * 0.003
+        } else {
+            delta
+        };
+        terrain_controller(tuning).move_shape(
             FIXED_DT_60HZ,
             &queries,
             &shape,
@@ -415,6 +425,26 @@ impl CollisionWorld {
         player: Vec3,
         separation: f32,
     ) -> Vec3 {
+        self.move_opponent_with_tuning(
+            handle,
+            foot,
+            delta,
+            player,
+            separation,
+            &LocomotionTuning::default(),
+        )
+    }
+
+    /// Use the same terrain settings as the active player.
+    pub fn move_opponent_with_tuning(
+        &mut self,
+        handle: OpponentCollider,
+        foot: Vec3,
+        delta: Vec3,
+        player: Vec3,
+        separation: f32,
+        tuning: &LocomotionTuning,
+    ) -> Vec3 {
         let mut delta = self.actor_motion(Some(handle.0), foot, ENEMY_RADIUS, delta, separation);
         let offset = foot - player;
         if offset.y.abs() < 1.7 {
@@ -425,12 +455,11 @@ impl CollisionWorld {
                 away.length() - ENEMY_RADIUS - CAPSULE_RADIUS,
             );
         }
-        // Ground snap handles descents. A stronger downward bias cancels the
-        // upward slide around a curb at walking speed.
         let moved = self.move_on_terrain(
             foot + Vec3::Y * ENEMY_CENTER,
             Capsule::new_y(0.62, ENEMY_RADIUS),
-            delta - Vec3::Y * 0.003,
+            delta.with_y(0.),
+            tuning,
         );
         if !moved.grounded {
             return foot;
@@ -532,6 +561,15 @@ pub struct LocomotionTuning {
     /// Recovery at 60 Hz. None follows the animation length.
     pub landing_recovery_frames: Option<u32>,
     pub gravity: f32,
+    /// Terrain angles in radians, measured from horizontal.
+    pub max_slope_climb_angle: f32,
+    pub min_slope_slide_angle: f32,
+    /// Absolute terrain clearances in metres.
+    pub autostep_max_height: f32,
+    pub autostep_min_width: f32,
+    pub snap_to_ground: f32,
+    pub offset: f32,
+    pub slide: bool,
 }
 impl Default for LocomotionTuning {
     fn default() -> Self {
@@ -552,6 +590,13 @@ impl Default for LocomotionTuning {
             jump_sprint_multiplier: 1.1,
             landing_recovery_frames: Some(36),
             gravity: GRAVITY_Y,
+            max_slope_climb_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
+            min_slope_slide_angle: MAX_SLOPE_CLIMB_ANGLE_RAD,
+            autostep_max_height: AUTOSTEP_MAX_HEIGHT,
+            autostep_min_width: 0.10,
+            snap_to_ground: GROUND_SNAP_DISTANCE,
+            offset: 0.02,
+            slide: true,
         }
     }
 }
@@ -1116,7 +1161,9 @@ impl PlayerCharacterController {
 
         // Gravity
         if self.grounded && self.vertical_velocity <= 0.0 {
-            self.vertical_velocity = -1.5;
+            // Rapier projects horizontal input up the contact plane and snaps
+            // on descents. Downward input subtracts from the uphill tangent.
+            self.vertical_velocity = 0.;
         } else {
             let gravity = if matches!(
                 self.state_machine.state(),
@@ -1150,6 +1197,7 @@ impl PlayerCharacterController {
             self.position,
             Capsule::new_y(self.capsule_half_height, self.capsule_radius),
             horizontal.with_y(self.vertical_velocity * dt),
+            &tune,
         );
 
         self.position += Vec3::new(
@@ -1452,6 +1500,67 @@ mod tests {
             );
             assert!((player.facing_yaw - rate * FIXED_DT_60HZ).abs() < 1e-5);
         }
+    }
+
+    fn traverse_rock(angles: &[f32], climb: bool) {
+        let (mut world, mut player) = grounded_player();
+        let mut z = 1.;
+        let mut y = 0.;
+        let mut vertices = vec![];
+        let mut triangles = vec![];
+        for angle in angles.iter().copied().chain([0.]) {
+            let run = if angle == 0. { 15. } else { 0.5 };
+            let top = y + run * angle.to_radians().tan();
+            let (points, faces) = make_quad(
+                Vec3::new(-3., y, z),
+                Vec3::new(3., y, z),
+                Vec3::new(3., top, z + run),
+                Vec3::new(-3., top, z + run),
+            );
+            let base = vertices.len() as u32;
+            vertices.extend(points);
+            triangles.extend(faces.into_iter().map(|f| f.map(|i| i + base)));
+            z += run;
+            y = top;
+        }
+        world.add_static_trimesh(&vertices, &triangles).unwrap();
+        let mut enemy = Vec3::X * 1.5;
+        let body = world.add_opponent(enemy);
+        world.step();
+        let input = LocomotionInput {
+            move_stick: Vec2::Y,
+            ..Default::default()
+        };
+        for _ in 0..200 {
+            let before = [player.foot_position(), enemy];
+            player.step_frame(&world, &input);
+            enemy = world.move_opponent(body, enemy, Vec3::Z * 0.03, player.foot_position(), 1.25);
+            for (old, new) in before.into_iter().zip([player.foot_position(), enemy]) {
+                if climb {
+                    assert!(
+                        new.z > old.z && new.y >= old.y - 0.005,
+                        "{old:?} -> {new:?}"
+                    );
+                } else {
+                    assert!(new.z < 1. && new.y < 0.1, "{new:?}");
+                }
+            }
+        }
+        if climb {
+            for foot in [player.foot_position(), enemy] {
+                assert!(foot.z > z - 15. && (foot.y - y).abs() < 0.04, "{foot:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_capsules_climb_faceted_rock() {
+        traverse_rock(&[58., 55., 32., 15.], true);
+    }
+
+    #[test]
+    fn both_capsules_blocked_by_cliff() {
+        traverse_rock(&[75.], false);
     }
 
     #[test]

@@ -92,7 +92,9 @@ impl NavMesh {
                     continue;
                 }
                 let edge = [f.vertices[k], f.vertices[(k + 1) % 3]].map(|v| self.data.vertices[v]);
-                if edge[0].distance(edge[1]) < 0.64 {
+                // NVG2 edges connect walkable polygons. A short edge need not
+                // be a doorway (Majula rock faces 702–703 share just 0.61 m).
+                if edge[0].distance_squared(edge[1]) <= f32::EPSILON {
                     continue;
                 }
                 let g = cost[i] + self.centers[i].distance(self.centers[j]);
@@ -119,7 +121,7 @@ fn smooth(start: Vec3, end: Vec3, edges: &[[Vec3; 2]]) -> Vec<Vec3> {
                 let p = a.lerp(b, t);
                 p.distance(path[i]) + p.distance(path[i + 2])
             };
-            let margin = 0.30 / a.distance(b);
+            let margin = (0.30 / a.distance(b)).min(0.5);
             let (mut l, mut r) = (margin, 1. - margin);
             for _ in 0..12 {
                 let x = (2. * l + r) / 3.;
@@ -166,4 +168,32 @@ fn routes_around_missing_cell() {
     assert!(route.last().unwrap().abs_diff_eq(b, 1e-5));
     data.faces[6].flags = 0;
     assert!(NavMesh::new(data).path(a, b).unwrap().is_empty());
+}
+
+#[test]
+fn uphill_route_crosses_short_shared_edge_at_midpoint() {
+    use ds2_formats::ngp::Face;
+    let nav = NavMesh::new(Ngp {
+        vertices: vec![
+            Vec3::new(-0.25, 0., 0.),
+            Vec3::new(0.25, 0., 0.),
+            Vec3::new(0., 0., -1.),
+            Vec3::new(0., 1.5, 1.),
+        ],
+        faces: vec![
+            Face {
+                vertices: [0, 1, 2],
+                neighbors: [Some(1), None, None],
+                flags: 7,
+            },
+            Face {
+                vertices: [1, 0, 3],
+                neighbors: [Some(0), None, None],
+                flags: 7,
+            },
+        ],
+    });
+    let path = nav.path(-Vec3::Z, Vec3::new(0., 1.5, 1.)).unwrap();
+    assert_eq!(path.len(), 2);
+    assert_eq!(path[0], Vec3::ZERO);
 }
