@@ -546,6 +546,8 @@ pub struct LocomotionTuning {
     pub walk: f32,
     pub jog: f32,
     pub sprint: f32,
+    pub fast_roll_distance: f32,
+    pub fat_roll_distance: f32,
     pub strafe: f32,
     pub acceleration: f32,
     pub braking: f32,
@@ -577,6 +579,8 @@ impl Default for LocomotionTuning {
             walk: WALK_SPEED,
             jog: JOG_SPEED,
             sprint: SPRINT_SPEED,
+            fast_roll_distance: 6.,
+            fat_roll_distance: 3.6,
             strafe: STRAFE_SPEED,
             acceleration: 24.,
             braking: 32.,
@@ -642,6 +646,7 @@ pub struct LocomotionInput {
     pub jump_pressed: bool,
     pub heavy_attack_pressed: bool,
     pub attack_pressed: bool,
+    pub dual_pressed: bool,
     pub critical_position: Option<Vec3>,
     pub block: bool,
     pub parry_pressed: bool,
@@ -675,6 +680,9 @@ pub struct PlayerCharacterController {
     /// Latched on a successful attack transition for the entire clip.
     pub heavy_attack: bool,
     pub moveset: MovesetSpec,
+    pub dual_moveset: Option<MovesetSpec>,
+    pub dual_attack: bool,
+    buffered_dual: bool,
     pub tuning: LocomotionTuning,
     pub attack_instance_id: u64,
     pub attack_kind: AttackKind,
@@ -701,6 +709,9 @@ impl PlayerCharacterController {
             attack_kind: AttackKind::Light(0),
             attack_step: moveset.r1_chain[0],
             moveset,
+            dual_moveset: None,
+            dual_attack: false,
+            buffered_dual: false,
             jump_phase: JumpPhase::Takeoff,
             phase_frame: 0,
             pivot_frame: 0,
@@ -825,26 +836,32 @@ impl PlayerCharacterController {
 
     /// Requests a default light attack honoring stamina and cancel windows.
     pub fn try_attack(&mut self) -> Result<(), StateTransitionError> {
+        self.buffered_dual = false;
         self.start_attack(false)
     }
 
     fn start_attack(&mut self, heavy: bool) -> Result<(), StateTransitionError> {
         use AttackKind::*;
+        let dual = self.buffered_dual && self.dual_moveset.is_some();
+        let moveset = if dual {
+            self.dual_moveset.as_ref().unwrap()
+        } else {
+            &self.moveset
+        };
         let kind = match (heavy, self.state_machine.state(), self.attack_kind) {
-            (false, ActionState::Roll { .. }, _) => RollingAttack,
-            (false, ActionState::Backstep { .. }, _) => BackstepAttack,
+            (false, ActionState::Roll { .. }, _) if !dual => RollingAttack,
+            (false, ActionState::Backstep { .. }, _) if !dual => BackstepAttack,
             (false, ActionState::Attack { .. }, Light(i)) => {
-                Light((i + 1) % self.moveset.r1_chain.len().max(1))
+                Light((i + 1) % moveset.r1_chain.len().max(1))
             }
-            (true, ActionState::Attack { .. }, Heavy(i)) if i + 1 < self.moveset.r2_chain.len() => {
+            (true, ActionState::Attack { .. }, Heavy(i)) if i + 1 < moveset.r2_chain.len() => {
                 Heavy(i + 1)
             }
             (true, _, _) => Heavy(0),
-            _ if self.gait == LocomotionGait::Sprint => RunningAttack,
+            _ if !dual && self.gait == LocomotionGait::Sprint => RunningAttack,
             _ => Light(0),
         };
-        let mut step = self
-            .moveset
+        let mut step = moveset
             .step(kind)
             .ok_or(StateTransitionError::ActionLocked)?;
         // Explicit legacy duration overrides retain full playback locks.
@@ -880,6 +897,7 @@ impl PlayerCharacterController {
         self.attack_kind = kind;
         self.attack_step = step;
         self.heavy_attack = heavy;
+        self.dual_attack = dual;
         Ok(())
     }
 
@@ -959,8 +977,10 @@ impl PlayerCharacterController {
                 self.state_machine.buffer(Command::Backstep);
             }
         } else if input.heavy_attack_pressed {
+            self.buffered_dual = input.dual_pressed;
             self.state_machine.buffer(Command::Heavy);
         } else if input.attack_pressed {
+            self.buffered_dual = input.dual_pressed;
             self.state_machine.buffer(Command::Light);
         }
         if let Some(cmd) = self.state_machine.pending() {
@@ -995,7 +1015,7 @@ impl PlayerCharacterController {
                     let can_sprint = !input.block
                         && (held || input.sprint)
                         && !self.exhausted
-                        && self.equip_load.roll_tier != RollTier::Encumbered;
+                        && self.equip_load.load_percent <= 100.0;
                     let (speed, gait) = if can_sprint {
                         sprinting_now = true;
                         (tune.sprint, LocomotionGait::Sprint)
@@ -1072,9 +1092,10 @@ impl PlayerCharacterController {
                     if (frame as f32) < active_frames {
                         let u = (frame as f32) / active_frames;
                         let base_dist = if self.equip_load.roll_tier == RollTier::Fat {
-                            3.6
+                            tune.fat_roll_distance
                         } else {
-                            6.0 * self.equip_load.roll_distance_multiplier.max(0.4)
+                            tune.fast_roll_distance
+                                * self.equip_load.roll_distance_multiplier.max(0.4)
                         };
                         let active_dur = active_frames * FIXED_DT_60HZ;
                         let speed = (base_dist / active_dur) * 1.5 * (1.0 - u * u);
@@ -2164,6 +2185,34 @@ mod tests {
         );
         sm.tick_frame(); // frame 26
         assert!(sm.transition(ActionState::Idle).is_ok());
+    }
+
+    #[test]
+    fn load_boundaries_and_overweight_sprint() {
+        let (world, mut p) = grounded_player();
+        let load = |weight| compute_equip_load_state(6, weight, &[], 0.);
+        let light = load(5.);
+        let medium = load(32.);
+        assert!(light.stamina_regen_per_sec > medium.stamina_regen_per_sec);
+        assert!(light.roll_distance_multiplier > medium.roll_distance_multiplier);
+        assert_eq!(medium.roll_tier, RollTier::Fast);
+        for weight in [33.25, 47.5] {
+            assert_eq!(load(weight).roll_tier, RollTier::Fat);
+        }
+        p.equip_load = load(47.51);
+        assert_eq!(
+            p.try_roll(Vec3::Z),
+            Err(StateTransitionError::EquipLoadBlocked)
+        );
+        p.step_frame(
+            &world,
+            &LocomotionInput {
+                move_stick: Vec2::Y,
+                sprint: true,
+                ..Default::default()
+            },
+        );
+        assert_ne!(p.gait, LocomotionGait::Sprint);
     }
 
     #[test]

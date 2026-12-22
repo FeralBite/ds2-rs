@@ -585,19 +585,22 @@ impl WeaponSpec {
         }
     }
 
-    /// Computes exact SotFS Attack Rating (AR) for `attrs`, handling 2H STR requirement halving and unmet penalties.
+    /// Computes exact SotFS Attack Rating (AR) for `attrs`, using 1.5x STR for two-handed requirements and scaling.
     pub fn compute_attack_rating(
         &self,
         attrs: &Attributes,
         two_handed: bool,
     ) -> AttackRatingBreakdown {
-        let bonuses = AttackBonuses::from_attributes(attrs);
         let effective_str = if two_handed {
-            attrs.strength.saturating_mul(2)
+            attrs.strength.saturating_mul(3) / 2
         } else {
             attrs.strength
         };
 
+        let bonuses = AttackBonuses::from_attributes(&Attributes {
+            strength: effective_str,
+            ..*attrs
+        });
         let str_ok = effective_str >= self.req_str;
         let dex_ok = attrs.dexterity >= self.req_dex;
         let int_ok = attrs.intelligence >= self.req_int;
@@ -1030,3 +1033,6 @@ pub fn aggregate_armor_and_rings(
 
     (defense, equip_load)
 }
+
+mod loadout;
+pub use loadout::*;

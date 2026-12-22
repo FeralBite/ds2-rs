@@ -175,11 +175,11 @@ fn single_stat_bonus(stat: u32) -> u32 {
 /// Roll mobility tier determined by equip load percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RollTier {
-    /// `<= 70.0%` equip load: normal/fast roll.
+    /// `< 70.0%` equip load: normal/fast roll.
     Fast,
-    /// `70.0% < pct < 100.0%`: fat roll.
+    /// `70.0% <= pct <= 100.0%`: fat roll.
     Fat,
-    /// `100.0% <= pct < 120.0%`: rolling disabled.
+    /// `100.0% < pct < 120.0%`: rolling and sprinting disabled.
     Overburdened,
     /// `>= 120.0%`: rolling and sprinting disabled.
     Encumbered,
@@ -214,9 +214,9 @@ pub fn compute_equip_load_state(
         120.0
     };
 
-    let roll_tier = if load_percent <= 70.0 {
+    let roll_tier = if load_percent < 70.0 {
         RollTier::Fast
-    } else if load_percent < 100.0 {
+    } else if load_percent <= 100.0 {
         RollTier::Fat
     } else if load_percent < 120.0 {
         RollTier::Overburdened
@@ -238,10 +238,10 @@ pub fn compute_equip_load_state(
     }
 }
 
-/// Computes roll distance multiplier (`1.0` at 0%, `0.65` at 70%, `0.0` at `>= 100%`).
+/// Computes roll distance multiplier (`1.0` at 0%, `0.65` at 70%, `0.0` at `> 100%`).
 pub fn compute_roll_distance_multiplier(load_percent: f32) -> f32 {
     let pct = load_percent.max(0.0);
-    if pct >= 100.0 {
+    if pct > 100.0 {
         0.0
     } else if pct > 70.0 {
         0.65
@@ -259,10 +259,8 @@ pub fn compute_roll_distance_multiplier(load_percent: f32) -> f32 {
 /// Computes stamina regeneration rate in points/sec from equip load percentage.
 pub fn compute_stamina_regen_rate(load_percent: f32) -> f32 {
     let pct = load_percent.max(0.0);
-    let mult = if pct <= 30.0 {
-        1.0 - 0.0025 * pct
-    } else if pct <= 70.0 {
-        0.925 - 0.006875 * (pct - 30.0)
+    let mult = if pct <= 70.0 {
+        1.0 - 0.005 * pct
     } else if pct <= 100.0 {
         0.65 - 0.01 * (pct - 70.0)
     } else if pct <= 120.0 {

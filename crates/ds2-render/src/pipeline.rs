@@ -831,6 +831,8 @@ struct GpuAttachedItem {
 }
 
 struct GpuActor {
+    _textures: Vec<GpuTexture>,
+    materials: Vec<wgpu::BindGroup>,
     instance_buffer: wgpu::Buffer,
     parts: Vec<GpuSkinnedPart>,
     attached_items: Vec<GpuAttachedItem>,
@@ -961,6 +963,8 @@ impl GpuScene {
         let device = renderer.device();
         let mut textures = TextureIndex::new(textures_by_stem, true);
         textures.scope_armor(parts_input);
+        let mut actor_textures = vec![create_fallback_white_texture(renderer)];
+        let mut materials = Vec::new();
         let mut mat_bg_cache = HashMap::new();
 
         let inst_data = [InstanceTransform::from_mat4(character_world)];
@@ -979,8 +983,8 @@ impl GpuScene {
                 part.flver,
                 true,
                 &mut textures,
-                &mut self._textures,
-                &mut self.material_bind_groups,
+                &mut actor_textures,
+                &mut materials,
                 &mut mat_bg_cache,
             )?;
             if submeshes.is_empty() {
@@ -1019,8 +1023,8 @@ impl GpuScene {
                 item.flver,
                 false,
                 &mut textures,
-                &mut self._textures,
-                &mut self.material_bind_groups,
+                &mut actor_textures,
+                &mut materials,
                 &mut mat_bg_cache,
             )?;
             if submeshes.is_empty() {
@@ -1041,6 +1045,8 @@ impl GpuScene {
         self.actors.insert(
             id,
             GpuActor {
+                _textures: actor_textures,
+                materials,
                 instance_buffer,
                 parts,
                 attached_items,
@@ -1334,7 +1340,8 @@ impl GpuScene {
                 let mut draw = |subs: &[GpuSubmesh],
                                 instances: &wgpu::Buffer,
                                 range: std::ops::Range<u32>,
-                                bones: &wgpu::BindGroup| {
+                                bones: &wgpu::BindGroup,
+                                materials: &[wgpu::BindGroup]| {
                     for sub in subs.iter().filter(|s| s.blended == blended) {
                         let pipe = match (blended, sub.cull_backfaces) {
                             (false, true) => &self.pipeline.pipeline_culled,
@@ -1343,11 +1350,7 @@ impl GpuScene {
                             (true, false) => &self.pipeline.blended_double_sided,
                         };
                         pass.set_pipeline(pipe);
-                        pass.set_bind_group(
-                            1,
-                            &self.material_bind_groups[sub.material_bg_idx],
-                            &[],
-                        );
+                        pass.set_bind_group(1, &materials[sub.material_bg_idx], &[]);
                         pass.set_bind_group(2, bones, &[]);
                         pass.set_vertex_buffer(1, instances.slice(..));
                         pass.set_vertex_buffer(0, sub.vertex_buffer.slice(..));
@@ -1373,7 +1376,13 @@ impl GpuScene {
                     }
                     draws.sort_by(|a, b| b.0.total_cmp(&a.0));
                     for (_, sub, buffer, i) in draws {
-                        draw(std::slice::from_ref(sub), buffer, i..i + 1, identity);
+                        draw(
+                            std::slice::from_ref(sub),
+                            buffer,
+                            i..i + 1,
+                            identity,
+                            &self.material_bind_groups,
+                        );
                     }
                 } else {
                     for model in &self.models {
@@ -1382,6 +1391,7 @@ impl GpuScene {
                             &model.instance_buffer,
                             0..model.transforms.len() as u32,
                             identity,
+                            &self.material_bind_groups,
                         );
                     }
                 }
@@ -1392,10 +1402,17 @@ impl GpuScene {
                             &actor.instance_buffer,
                             0..1,
                             &part.bone_bind_group,
+                            &actor.materials,
                         );
                     }
                     for item in &actor.attached_items {
-                        draw(&item.submeshes, &item.instance_buffer, 0..1, identity);
+                        draw(
+                            &item.submeshes,
+                            &item.instance_buffer,
+                            0..1,
+                            identity,
+                            &actor.materials,
+                        );
                     }
                 }
             }
