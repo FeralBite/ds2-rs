@@ -8,6 +8,8 @@ pub struct AiBehaviorSpec {
     pub cone_cos: f32,
     pub leash: f32,
     pub reach: f32,
+    /// Maximum foot height difference for a melee approach.
+    pub vertical_reach: f32,
     #[serde(alias = "speed")]
     pub walk_speed: f32,
     pub run_speed: f32,
@@ -28,6 +30,7 @@ impl Default for AiBehaviorSpec {
             cone_cos: 0.,
             leash: 24.,
             reach: 1.75,
+            vertical_reach: 0.65,
             // c1000 TrajectorySourceNSA displacement / cycle duration (Walk 93, Jog 92).
             walk_speed: 1.955 / (32. / 30.),
             run_speed: 4.6 / 0.8,
@@ -75,9 +78,21 @@ impl EnemyAiStateMachine {
         self.frame = 0;
     }
     pub fn tick(&mut self, action: ActionState, distance: f32, facing: f32, home: f32) {
+        self.tick_with_height(action, distance, facing, home, 0.);
+    }
+
+    pub fn tick_with_height(
+        &mut self,
+        action: ActionState,
+        distance: f32,
+        facing: f32,
+        home: f32,
+        height: f32,
+    ) {
         use AiState::*;
         let s = self.spec;
         self.frame = self.frame.saturating_add(1);
+        let in_reach = distance <= s.reach && height.abs() <= s.vertical_reach;
         let next = match self.state {
             Dead => Dead,
             _ if action == ActionState::Dead => Dead,
@@ -86,8 +101,8 @@ impl EnemyAiStateMachine {
             Leash => Leash,
             _ if home > s.leash => Leash,
             Idle if distance <= s.aggro && facing >= s.cone_cos => Chase,
-            Chase if distance <= s.reach => CombatSpacing,
-            CombatSpacing if distance > s.reach => Chase,
+            Chase if in_reach => CombatSpacing,
+            CombatSpacing if !in_reach => Chase,
             CombatSpacing if self.frame >= s.spacing && facing > 0.95 => Windup,
             Windup if self.frame >= s.startup => Attack,
             Attack if self.frame >= s.active => Recover,
@@ -176,4 +191,15 @@ fn chase_gait_has_hysteresis() {
         assert_eq!(ai.running, running);
         assert_eq!(ai.speed(), if running { 5.75 } else { 1.8328124 });
     }
+}
+
+#[test]
+fn chase_continues_below_a_melee_target() {
+    let mut ai = EnemyAiStateMachine::default();
+    for _ in 0..30 {
+        ai.tick_with_height(ActionState::Idle, 1.5, 1., 0., 1.1);
+        assert_eq!(ai.state, AiState::Chase);
+    }
+    ai.tick_with_height(ActionState::Idle, 1.5, 1., 0., 0.3);
+    assert_eq!(ai.state, AiState::CombatSpacing);
 }

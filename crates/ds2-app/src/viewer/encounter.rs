@@ -49,7 +49,13 @@ impl Enemy {
             self.foot,
         )
     }
-    fn steer(&mut self, world: &mut CollisionWorld, nav: Option<&NavMesh>, player: Vec3) {
+    fn steer(
+        &mut self,
+        world: &mut CollisionWorld,
+        nav: Option<&NavMesh>,
+        player: Vec3,
+        tuning: &ds2_core::LocomotionTuning,
+    ) {
         let target = if self.ai.state == AiState::Leash {
             self.home
         } else {
@@ -78,14 +84,28 @@ impl Enemy {
             }
             self.replan -= 1;
             while self.route.len() > 1
-                && horizontal(*self.route.last().unwrap() - self.foot).length() < 0.12
+                && self.route.last().is_some_and(|&point| {
+                    let offset = point - self.foot;
+                    // Allow for capsule clearance above the nav surface. Keep
+                    // aiming at an uphill portal until nearly aligned in XZ.
+                    let radius = if offset.y > tuning.autostep_max_height {
+                        0.03
+                    } else {
+                        0.12
+                    };
+                    horizontal(offset).length() < radius
+                })
             {
                 self.route.pop();
             }
             let Some(&waypoint) = self.route.last() else {
                 return;
             };
-            goal = waypoint;
+            // The last point is projected onto the navmesh. On a slope it
+            // may be downhill of the actual target.
+            if self.route.len() > 1 || horizontal(waypoint - self.foot).length() > 0.12 {
+                goal = waypoint;
+            }
         }
         let d = horizontal(goal - self.foot);
         let angle = d.x.atan2(d.z) - self.yaw;
@@ -99,14 +119,15 @@ impl Enemy {
                 d.clamp_length_max(step)
             };
             let before = self.foot;
-            self.foot = world.move_opponent(
+            self.foot = world.move_opponent_with_tuning(
                 self.body,
                 before,
                 delta,
                 player,
                 self.ai.spec.separation_radius,
+                tuning,
             );
-            self.travel = horizontal(self.foot - before).length();
+            self.travel = self.foot.distance(before);
             if delta.length() > 0.002 && self.travel < 0.002 {
                 self.stalled += 1;
                 if self.stalled == 24 {
@@ -364,11 +385,12 @@ impl Encounter {
             let dir = horizontal(foot - e.foot);
             let facing = Vec3::new(e.yaw.sin(), 0., e.yaw.cos()).dot(dir.normalize_or_zero());
             let was = e.ai.state;
-            e.ai.tick(
+            e.ai.tick_with_height(
                 e.fighter.fsm.state(),
                 foot.distance(e.foot),
                 facing,
                 horizontal(e.home - e.foot).length(),
+                foot.y - e.foot.y,
             );
             if e.ai.state != was {
                 e.replan = 0;
@@ -384,7 +406,7 @@ impl Encounter {
                     e.fighter.fsm = Default::default();
                 }
             }
-            e.steer(world, nav, foot);
+            e.steer(world, nav, foot, &player.tuning);
             let hand = e.hand;
             e.pose(assets);
             if e.ai.state == AiState::Attack
@@ -737,4 +759,70 @@ fn roll_window_stagger_and_death_reset() {
     assert_eq!(app.player.position, MAJULA_PLAYER_SPAWN);
     assert_eq!(app.player.stamina, app.player.max_stamina);
     assert_eq!(app.player.state_machine.state(), ActionState::Idle);
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR"]
+fn retail_majula_rock_approach() -> anyhow::Result<()> {
+    let mut vfs = ds2_vfs::VirtualFileSystem::new();
+    vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
+    let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let nav = scene.navmesh.as_ref().unwrap();
+    let mut world = scene.build_collision_world();
+    let mut encounter = Encounter::spawn(&scene, &mut world);
+    let enemy = &mut encounter.enemies[0];
+    // Eastern skirt of m0100 at (-23.13, 6.64, -9.87).
+    let origin = Vec3::new(-20.3, 8., -10.3);
+    enemy.foot = origin - Vec3::Y * world.cast_ray_normal(origin, -Vec3::Y, 4.).unwrap().0;
+    let summit = Vec3::new(-23.49, 8.09, -9.68);
+    let start = enemy.foot;
+    let mut player = PlayerCharacterController::new(
+        start + Vec3::Y,
+        100.,
+        compute_equip_load_state(12, 22., &[], 0.),
+    );
+    for _ in 0..30 {
+        player.step_frame(&world, &LocomotionInput::default());
+    }
+    for _ in 0..180 {
+        let delta = summit - player.foot_position();
+        if horizontal(delta).length() < 0.15 {
+            break;
+        }
+        player.step_frame(
+            &world,
+            &LocomotionInput {
+                move_stick: Vec2::Y,
+                camera_yaw: delta.x.atan2(delta.z),
+                ..Default::default()
+            },
+        );
+    }
+    let target = player.foot_position();
+    assert!(target.distance(summit) < 0.35, "{start:?} -> {target:?}");
+    enemy.yaw = -std::f32::consts::FRAC_PI_2;
+    world.place_opponent(enemy.body, enemy.foot);
+    world.step();
+    let route = nav.path(start, target).unwrap();
+    assert!(!route.is_empty());
+    for _ in 0..240 {
+        enemy.ai.tick_with_height(
+            ds2_core::ActionState::Idle,
+            enemy.foot.distance(target),
+            1.,
+            0.,
+            target.y - enemy.foot.y,
+        );
+        if enemy.ai.state == AiState::CombatSpacing {
+            break;
+        }
+        enemy.steer(&mut world, Some(nav), target, &player.tuning);
+        assert_eq!(enemy.sidestep, 0, "{start:?} {:?} {route:?}", enemy.foot);
+    }
+    assert!(
+        enemy.foot.y > start.y + 0.9 && enemy.ai.state == AiState::CombatSpacing,
+        "{start:?} {:?} {route:?}",
+        enemy.foot
+    );
+    Ok(())
 }
