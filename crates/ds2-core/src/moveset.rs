@@ -12,6 +12,9 @@ pub enum AttackKind {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AttackStepSpec {
+    /// Authored contact end (60 Hz ticks), start speed and recovery speed.
+    #[serde(default)]
+    playback: Option<(u32, f32, f32)>,
     pub stamina_cost: f32,
     pub duration_frames: u32,
     pub startup: u32,
@@ -35,6 +38,17 @@ pub struct MovesetSpec {
     pub rolling_attack: AttackStepSpec,
     pub backstep_attack: AttackStepSpec,
     pub running_attack: AttackStepSpec,
+}
+
+impl AttackStepSpec {
+    pub fn seconds(&self, tick: u32) -> f32 {
+        let t = tick as f32;
+        let Some((end, start, finish)) = self.playback else {
+            return t / 60.;
+        };
+        let split = end as f32 / start;
+        (t.min(split) * start + (t - split).max(0.) * finish) / 60.
+    }
 }
 
 impl Default for MovesetSpec {
@@ -95,6 +109,7 @@ impl MovesetSpec {
 
     fn one_handed(light_frames: u32, heavy_frames: u32, dash_frames: u32) -> Self {
         let light = AttackStepSpec {
+            playback: None,
             stamina_cost: crate::DEFAULT_ATTACK_STAMINA_COST,
             duration_frames: light_frames,
             startup: 12,
@@ -108,6 +123,7 @@ impl MovesetSpec {
             fallback_distance: 0.62,
         };
         let heavy = AttackStepSpec {
+            playback: None,
             stamina_cost: 36.,
             duration_frames: heavy_frames,
             startup: 22,
@@ -252,6 +268,30 @@ impl MovesetSpec {
         };
         step.roll_cancel_frame = dodge;
         step.move_cancel_frame = movement;
+    }
+
+    /// Apply after fitting contact and binding CancelControl in source ticks.
+    /// Approximate the speed change at follow-through. Round event boundaries
+    /// up so a handoff never precedes its source event.
+    pub fn apply_playback(&mut self, kind: AttackKind, [start, finish]: [f32; 2]) {
+        let Some(s) = self.step_mut(kind) else { return };
+        if s.playback.is_some() || ![start, finish].iter().all(|v| v.is_finite() && *v > 0.) {
+            return;
+        }
+        let end = s.startup + s.active;
+        let ticks = |f: u32| {
+            (f.min(end) as f32 / start + f.saturating_sub(end) as f32 / finish).ceil() as u32
+        };
+        s.playback = Some((end, start, finish));
+        s.duration_frames = ticks(s.duration_frames);
+        s.startup = ticks(s.startup);
+        s.active = ticks(end) - s.startup;
+        s.windup_turn_frames = ticks(s.windup_turn_frames);
+        s.combo_cancel_frame = ticks(s.combo_cancel_frame);
+        s.attack_handoffs = s.attack_handoffs.map(|a| a.map(ticks));
+        s.recovery_start = s.recovery_start.map(ticks);
+        s.roll_cancel_frame = ticks(s.roll_cancel_frame);
+        s.move_cancel_frame = ticks(s.move_cancel_frame);
     }
 
     pub fn step(&self, kind: AttackKind) -> Option<AttackStepSpec> {

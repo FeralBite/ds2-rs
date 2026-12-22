@@ -179,20 +179,24 @@ pub enum RollTier {
     Fast,
     /// `70.0% <= pct <= 100.0%`: fat roll.
     Fat,
-    /// `100.0% < pct < 120.0%`: rolling and sprinting disabled.
+    /// `100.0% < pct < 120.0%`: failed dodges only, sprint disabled.
     Overburdened,
-    /// `>= 120.0%`: rolling and sprinting disabled.
+    /// `>= 120.0%`: failed dodges only, sprint disabled.
     Encumbered,
 }
 
 impl RollTier {
+    pub const fn overloaded(self) -> bool {
+        matches!(self, Self::Overburdened | Self::Encumbered)
+    }
+
     /// c0001 NSA ids. ShortTired gives heavy loads a distinct recovery.
     /// The 70% assignment is tuned, not encoded by the clip names.
     pub const fn clip_id(self) -> Option<i32> {
         match self {
             Self::Fast => Some(593),
             Self::Fat => Some(592),
-            _ => None,
+            _ => Some(590),
         }
     }
 }
