@@ -6,6 +6,7 @@ use glam::Vec3;
 pub struct EnemyAssets {
     pub mesh: Flver2,
     pub textures: HashMap<String, DdsImage>,
+    pub run: NsaAnimationClip,
     pub walk: NsaAnimationClip,
     pub attack: NsaAnimationClip,
     hand: usize,
@@ -80,6 +81,7 @@ impl EnemyAssets {
             Ok(clip.with_clip_id(id))
         };
         Ok(Self {
+            run: clip(92, "0010_Jog_")?,
             walk: clip(93, "0010_Walk_")?,
             attack: clip(105, "Attack_10_")?,
             hand: rig

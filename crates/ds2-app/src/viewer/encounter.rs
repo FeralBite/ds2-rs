@@ -22,6 +22,10 @@ pub(super) struct Enemy {
     hand: [Vec3; 2],
     route: Vec<Vec3>,
     replan: u8,
+    stalled: u8,
+    sidestep: u8,
+    stride: f32,
+    travel: f32,
     pub palette: Vec<Mat4>,
     chest: Vec3,
 }
@@ -45,11 +49,20 @@ impl Enemy {
             self.foot,
         )
     }
-    fn steer(&mut self, world: &mut CollisionWorld, nav: Option<&NavMesh>, target: Vec3) {
+    fn steer(&mut self, world: &mut CollisionWorld, nav: Option<&NavMesh>, player: Vec3) {
+        let target = if self.ai.state == AiState::Leash {
+            self.home
+        } else {
+            player
+        };
+        self.travel = 0.;
         use AiState::*;
         let moving = matches!(self.ai.state, Chase | Leash);
         if !moving {
             self.replan = 0;
+            self.stalled = 0;
+            self.sidestep = 0;
+            self.stride = 0.;
         }
         if !moving && !matches!(self.ai.state, CombatSpacing | Windup) {
             return;
@@ -78,8 +91,32 @@ impl Enemy {
         let angle = d.x.atan2(d.z) - self.yaw;
         self.yaw += angle.sin().atan2(angle.cos()).clamp(-0.10, 0.10);
         if moving && angle.cos() > 0.3 {
-            let delta = d.clamp_length_max(self.ai.spec.speed * FIXED_DT_60HZ);
-            self.foot = world.move_opponent(self.body, self.foot, delta);
+            let step = self.ai.speed() * FIXED_DT_60HZ;
+            let delta = if self.sidestep > 0 {
+                self.sidestep -= 1;
+                Vec3::Y.cross(d.normalize_or_zero()) * step
+            } else {
+                d.clamp_length_max(step)
+            };
+            let before = self.foot;
+            self.foot = world.move_opponent(
+                self.body,
+                before,
+                delta,
+                player,
+                self.ai.spec.separation_radius,
+            );
+            self.travel = horizontal(self.foot - before).length();
+            if delta.length() > 0.002 && self.travel < 0.002 {
+                self.stalled += 1;
+                if self.stalled == 24 {
+                    self.stalled = 0;
+                    self.replan = 0;
+                    self.sidestep = 18;
+                }
+            } else {
+                self.stalled = 0;
+            }
         }
     }
     fn pose(&mut self, assets: &EnemyAssets) {
@@ -92,7 +129,20 @@ impl Enemy {
                 seconds.min(assets.stagger.duration),
                 PoseKind::Reaction,
             ),
-            Chase | Leash => (&assets.walk, seconds, PoseKind::Loop),
+            Chase | Leash if self.travel > 0.002 => {
+                let clip = if self.ai.running {
+                    &assets.run
+                } else {
+                    &assets.walk
+                };
+                // Preserve cycle phase across gaits and advance only by ground travel.
+                let cycle = horizontal(
+                    clip.sample_root_motion(clip.duration) - clip.sample_root_motion(0.),
+                )
+                .length();
+                self.stride = (self.stride + self.travel / cycle.max(0.001)).fract();
+                (clip, self.stride * clip.duration, PoseKind::Loop)
+            }
             Windup | Attack | Recover => (
                 &assets.attack,
                 self.ai.attack_frame() as f32 * FIXED_DT_60HZ,
@@ -229,6 +279,10 @@ impl Encounter {
                 hand: [foot; 2],
                 route: vec![],
                 replan: 0,
+                stalled: 0,
+                sidestep: 0,
+                stride: 0.,
+                travel: 0.,
                 palette: vec![],
                 chest: foot,
             };
@@ -250,6 +304,10 @@ impl Encounter {
             e.yaw = std::f32::consts::PI;
             e.replan = 0;
             e.route.clear();
+            e.stalled = 0;
+            e.sidestep = 0;
+            e.stride = 0.;
+            e.travel = 0.;
             world.place_opponent(e.body, e.home);
             e.blender = Default::default();
             e.pose(assets);
@@ -326,12 +384,7 @@ impl Encounter {
                     e.fighter.fsm = Default::default();
                 }
             }
-            let goal = if e.ai.state == AiState::Leash {
-                e.home
-            } else {
-                foot
-            };
-            e.steer(world, nav, goal);
+            e.steer(world, nav, foot);
             let hand = e.hand;
             e.pose(assets);
             if e.ai.state == AiState::Attack
@@ -446,6 +499,13 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     let mut vfs = ds2_vfs::VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
     let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let enemy = scene.enemy_assets.as_ref().unwrap();
+    let spec = ds2_core::ai::AiBehaviorSpec::default();
+    for (clip, speed) in [(&enemy.walk, spec.walk_speed), (&enemy.run, spec.run_speed)] {
+        let travel =
+            horizontal(clip.sample_root_motion(clip.duration) - clip.sample_root_motion(0.));
+        assert!((travel.length() / clip.duration - speed).abs() < 1e-5);
+    }
     let nav = scene.navmesh.as_ref().unwrap();
     assert_eq!(nav.triangles().count(), 3888);
     let player = scene.player_assets.as_ref().unwrap();
@@ -488,12 +548,21 @@ fn retail_majula_melee() -> anyhow::Result<()> {
             .unwrap();
         assert!(!route.is_empty());
     }
+    let mut ran = false;
+    let mut walked = false;
     for _ in 0..280 {
         app.tick(Vec2::ZERO);
+        for e in &app.encounter.enemies {
+            if e.travel > 0.002 {
+                ran |= e.ai.running;
+                walked |= !e.ai.running;
+            }
+        }
         if app.encounter.player.hp < 750 {
             break;
         }
     }
+    assert!(ran && walked);
     assert!(app.encounter.player.hp < 750);
     app.respawn();
     for _ in 0..30 {

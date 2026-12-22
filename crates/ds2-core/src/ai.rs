@@ -2,12 +2,18 @@
 use crate::ActionState;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiBehaviorSpec {
     pub aggro: f32,
     pub cone_cos: f32,
     pub leash: f32,
     pub reach: f32,
-    pub speed: f32,
+    #[serde(alias = "speed")]
+    pub walk_speed: f32,
+    pub run_speed: f32,
+    pub run_enter: f32,
+    pub run_exit: f32,
+    pub separation_radius: f32,
     pub spacing: u32,
     pub startup: u32,
     pub active: u32,
@@ -22,7 +28,12 @@ impl Default for AiBehaviorSpec {
             cone_cos: 0.,
             leash: 24.,
             reach: 1.75,
-            speed: 1.83,
+            // c1000 TrajectorySourceNSA displacement / cycle duration (Walk 93, Jog 92).
+            walk_speed: 1.955 / (32. / 30.),
+            run_speed: 4.6 / 0.8,
+            run_enter: 4.5,
+            run_exit: 2.8,
+            separation_radius: 1.25,
             spacing: 8,
             startup: 54,
             active: 9,
@@ -51,9 +62,11 @@ pub struct EnemyAiStateMachine {
     pub state: AiState,
     pub frame: u32,
     pub swing: u64,
+    pub running: bool,
 }
 impl EnemyAiStateMachine {
     pub fn interrupt(&mut self, dead: bool) {
+        self.running = false;
         self.state = if dead {
             AiState::Dead
         } else {
@@ -82,12 +95,23 @@ impl EnemyAiStateMachine {
             Staggered => Chase,
             state => state,
         };
+        let remaining = if next == Leash { home } else { distance };
+        self.running = matches!(next, Chase | Leash)
+            && (remaining > s.run_enter
+                || (self.running && self.state == next && remaining >= s.run_exit));
         if next != self.state {
             self.state = next;
             self.frame = 0;
             if next == Windup {
                 self.swing = self.swing.wrapping_add(1)
             }
+        }
+    }
+    pub fn speed(&self) -> f32 {
+        if self.running {
+            self.spec.run_speed
+        } else {
+            self.spec.walk_speed
         }
     }
     pub fn attack_frame(&self) -> u32 {
@@ -134,4 +158,22 @@ fn pursuit_interruption_and_return() {
     assert_eq!(ai.state, Idle);
     ai.tick(ActionState::Dead, 1., 1., 0.);
     assert_eq!(ai.state, Dead);
+}
+
+#[test]
+fn chase_gait_has_hysteresis() {
+    let mut ai = EnemyAiStateMachine::default();
+    for (distance, running) in [
+        (4.5, false),
+        (4.6, true),
+        (3.5, true),
+        (2.8, true),
+        (2.7, false),
+        (4., false),
+    ] {
+        ai.tick(ActionState::Idle, distance, 1., 0.);
+        assert_eq!(ai.state, AiState::Chase);
+        assert_eq!(ai.running, running);
+        assert_eq!(ai.speed(), if running { 5.75 } else { 1.8328124 });
+    }
 }
