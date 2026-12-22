@@ -132,6 +132,9 @@ struct ViewerApp {
     flick_held: bool,
     palettes: Vec<Vec<Mat4>>,
     weapon: Option<Mat4>,
+    shield: Option<Mat4>,
+    key_block: bool,
+    pad_block: bool,
     sim_accumulator: f32,
     active_loop_clip: Option<String>,
     blender: crate::pose::PoseBlender,
@@ -187,6 +190,9 @@ impl ViewerApp {
             flick_held: false,
             palettes: vec![],
             weapon: None,
+            shield: None,
+            key_block: false,
+            pad_block: false,
             sim_accumulator: 0.0,
             active_loop_clip: None,
             blender: Default::default(),
@@ -237,6 +243,7 @@ impl ViewerApp {
                 && let EventType::ButtonPressed(button, _) = event.event
             {
                 match button {
+                    Button::LeftTrigger2 => self.queued.parry_pressed = true,
                     Button::RightThumb => toggle = true,
                     Button::East => self.queued.dodge_pressed = true,
                     Button::LeftThumb => self.queued.jump_pressed = true,
@@ -254,10 +261,12 @@ impl ViewerApp {
         let mut vert = 0.0f32;
         let mut east_held = false;
 
+        self.pad_block = false;
         for (_id, gamepad) in gilrs.gamepads() {
             if !gamepad.is_connected() {
                 continue;
             }
+            self.pad_block |= gamepad.is_pressed(Button::LeftTrigger);
             move_x += gamepad.value(Axis::LeftStickX);
             move_y += gamepad.value(Axis::LeftStickY);
             look_x += gamepad.value(Axis::RightStickX);
@@ -295,10 +304,44 @@ impl ViewerApp {
     fn update_player_pose(&mut self, stick: Vec2) {
         let dt = FIXED_DT_60HZ;
         if let Some(assets) = &self.scene.player_assets {
-            let (_wb, palettes, right_sock) = if self.t_pose_enabled {
+            let (wb, palettes, right_sock) = if self.t_pose_enabled {
                 assets.evaluate_t_pose()
             } else {
+                let action = |id: i32, seconds: f32| {
+                    (
+                        assets.clips_by_id.get(&id).map(String::as_str),
+                        seconds,
+                        false,
+                    )
+                };
                 let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
+                    ActionState::Parry {
+                        frame,
+                        startup,
+                        active,
+                        recovery,
+                    } => action(
+                        506,
+                        2. * frame as f32 / (startup + active + recovery).max(1) as f32,
+                    ),
+                    ActionState::GuardRecoil { frame } => action(977, frame as f32 * dt * 2.),
+                    ActionState::GuardBroken { frame } => action(658, frame as f32 * dt),
+                    ActionState::Grab { frame, .. } => action(459, frame as f32 * dt),
+                    ActionState::Critical {
+                        frame,
+                        kind,
+                        duration,
+                        ..
+                    } => {
+                        use ds2_core::defense::CriticalKind;
+                        let id = match kind {
+                            CriticalKind::Backstab => 459,
+                            CriticalKind::Riposte if self.encounter.guard_riposte => 468,
+                            CriticalKind::Riposte => 513,
+                        };
+                        let start = kind.spec().confirm as f32 * dt;
+                        action(id, start + (4. - start) * frame as f32 / duration as f32)
+                    }
                     ActionState::Stagger { remaining_frames } => {
                         self.active_loop_clip = None;
                         (
@@ -380,8 +423,31 @@ impl ViewerApp {
                         (loop_clip, self.loop_anim_time_sec, true)
                     }
                 };
-                let target = assets.sample_pose(clip_name, sample_time_sec, looping);
-                let kind = if looping {
+                let mut target = assets.sample_pose(clip_name, sample_time_sec, looping);
+                if matches!(self.player.playback_state, ActionState::Parry { .. }) {
+                    assets.mirror_parry(&mut target);
+                }
+                let guarding =
+                    self.encounter.blocking && ds2_core::defense::free(self.player.playback_state);
+                if guarding && let Some(rig) = &assets.rig {
+                    // Keep gait and right-hand weapon motion under the held guard.
+                    let guard = assets.sample_pose(
+                        assets.clips_by_id.get(&973).map(String::as_str),
+                        0.33,
+                        false,
+                    );
+                    for ((local, raised), name) in target.iter_mut().zip(guard).zip(&rig.bone_names)
+                    {
+                        if name.starts_with("L_")
+                            && !["L_Thigh", "L_Calf", "L_Foot", "L_Toe0"].contains(&name.as_str())
+                        {
+                            *local = raised;
+                        }
+                    }
+                }
+                let kind = if guarding {
+                    PoseKind::Action
+                } else if looping {
                     PoseKind::Loop
                 } else if matches!(self.player.playback_state, ActionState::Attack { .. }) {
                     PoseKind::Attack
@@ -395,6 +461,15 @@ impl ViewerApp {
             };
 
             self.palettes = palettes;
+            self.shield = assets
+                .shield
+                .as_ref()
+                .and_then(|_| {
+                    assets
+                        .skeleton
+                        .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &wb)
+                })
+                .map(|socket| compose_attached_weapon_matrix(self.player.world_matrix(), socket));
             self.weapon = right_sock
                 .map(|socket| compose_attached_weapon_matrix(self.player.world_matrix(), socket));
         }
@@ -443,13 +518,15 @@ impl ViewerApp {
                 delta.x.atan2(delta.z)
             })
             .unwrap_or(self.third_person_camera.yaw);
-        let input = LocomotionInput {
+        let mut input = LocomotionInput {
+            block: self.key_block || self.pad_block,
             move_stick: move_vec,
             camera_yaw: yaw,
             strafe: lock.is_some(),
             dodge_down: self.space_held || self.gamepad_east_held,
             ..std::mem::take(&mut self.queued)
         };
+        self.encounter.prepare(&mut self.player, &mut input);
         let previous = self.weapon;
         self.player
             .step_with_motion(&self.collision_world, &input, |player| {
@@ -482,7 +559,7 @@ impl ViewerApp {
 
     fn upload_actors(&self, renderer: &Renderer, gpu_scene: &mut GpuScene) -> anyhow::Result<()> {
         if let Some(assets) = &self.scene.player_assets {
-            let (_wb, palettes, right_sock) = if self.t_pose_enabled {
+            let (wb, palettes, right_sock) = if self.t_pose_enabled {
                 assets.evaluate_t_pose()
             } else {
                 let idle_clip = assets.resolved_clips.idle.as_deref();
@@ -508,6 +585,17 @@ impl ViewerApp {
                         char_world,
                         right_sock.unwrap_or(Mat4::IDENTITY),
                     ),
+                });
+            }
+            if let Some((name, flver)) = &assets.shield
+                && let Some(socket) = assets
+                    .skeleton
+                    .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &wb)
+            {
+                attached_inputs.push(AttachedItemInput {
+                    name,
+                    flver,
+                    world_matrix: compose_attached_weapon_matrix(char_world, socket),
                 });
             }
             gpu_scene.set_actor(
@@ -593,7 +681,11 @@ impl ViewerApp {
                 renderer,
                 self.player.world_matrix(),
                 &palettes,
-                self.weapon.as_slice(),
+                &self
+                    .weapon
+                    .into_iter()
+                    .chain(self.shield)
+                    .collect::<Vec<_>>(),
             );
         }
         let (w, h) = renderer.surface_size().unwrap_or((1280, 720));
@@ -686,7 +778,7 @@ impl ApplicationHandler for ViewerApp {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, T=t-pose, F2=colliders+navmesh, WASD+Shift+Space/Ctrl, Esc=release/exit)"
+            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F2=colliders+navmesh, WASD+Shift+Space/Ctrl, Esc=release/exit)"
         );
 
         self.window = Some(window);
@@ -703,6 +795,7 @@ impl ApplicationHandler for ViewerApp {
                 self.right_mouse_held = false;
                 self.space_held = false;
                 self.gamepad_east_held = false;
+                self.key_block = false;
                 self.queued = LocomotionInput::default();
                 self.player.reset_buttons();
                 self.input = CameraInputState::default();
@@ -747,6 +840,16 @@ impl ApplicationHandler for ViewerApp {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
+                        KeyCode::KeyG => {
+                            self.key_block = pressed && self.camera_mode == CameraMode::ThirdPerson
+                        }
+                        KeyCode::KeyV
+                            if pressed
+                                && !event.repeat
+                                && self.camera_mode == CameraMode::ThirdPerson =>
+                        {
+                            self.queued.parry_pressed = true
+                        }
                         KeyCode::KeyW => self.input.forward = pressed,
                         KeyCode::KeyS => self.input.backward = pressed,
                         KeyCode::KeyA => self.input.left = pressed,
@@ -805,6 +908,7 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::Tab if pressed && !event.repeat => {
                             self.player.reset_buttons();
+                            self.key_block = false;
                             self.queued = LocomotionInput::default();
                             self.right_mouse_held = false;
                             self.camera_mode = match self.camera_mode {

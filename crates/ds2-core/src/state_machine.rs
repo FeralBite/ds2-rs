@@ -49,6 +49,28 @@ pub enum ActionState {
     Stagger {
         remaining_frames: u32,
     },
+    GuardRecoil {
+        frame: u32,
+    },
+    GuardBroken {
+        frame: u32,
+    },
+    Parry {
+        frame: u32,
+        startup: u32,
+        active: u32,
+        recovery: u32,
+    },
+    Grab {
+        frame: u32,
+        confirm: u32,
+    },
+    Critical {
+        kind: crate::defense::CriticalKind,
+        frame: u32,
+        duration: u32,
+        iframes: u32,
+    },
     Dead,
 }
 
@@ -74,18 +96,19 @@ impl ActionState {
                     .saturating_add(active)
                     .saturating_add(recovery.div_ceil(2)),
             ),
-            ActionState::Jump { .. }
-            | ActionState::Idle
-            | ActionState::Locomotion
-            | ActionState::Stagger { .. }
-            | ActionState::Dead => None,
+            _ => None,
         }
     }
 
     /// Returns the current frame index for timed states (`0` for non-timed states).
     pub fn current_frame(&self) -> u32 {
         match *self {
-            ActionState::Roll { frame, .. }
+            ActionState::Parry { frame, .. }
+            | ActionState::Critical { frame, .. }
+            | ActionState::Grab { frame, .. }
+            | ActionState::GuardRecoil { frame }
+            | ActionState::GuardBroken { frame }
+            | ActionState::Roll { frame, .. }
             | ActionState::Backstep { frame, .. }
             | ActionState::Jump { frame, .. }
             | ActionState::Attack { frame, .. } => frame,
@@ -169,7 +192,7 @@ impl CharacterStateMachine {
             | ActionState::Attack { frame, .. } => self
                 .cancel_window_start()
                 .is_some_and(|start| frame >= start),
-            ActionState::Jump { .. } | ActionState::Stagger { .. } | ActionState::Dead => false,
+            _ => false,
         }
     }
 
@@ -250,6 +273,33 @@ impl CharacterStateMachine {
         self.pending = self
             .pending
             .and_then(|(cmd, left)| (left > 1).then(|| (cmd, left - 1)));
+        use ActionState::*;
+        let timed = match &mut self.state {
+            GuardRecoil { frame } => Some((frame, 24)),
+            GuardBroken { frame } => Some((frame, 100)),
+            Parry {
+                frame,
+                startup,
+                active,
+                recovery,
+            } => Some((
+                frame,
+                startup.saturating_add(*active).saturating_add(*recovery),
+            )),
+            Grab { frame, confirm } => Some((frame, confirm.saturating_add(1))),
+            Critical {
+                frame, duration, ..
+            } => Some((frame, *duration)),
+            _ => None,
+        };
+        if let Some((frame, end)) = timed {
+            *frame = frame.saturating_add(1);
+            if *frame >= end {
+                self.state = Idle;
+                self.cancel_start_override = None;
+            }
+            return;
+        }
         self.state = match self.state {
             ActionState::Idle => ActionState::Idle,
             ActionState::Jump {
@@ -338,13 +388,15 @@ impl CharacterStateMachine {
                 }
             }
             ActionState::Dead => ActionState::Dead,
+            _ => unreachable!(),
         };
     }
 
     /// Returns `true` when the character currently has roll or backstep invulnerability frames.
     pub fn is_invulnerable(&self) -> bool {
         match self.state {
-            ActionState::Roll { frame, iframes, .. } => frame < iframes,
+            ActionState::Critical { frame, iframes, .. }
+            | ActionState::Roll { frame, iframes, .. } => frame < iframes,
             ActionState::Backstep {
                 frame,
                 startup_frames,

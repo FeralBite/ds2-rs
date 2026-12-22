@@ -642,6 +642,9 @@ pub struct LocomotionInput {
     pub jump_pressed: bool,
     pub heavy_attack_pressed: bool,
     pub attack_pressed: bool,
+    pub critical_position: Option<Vec3>,
+    pub block: bool,
+    pub parry_pressed: bool,
     /// Optional exact horizontal roll speed (`m/s`) derived from `.nsa` root motion.
     pub roll_root_motion_speed: Option<f32>,
 }
@@ -751,13 +754,18 @@ impl PlayerCharacterController {
             return Err(StateTransitionError::InsufficientStamina);
         }
         self.stamina = (self.stamina - amount).max(0.0);
+        self.start_regen_delay();
+        Ok(())
+    }
+
+    /// Apply the normal or exhausted delay after a stamina expenditure.
+    pub fn start_regen_delay(&mut self) {
         if self.stamina <= 0.0 {
             self.exhausted = true;
             self.stamina_delay_frames = STAMINA_EXHAUSTED_DELAY_FRAMES;
         } else {
             self.stamina_delay_frames = STAMINA_REGEN_DELAY_FRAMES;
         }
-        Ok(())
     }
 
     /// Requests a roll honoring equip-load [`RollTier`], stamina, and cancel windows.
@@ -984,7 +992,8 @@ impl PlayerCharacterController {
         match self.state_machine.state() {
             ActionState::Idle | ActionState::Locomotion => {
                 if stick_mag > 0.0 {
-                    let can_sprint = (held || input.sprint)
+                    let can_sprint = !input.block
+                        && (held || input.sprint)
                         && !self.exhausted
                         && self.equip_load.roll_tier != RollTier::Encumbered;
                     let (speed, gait) = if can_sprint {
@@ -1125,12 +1134,28 @@ impl PlayerCharacterController {
                         * (self.attack_step.fallback_distance / (travel as f32 * dt));
                 }
             }
-            ActionState::Stagger { .. } | ActionState::Dead => {
+            ActionState::Critical { .. } => {
+                self.gait = LocomotionGait::Idle;
+                if let Some(goal) = input.critical_position {
+                    horiz_vel = (goal - self.foot_position())
+                        .with_y(0.)
+                        .clamp_length_max(0.08)
+                        / dt;
+                    self.facing_yaw = turn_towards(self.facing_yaw, input.camera_yaw, 0.14);
+                }
+            }
+            _ => {
                 self.gait = LocomotionGait::Idle;
             }
         }
 
-        if input.strafe && matches!(self.gait, LocomotionGait::Idle | LocomotionGait::Strafe) {
+        if input.strafe
+            && !matches!(
+                self.state_machine.state(),
+                ActionState::Critical { .. } | ActionState::Grab { .. } | ActionState::Parry { .. }
+            )
+            && matches!(self.gait, LocomotionGait::Idle | LocomotionGait::Strafe)
+        {
             self.facing_yaw = turn_towards(self.facing_yaw, input.camera_yaw, tune.turn_rate);
         }
         self.sprint_retap_frames =
@@ -1152,8 +1177,10 @@ impl PlayerCharacterController {
         } else if self.stamina_delay_frames > 0 {
             self.stamina_delay_frames -= 1;
         } else {
-            self.stamina =
-                (self.stamina + self.equip_load.stamina_regen_per_sec * dt).min(self.max_stamina);
+            let guarding =
+                input.block && self.grounded && crate::defense::free(self.state_machine.state());
+            let rate = self.equip_load.stamina_regen_per_sec * if guarding { 0.2 } else { 1. };
+            self.stamina = (self.stamina + rate * dt).min(self.max_stamina);
             if self.exhausted && self.stamina >= self.max_stamina * 0.25 {
                 self.exhausted = false;
             }

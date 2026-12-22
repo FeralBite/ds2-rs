@@ -1,5 +1,6 @@
 use super::*;
 use crate::map_loader::EnemyAssets;
+use ds2_core::defense::{self, ContactResult, CriticalKind, ShieldSpec};
 use ds2_core::{
     Combatant, DamagePacket, DefenseProfile, HitOutcome,
     ai::{AiState, EnemyAiStateMachine},
@@ -18,7 +19,8 @@ pub(super) struct Enemy {
     blender: crate::pose::PoseBlender,
     home: Vec3,
     ai: EnemyAiStateMachine,
-    hits: SwingHits,
+    last_hit: Option<u64>,
+    guard_riposte: bool,
     hand: [Vec3; 2],
     route: Vec<Vec3>,
     replan: u8,
@@ -145,6 +147,25 @@ impl Enemy {
         let seconds = self.ai.frame as f32 * FIXED_DT_60HZ;
         let (clip, time, kind) = match self.ai.state {
             Dead => (&assets.death, seconds, PoseKind::Action),
+            Parried if self.ai.frame < 100 => (&assets.parried, seconds, PoseKind::Reaction),
+            Parried => (
+                &assets.stunned,
+                seconds - 100. * FIXED_DT_60HZ,
+                PoseKind::Loop,
+            ),
+            GuardBroken => (&assets.stagger, seconds.min(0.35), PoseKind::Reaction),
+            Victim(kind) => {
+                let clip = match kind {
+                    CriticalKind::Backstab => &assets.backstab,
+                    CriticalKind::Riposte if self.guard_riposte => &assets.guard_riposte,
+                    CriticalKind::Riposte => &assets.riposte,
+                };
+                (
+                    clip,
+                    self.ai.frame as f32 * clip.duration / kind.spec().duration as f32,
+                    PoseKind::Action,
+                )
+            }
             Staggered => (
                 &assets.stagger,
                 seconds.min(assets.stagger.duration),
@@ -207,6 +228,10 @@ fn player_hurt(foot: Vec3) -> [Vec3; 2] {
 }
 pub(super) struct Encounter {
     pub player: Combatant,
+    pub shield: ShieldSpec,
+    pub blocking: bool,
+    pub guard_riposte: bool,
+    paired: Option<usize>,
     pub death_ticks: u32,
     pub enemies: Vec<Enemy>,
     pub lock: LockOn,
@@ -220,6 +245,10 @@ impl Default for Encounter {
     fn default() -> Self {
         Self {
             player: player_fighter(),
+            shield: Default::default(),
+            blocking: false,
+            guard_riposte: false,
+            paired: None,
             death_ticks: 0,
             enemies: vec![],
             lock: Default::default(),
@@ -296,7 +325,8 @@ impl Encounter {
                 blender: Default::default(),
                 home: foot,
                 ai: Default::default(),
-                hits: Default::default(),
+                last_hit: None,
+                guard_riposte: false,
                 hand: [foot; 2],
                 route: vec![],
                 replan: 0,
@@ -320,7 +350,8 @@ impl Encounter {
                 spec: e.ai.spec,
                 ..Default::default()
             };
-            e.hits = Default::default();
+            e.last_hit = None;
+            e.guard_riposte = false;
             e.foot = e.home;
             e.yaw = std::f32::consts::PI;
             e.replan = 0;
@@ -335,6 +366,9 @@ impl Encounter {
             world.set_opponent_alive(e.body, true);
         }
         self.player = player_fighter();
+        self.paired = None;
+        self.blocking = false;
+        self.guard_riposte = false;
         self.death_ticks = 0;
         self.lock = Default::default();
         self.hits = Default::default();
@@ -355,6 +389,96 @@ impl Encounter {
             .find(|e| Some(e.id) == self.lock.0)
             .map(|e| e.chest)
     }
+    pub fn prepare(&mut self, player: &mut PlayerCharacterController, input: &mut LocomotionInput) {
+        let state = player.state_machine.state();
+        let foot = player.foot_position();
+        let eligible = |e: &Enemy, kind: CriticalKind| {
+            e.fighter.hp > 0
+                && kind
+                    .spec()
+                    .eligible(e.ai.state, foot - e.foot, e.yaw, player.facing_yaw)
+        };
+        if !matches!(
+            state,
+            ActionState::Grab { .. } | ActionState::Critical { .. }
+        ) {
+            self.paired = None;
+        }
+        if player.grounded && defense::free(state) {
+            if input.parry_pressed
+                && !player.exhausted
+                && self
+                    .shield
+                    .parry(&mut player.state_machine, &mut player.stamina)
+            {
+                player.start_regen_delay();
+                input.attack_pressed = false;
+            } else if input.attack_pressed && !input.heavy_attack_pressed && !input.dodge_pressed {
+                for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
+                    let candidate = self
+                        .enemies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            self.lock.0.is_none_or(|id| id == e.id) && eligible(e, kind)
+                        })
+                        .min_by(|(_, a), (_, b)| {
+                            a.foot
+                                .distance_squared(foot)
+                                .total_cmp(&b.foot.distance_squared(foot))
+                        });
+                    if let Some((i, e)) = candidate {
+                        self.paired = Some(i);
+                        input.attack_pressed = false;
+                        self.guard_riposte = e.ai.state == AiState::GuardBroken;
+                        let enemy = &mut self.enemies[i];
+                        kind.spec().try_start(
+                            &mut player.state_machine,
+                            &mut enemy.ai,
+                            foot - enemy.foot,
+                            enemy.yaw,
+                            player.facing_yaw,
+                        );
+                        if kind == CriticalKind::Riposte {
+                            enemy.guard_riposte = self.guard_riposte;
+                            enemy.fighter.fsm = Default::default();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(i) = self.paired {
+            let e = &mut self.enemies[i];
+            if let ActionState::Grab { frame, confirm } = state
+                && frame >= confirm
+            {
+                if CriticalKind::Backstab.spec().try_start(
+                    &mut player.state_machine,
+                    &mut e.ai,
+                    foot - e.foot,
+                    e.yaw,
+                    player.facing_yaw,
+                ) {
+                    e.fighter.fsm = Default::default();
+                } else {
+                    self.paired = None;
+                }
+            }
+            if let ActionState::Critical { kind, .. } = player.state_machine.state() {
+                let yaw = e.yaw
+                    + if kind == CriticalKind::Riposte {
+                        std::f32::consts::PI
+                    } else {
+                        0.
+                    };
+                input.camera_yaw = yaw;
+                input.critical_position = Some(e.foot - Vec3::new(yaw.sin(), 0., yaw.cos()) * 0.86);
+            }
+        }
+        self.blocking = input.block && player.grounded;
+    }
+
     pub fn tick(
         &mut self,
         world: &mut CollisionWorld,
@@ -382,6 +506,35 @@ impl Encounter {
         for (index, e) in self.enemies.iter_mut().enumerate() {
             let start = e.hurt();
             e.fighter.tick_frame();
+            if self.paired == Some(index)
+                && let ActionState::Critical {
+                    kind,
+                    frame,
+                    duration,
+                    ..
+                } = player.playback_state
+                && e.fighter.hp > 0
+            {
+                e.ai.frame = frame;
+                e.pose(assets);
+                if let Some(hit) = kind.spec().strike(
+                    frame,
+                    &mut e.fighter,
+                    DamagePacket::simple_physical(100., 0.),
+                ) {
+                    info!(?kind, ?hit, hp = e.fighter.hp, "critical hit");
+                    self.hitstop = 4;
+                    if e.fighter.hp == 0 {
+                        world.set_opponent_alive(e.body, false);
+                        e.ai.interrupt(true);
+                    }
+                }
+                if frame + 1 >= duration && e.fighter.hp > 0 {
+                    e.ai.state = AiState::Chase;
+                    e.ai.frame = 0;
+                }
+                continue;
+            }
             let dir = horizontal(foot - e.foot);
             let facing = Vec3::new(e.yaw.sin(), 0., e.yaw.cos()).dot(dir.normalize_or_zero());
             let was = e.ai.state;
@@ -437,20 +590,48 @@ impl Encounter {
             if incoming {
                 let spec = e.ai.spec;
                 let packet = DamagePacket::simple_physical(spec.damage, spec.poise_damage);
-                if let Some(HitOutcome::Hit {
-                    hp_damage,
-                    poise_broken,
-                }) = e.hits.strike(e.ai.swing, 0, &mut self.player, &packet)
-                {
-                    self.hitstop = 3;
-                    if poise_broken || self.player.hp == 0 {
-                        player.state_machine = self.player.fsm;
-                    }
-                    println!(
-                        "c1000#{} -> player damage={} hp={} poise={:.1}",
-                        e.id, hp_damage, self.player.hp, self.player.poise
-                    );
+                if e.last_hit == Some(e.ai.swing) || e.ai.state != AiState::Attack {
+                    continue;
                 }
+                let facing = Vec3::new(player.facing_yaw.sin(), 0., player.facing_yaw.cos())
+                    .dot(horizontal(e.foot - foot).normalize_or_zero());
+                let result = self.shield.intercept(
+                    &mut self.player,
+                    &mut e.ai,
+                    self.blocking,
+                    facing,
+                    packet,
+                    spec.stamina_damage,
+                );
+                match result {
+                    ContactResult::Normal(
+                        HitOutcome::EvadedByIframes | HitOutcome::AlreadyDead,
+                    ) => continue,
+                    ContactResult::Normal(HitOutcome::Hit {
+                        hp_damage,
+                        poise_broken,
+                    }) => {
+                        if poise_broken || self.player.hp == 0 {
+                            player.state_machine = self.player.fsm;
+                        }
+                        println!(
+                            "c1000#{} -> player damage={} hp={} poise={:.1}",
+                            e.id, hp_damage, self.player.hp, self.player.poise
+                        );
+                    }
+                    ContactResult::Parried => {
+                        e.fighter.fsm = Default::default();
+                        info!("PARRIED!");
+                    }
+                    ContactResult::Blocked(_) | ContactResult::GuardBroken(_) => {
+                        player.stamina = self.player.stamina;
+                        player.start_regen_delay();
+                        player.state_machine = self.player.fsm;
+                        info!(?result, stamina = player.stamina, "shield contact");
+                    }
+                }
+                e.last_hit = Some(e.ai.swing);
+                self.hitstop = 3;
                 continue;
             }
             let mut packet =
@@ -824,5 +1005,99 @@ fn retail_majula_rock_approach() -> anyhow::Result<()> {
         "{start:?} {:?} {route:?}",
         enemy.foot
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR"]
+fn retail_defense_and_criticals() -> anyhow::Result<()> {
+    let mut vfs = ds2_vfs::VirtualFileSystem::new();
+    vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
+    let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let assets = scene.player_assets.as_ref().unwrap();
+    let (name, shield) = assets.shield.as_ref().unwrap();
+    assert!(name.to_lowercase().ends_with("sd_1010_m.flv"));
+    assert!(!shield.meshes.is_empty());
+    assert!(assets.textures.contains_key("sd_1010_m_d"));
+    for id in [973, 977, 658, 506, 459, 468, 513] {
+        let mut pose = assets.sample_pose(Some(&assets.clips_by_id[&id]), 0.3, false);
+        if id == 506 {
+            assets.mirror_parry(&mut pose);
+        }
+        let (bones, _, _) = assets.skin_pose(&pose);
+        assert!(
+            assets
+                .skeleton
+                .socket_world_matrix(21, &bones)
+                .unwrap()
+                .is_finite()
+        );
+    }
+    let mut app = ViewerApp::with_gamepad(scene, false, None);
+    for e in &mut app.encounter.enemies {
+        e.ai.spec.aggro = 0.;
+    }
+    for _ in 0..40 {
+        app.tick(Vec2::ZERO);
+    }
+    let foot = app.player.foot_position();
+    let e = &mut app.encounter.enemies[0];
+    e.foot = foot + Vec3::Z * 1.25;
+    e.yaw = std::f32::consts::PI;
+    e.ai.state = AiState::CombatSpacing;
+    app.collision_world.place_opponent(e.body, e.foot);
+    app.player.facing_yaw = 0.;
+    app.key_block = true;
+    for _ in 0..80 {
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.player.hp, 730);
+    assert_eq!(app.player.stamina, app.player.max_stamina - 35.);
+    app.key_block = false;
+    for _ in 0..300 {
+        let e = &app.encounter.enemies[0];
+        if e.ai.state == AiState::Parried && defense::free(app.player.state_machine.state()) {
+            break;
+        }
+        app.queued.parry_pressed = e.ai.state == AiState::Windup && e.ai.frame == 42;
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.enemies[0].ai.state, AiState::Parried);
+    assert_eq!(app.encounter.player.hp, 730);
+    app.queued.attack_pressed = true;
+    for _ in 0..115 {
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.enemies[0].fighter.hp, 151);
+    assert!(app.player.state_machine.is_invulnerable());
+    app.respawn();
+    assert!(app.encounter.paired.is_none());
+    assert!(
+        app.encounter
+            .enemies
+            .iter()
+            .all(|e| e.ai.state == AiState::Idle)
+    );
+    for _ in 0..40 {
+        app.tick(Vec2::ZERO);
+    }
+    let foot = app.player.foot_position();
+    let e = &mut app.encounter.enemies[0];
+    e.foot = foot + Vec3::Z;
+    e.yaw = 0.;
+    e.fighter.hp = 200;
+    app.collision_world.place_opponent(e.body, e.foot);
+    app.player.facing_yaw = 0.;
+    app.queued.attack_pressed = true;
+    for _ in 0..9 {
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.enemies[0].ai.state, AiState::Idle);
+    assert!(!app.player.state_machine.is_invulnerable());
+    for _ in 0..60 {
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.enemies[0].ai.state, AiState::Dead);
+    assert_eq!(app.encounter.enemies[0].fighter.hp, 0);
     Ok(())
 }
