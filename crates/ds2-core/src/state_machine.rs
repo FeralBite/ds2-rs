@@ -61,7 +61,7 @@ pub enum ActionState {
         active: u32,
         recovery: u32,
     },
-    Grab {
+    BackstabAttempt {
         frame: u32,
         confirm: u32,
     },
@@ -105,7 +105,7 @@ impl ActionState {
         match *self {
             ActionState::Parry { frame, .. }
             | ActionState::Critical { frame, .. }
-            | ActionState::Grab { frame, .. }
+            | ActionState::BackstabAttempt { frame, .. }
             | ActionState::GuardRecoil { frame }
             | ActionState::GuardBroken { frame }
             | ActionState::Roll { frame, .. }
@@ -286,7 +286,7 @@ impl CharacterStateMachine {
                 frame,
                 startup.saturating_add(*active).saturating_add(*recovery),
             )),
-            Grab { frame, confirm } => Some((frame, confirm.saturating_add(1))),
+            BackstabAttempt { frame, .. } => Some((frame, 90)),
             Critical {
                 frame, duration, ..
             } => Some((frame, *duration)),

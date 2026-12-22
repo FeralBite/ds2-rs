@@ -32,6 +32,7 @@ pub enum PoseKind {
 #[derive(Default)]
 pub struct PoseBlender {
     pub durations: BlendDurations,
+    guard: GuardPhase,
     clip: Option<String>,
     kind: PoseKind,
     sample_time: f32,
@@ -41,7 +42,62 @@ pub struct PoseBlender {
     current: Vec<LocalPose>,
 }
 
+// c0001 has one 20-tick guard motion. HitLight and HitHeavy are reactions.
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+enum GuardPhase {
+    #[default]
+    Down,
+    GuardStart(u32),
+    GuardLoop,
+    GuardEnd(u32),
+}
+impl GuardPhase {
+    fn advance(&mut self, held: bool) -> u32 {
+        use GuardPhase::*;
+        let frame = match *self {
+            Down => 0,
+            GuardStart(f) | GuardEnd(f) => f,
+            GuardLoop => 20,
+        };
+        *self = match (held, frame) {
+            (true, 19..) => GuardLoop,
+            (true, _) => GuardStart(frame + 1),
+            (false, 0..=1) => Down,
+            (false, _) => GuardEnd(frame - 1),
+        };
+        frame
+    }
+}
+
 impl PoseBlender {
+    pub(crate) fn guard_layer(
+        &mut self,
+        held: bool,
+        locomotion: bool,
+        names: &[String],
+        base: &mut [LocalPose],
+        sample: impl FnOnce(f32) -> Vec<LocalPose>,
+    ) {
+        if !locomotion {
+            self.guard = GuardPhase::Down;
+            return;
+        }
+        let frame = self.guard.advance(held);
+        if frame == 0 {
+            return;
+        }
+        let weight = (frame as f32 / 5.).min(1.);
+        for ((bone, raised), name) in base.iter_mut().zip(sample(frame as f32 / 60.)).zip(names) {
+            let mask = match name.as_str() {
+                "Spine" | "Spine1" => 0.55,
+                "L_Clavicle" | "L_UpperArm" | "L_Forearm" | "L_Hand" | "L_Weapon" => 1.,
+                n if n.starts_with("L_Finger") => 1.,
+                _ => continue,
+            };
+            *bone = bone.blend(raised, weight * mask);
+        }
+    }
+
     /// A one-shot can restart during its cancel window with the same clip key.
     pub fn update(
         &mut self,
@@ -184,4 +240,29 @@ fn reaction_advances_on_resume_and_restarts_from_current_pose() {
         b.update(Some("hit"), PoseKind::Reaction, 0., 0., at(0.))[0],
         next
     );
+}
+
+#[test]
+fn guard_reverses_without_replacing_gait() {
+    use glam::Vec3;
+    let mut b = PoseBlender::default();
+    let names = ["Spine", "L_Hand", "L_Thigh", "R_Hand"].map(String::from);
+    for tick in 0..=42 {
+        let mut pose = [LocalPose::at(Vec3::ZERO); 4];
+        b.guard_layer(tick < 22, true, &names, &mut pose, |t| {
+            vec![LocalPose::at(Vec3::X * t); 4]
+        });
+        assert_eq!(pose[2..], [LocalPose::at(Vec3::ZERO); 2]);
+        match tick {
+            5 => assert_eq!(b.guard, GuardPhase::GuardStart(6)),
+            20 => {
+                assert_eq!(b.guard, GuardPhase::GuardLoop);
+                assert!(pose[0].translation.x > 0.);
+                assert_eq!(pose[1].translation.x, 20. / 60.);
+            }
+            22 => assert_eq!(b.guard, GuardPhase::GuardEnd(19)),
+            42 => assert_eq!(b.guard, GuardPhase::Down),
+            _ => {}
+        }
+    }
 }

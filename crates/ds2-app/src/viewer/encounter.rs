@@ -45,6 +45,65 @@ fn fighter() -> Combatant {
     )
 }
 impl Enemy {
+    fn new(id: usize, foot: Vec3, world: &mut CollisionWorld) -> Self {
+        Self {
+            id,
+            foot,
+            yaw: std::f32::consts::PI,
+            body: world.add_opponent(foot),
+            fighter: fighter(),
+            blender: Default::default(),
+            home: foot,
+            ai: Default::default(),
+            last_hit: None,
+            guard_riposte: false,
+            hand: [foot; 2],
+            route: vec![],
+            replan: 0,
+            stalled: 0,
+            sidestep: 0,
+            stride: 0.,
+            travel: 0.,
+            palette: vec![],
+            chest: foot,
+        }
+    }
+
+    fn critical_candidate(
+        &self,
+        kind: CriticalKind,
+        player: &PlayerCharacterController,
+        ready: bool,
+    ) -> bool {
+        let offset = player.foot_position() - self.foot;
+        let accepted = ready
+            && self.fighter.hp > 0
+            && kind
+                .spec()
+                .eligible(self.ai.state, offset, self.yaw, player.facing_yaw);
+        let distance = horizontal(offset).length();
+        if accepted || distance >= 4. {
+            return accepted;
+        }
+        let dir = horizontal(offset).normalize_or_zero();
+        let angle = forward(self.yaw).angle_between(dir).to_degrees();
+        let tag = match kind {
+            CriticalKind::Riposte
+                if matches!(self.ai.state, AiState::Parried | AiState::GuardBroken) =>
+            {
+                "RIPOSTE"
+            }
+            CriticalKind::Backstab if angle > 90. => "BACKSTAB",
+            _ => return false,
+        };
+        let facing = forward(player.facing_yaw).angle_between(-dir).to_degrees();
+        println!(
+            "[{tag}] rejected #{} {:?} XZ={distance:.2} dy={:.2} victim={angle:.0} facing={facing:.0} ready={ready}",
+            self.id, self.ai.state, offset.y
+        );
+        false
+    }
+
     pub fn world(&self) -> Mat4 {
         Mat4::from_rotation_translation(
             Quat::from_rotation_y(self.yaw + std::f32::consts::PI),
@@ -160,11 +219,7 @@ impl Enemy {
                     CriticalKind::Riposte if self.guard_riposte => &assets.guard_riposte,
                     CriticalKind::Riposte => &assets.riposte,
                 };
-                (
-                    clip,
-                    self.ai.frame as f32 * clip.duration / kind.spec().duration as f32,
-                    PoseKind::Action,
-                )
+                (clip, seconds.min(clip.duration), PoseKind::Action)
             }
             Staggered => (
                 &assets.stagger,
@@ -226,6 +281,75 @@ fn horizontal(mut v: Vec3) -> Vec3 {
 fn player_hurt(foot: Vec3) -> [Vec3; 2] {
     [foot + Vec3::Y * 0.36, foot + Vec3::Y * 1.42]
 }
+fn forward(yaw: f32) -> Vec3 {
+    Vec3::new(yaw.sin(), 0., yaw.cos())
+}
+
+#[derive(Clone, Copy)]
+struct Reach {
+    shape: Sweep,
+    active: bool,
+    parry: bool,
+}
+impl Reach {
+    fn for_action(state: ActionState, foot: Vec3, yaw: f32) -> Option<Self> {
+        let (parry, active, offset, radius) = match state {
+            ActionState::Parry {
+                frame,
+                startup,
+                active,
+                ..
+            } => (
+                true,
+                (startup..startup + active).contains(&frame),
+                0.85,
+                0.75,
+            ),
+            ActionState::BackstabAttempt { frame, confirm } => {
+                (false, (confirm..=14).contains(&frame), 1., 0.65)
+            }
+            _ => return None,
+        };
+        let center = foot + forward(yaw) * offset;
+        let segment = [center + Vec3::Y * 0.75, center + Vec3::Y * 1.3];
+        Some(Self {
+            shape: Sweep {
+                start: segment,
+                end: segment,
+                radius,
+            },
+            active,
+            parry,
+        })
+    }
+    fn interception(
+        self,
+        shield: ShieldSpec,
+        facing: f32,
+        attack: Sweep,
+        torso: Sweep,
+    ) -> Option<ds2_core::melee::Contact> {
+        if !self.parry || !self.active || facing < (shield.arc_degrees.to_radians() * 0.5).cos() {
+            return None;
+        }
+        attack
+            .contact(self.shape)
+            .or_else(|| self.shape.contact(torso))
+    }
+
+    fn overlaps(self, torso: [Vec3; 2]) -> bool {
+        self.active
+            && self
+                .shape
+                .contact(Sweep {
+                    start: torso,
+                    end: torso,
+                    radius: HURT_RADIUS,
+                })
+                .is_some()
+    }
+}
+
 pub(super) struct Encounter {
     pub player: Combatant,
     pub shield: ShieldSpec,
@@ -239,6 +363,7 @@ pub(super) struct Encounter {
     pub hitstop: u8,
     blade: Option<[Vec3; 2]>,
     active: Option<Sweep>,
+    reach: Option<Reach>,
 }
 
 impl Default for Encounter {
@@ -256,6 +381,7 @@ impl Default for Encounter {
             hitstop: 0,
             blade: None,
             active: None,
+            reach: None,
         }
     }
 }
@@ -316,27 +442,7 @@ impl Encounter {
                 continue;
             };
             let foot = origin - Vec3::Y * distance;
-            let mut enemy = Enemy {
-                id: index + 1,
-                foot,
-                yaw: std::f32::consts::PI,
-                body: world.add_opponent(foot),
-                fighter: fighter(),
-                blender: Default::default(),
-                home: foot,
-                ai: Default::default(),
-                last_hit: None,
-                guard_riposte: false,
-                hand: [foot; 2],
-                route: vec![],
-                replan: 0,
-                stalled: 0,
-                sidestep: 0,
-                stride: 0.,
-                travel: 0.,
-                palette: vec![],
-                chest: foot,
-            };
+            let mut enemy = Enemy::new(index + 1, foot, world);
             enemy.pose(assets);
             result.enemies.push(enemy);
         }
@@ -373,6 +479,7 @@ impl Encounter {
         self.lock = Default::default();
         self.hits = Default::default();
         self.active = None;
+        self.reach = None;
         self.hitstop = 0;
     }
     fn targets(&self) -> Vec<Target> {
@@ -392,88 +499,107 @@ impl Encounter {
     pub fn prepare(&mut self, player: &mut PlayerCharacterController, input: &mut LocomotionInput) {
         let state = player.state_machine.state();
         let foot = player.foot_position();
-        let eligible = |e: &Enemy, kind: CriticalKind| {
-            e.fighter.hp > 0
-                && kind
-                    .spec()
-                    .eligible(e.ai.state, foot - e.foot, e.yaw, player.facing_yaw)
-        };
         if !matches!(
             state,
-            ActionState::Grab { .. } | ActionState::Critical { .. }
+            ActionState::BackstabAttempt { .. } | ActionState::Critical { .. }
         ) {
             self.paired = None;
         }
-        if player.grounded && defense::free(state) {
-            if input.parry_pressed
+        if input.attack_pressed {
+            for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
+                let spec = kind.spec();
+                let ready = player.grounded
+                    && (defense::free(state)
+                        || (kind == CriticalKind::Riposte
+                            && matches!(state, ActionState::Parry { .. })));
+                let candidate = self
+                    .enemies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, enemy)| enemy.critical_candidate(kind, player, ready))
+                    .min_by_key(|(_, enemy)| {
+                        let distance = horizontal(enemy.foot - foot).length_squared();
+                        (self.lock.0 != Some(enemy.id), distance.to_bits())
+                    });
+                if let Some((index, _)) = candidate {
+                    let e = &mut self.enemies[index];
+                    self.guard_riposte = e.ai.state == AiState::GuardBroken;
+                    if spec.try_start(
+                        &mut player.state_machine,
+                        &mut e.ai,
+                        foot - e.foot,
+                        e.yaw,
+                        player.facing_yaw,
+                    ) {
+                        self.paired = Some(index);
+                        input.attack_pressed = false;
+                        if kind == CriticalKind::Riposte {
+                            e.guard_riposte = self.guard_riposte;
+                            e.fighter.fsm = Default::default();
+                            println!("[RIPOSTE] execute #{}", e.id);
+                        } else {
+                            println!("[BACKSTAB] attempt #{}", e.id);
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if input.parry_pressed {
+            if player.grounded
                 && !player.exhausted
                 && self
                     .shield
                     .parry(&mut player.state_machine, &mut player.stamina)
             {
                 player.start_regen_delay();
-                input.attack_pressed = false;
-            } else if input.attack_pressed && !input.heavy_attack_pressed && !input.dodge_pressed {
-                for kind in [CriticalKind::Riposte, CriticalKind::Backstab] {
-                    let candidate = self
-                        .enemies
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| {
-                            self.lock.0.is_none_or(|id| id == e.id) && eligible(e, kind)
-                        })
-                        .min_by(|(_, a), (_, b)| {
-                            a.foot
-                                .distance_squared(foot)
-                                .total_cmp(&b.foot.distance_squared(foot))
-                        });
-                    if let Some((i, e)) = candidate {
-                        self.paired = Some(i);
-                        input.attack_pressed = false;
-                        self.guard_riposte = e.ai.state == AiState::GuardBroken;
-                        let enemy = &mut self.enemies[i];
-                        kind.spec().try_start(
-                            &mut player.state_machine,
-                            &mut enemy.ai,
-                            foot - enemy.foot,
-                            enemy.yaw,
-                            player.facing_yaw,
-                        );
-                        if kind == CriticalKind::Riposte {
-                            enemy.guard_riposte = self.guard_riposte;
-                            enemy.fighter.fsm = Default::default();
-                        }
-                        break;
-                    }
-                }
+                println!("[PARRY] start");
+            } else {
+                println!(
+                    "[PARRY] rejected grounded={} stamina={} state={state:?}",
+                    player.grounded, player.stamina
+                );
             }
         }
         if let Some(i) = self.paired {
             let e = &mut self.enemies[i];
-            if let ActionState::Grab { frame, confirm } = state
-                && frame >= confirm
+            if let ActionState::BackstabAttempt { frame, confirm } = state
+                && (confirm..=14).contains(&frame)
             {
-                if CriticalKind::Backstab.spec().try_start(
-                    &mut player.state_machine,
-                    &mut e.ai,
-                    foot - e.foot,
-                    e.yaw,
-                    player.facing_yaw,
-                ) {
+                if Reach::for_action(state, foot, player.facing_yaw)
+                    .is_some_and(|r| r.overlaps(e.hurt()))
+                    && CriticalKind::Backstab.spec().try_start(
+                        &mut player.state_machine,
+                        &mut e.ai,
+                        foot - e.foot,
+                        e.yaw,
+                        player.facing_yaw,
+                    )
+                {
                     e.fighter.fsm = Default::default();
-                } else {
+                    println!("[BACKSTAB] execute #{}", e.id);
+                } else if frame == 14 {
+                    println!(
+                        "[BACKSTAB] missed #{} {:?} XZ={:.2}",
+                        e.id,
+                        e.ai.state,
+                        horizontal(foot - e.foot).length()
+                    );
                     self.paired = None;
                 }
             }
             if let ActionState::Critical { kind, .. } = player.state_machine.state() {
-                let yaw = e.yaw
-                    + if kind == CriticalKind::Riposte {
-                        std::f32::consts::PI
-                    } else {
-                        0.
-                    };
+                // Rotate the victim onto the approach line, avoiding a lateral slide through its capsule.
+                let offset = horizontal(foot - e.foot);
+                let yaw = (-offset.x).atan2(-offset.z);
+                let target = if kind == CriticalKind::Riposte {
+                    yaw + std::f32::consts::PI
+                } else {
+                    yaw
+                };
+                let delta = target - e.yaw;
+                e.yaw += delta.sin().atan2(delta.cos()).clamp(-0.16, 0.16);
                 input.camera_yaw = yaw;
-                input.critical_position = Some(e.foot - Vec3::new(yaw.sin(), 0., yaw.cos()) * 0.86);
+                input.critical_position = Some(e.foot - forward(yaw) * 0.86);
             }
         }
         self.blocking = input.block && player.grounded;
@@ -497,6 +623,7 @@ impl Encounter {
         self.player.fsm = ds2_core::CharacterStateMachine::for_playback(player.playback_state);
         self.player.stamina = player.stamina;
         let foot = player.foot_position();
+        self.reach = Reach::for_action(player.playback_state, foot, player.facing_yaw);
         let hurt = Sweep {
             start: player_hurt(previous_foot),
             end: player_hurt(foot),
@@ -562,15 +689,29 @@ impl Encounter {
             e.steer(world, nav, foot, &player.tuning);
             let hand = e.hand;
             e.pose(assets);
-            if e.ai.state == AiState::Attack
-                && let Some(hit) = (Sweep {
+            if e.ai.state == AiState::Attack {
+                let attack = Sweep {
                     start: hand,
                     end: e.hand,
                     radius: 0.15,
-                })
-                .contact(hurt)
-            {
-                contacts.push((index, hit, true));
+                };
+                let facing =
+                    forward(player.facing_yaw).dot(horizontal(e.foot - foot).normalize_or_zero());
+                let interception = self.reach.and_then(|r| {
+                    r.interception(
+                        self.shield,
+                        facing,
+                        attack,
+                        Sweep {
+                            start,
+                            end: e.hurt(),
+                            radius: HURT_RADIUS,
+                        },
+                    )
+                });
+                if let Some(hit) = interception.or_else(|| attack.contact(hurt)) {
+                    contacts.push((index, hit, true, interception.is_some()));
+                }
             }
             if e.fighter.hp > 0
                 && let Some(blade) = self.active
@@ -580,12 +721,12 @@ impl Encounter {
                     radius: HURT_RADIUS,
                 })
             {
-                contacts.push((index, hit, false));
+                contacts.push((index, hit, false, false));
             }
         }
         world.step();
         contacts.sort_by(|a, b| a.1.time.total_cmp(&b.1.time).then(a.2.cmp(&b.2)));
-        for (index, hit, incoming) in contacts {
+        for (index, hit, incoming, intercepted) in contacts {
             let e = &mut self.enemies[index];
             if incoming {
                 let spec = e.ai.spec;
@@ -595,14 +736,19 @@ impl Encounter {
                 }
                 let facing = Vec3::new(player.facing_yaw.sin(), 0., player.facing_yaw.cos())
                     .dot(horizontal(e.foot - foot).normalize_or_zero());
-                let result = self.shield.intercept(
-                    &mut self.player,
-                    &mut e.ai,
-                    self.blocking,
-                    facing,
-                    packet,
-                    spec.stamina_damage,
-                );
+                let result =
+                    if !intercepted && matches!(player.playback_state, ActionState::Parry { .. }) {
+                        ContactResult::Normal(ds2_core::resolve_hit(&mut self.player, &packet))
+                    } else {
+                        self.shield.intercept(
+                            &mut self.player,
+                            &mut e.ai,
+                            self.blocking,
+                            facing,
+                            packet,
+                            spec.stamina_damage,
+                        )
+                    };
                 match result {
                     ContactResult::Normal(
                         HitOutcome::EvadedByIframes | HitOutcome::AlreadyDead,
@@ -621,7 +767,7 @@ impl Encounter {
                     }
                     ContactResult::Parried => {
                         e.fighter.fsm = Default::default();
-                        info!("PARRIED!");
+                        println!("[PARRY] connected #{}", e.id);
                     }
                     ContactResult::Blocked(_) | ContactResult::GuardBroken(_) => {
                         player.stamina = self.player.stamina;
@@ -678,11 +824,25 @@ impl Encounter {
         camera: &ds2_render::CameraUniform,
     ) {
         let mut shapes = Vec::new();
+        if let Some(r) = self.reach {
+            let color = if !r.active {
+                [0.36, 0.34, 0.12, 1.]
+            } else if r.parry {
+                [1., 1., 0., 1.]
+            } else {
+                [0., 1., 1., 1.]
+            };
+            shapes.push((r.shape.end, r.shape.radius, color));
+        }
         for e in &self.enemies {
             scene.update_actor(e.id, renderer, e.world(), &[&e.palette], &[]);
             if e.fighter.hp > 0 {
                 if e.ai.state == AiState::Attack {
                     shapes.push((e.hand, 0.15, [1., 0.5, 0., 1.]));
+                }
+                if matches!(e.ai.state, AiState::Parried | AiState::GuardBroken) {
+                    let mark = e.foot + Vec3::Y * 2.;
+                    shapes.push(([mark, mark + Vec3::Y * 0.22], 0.12, [1., 1., 0., 1.]));
                 }
                 shapes.push((e.hurt(), HURT_RADIUS, [1., 0.16, 0.12, 1.]));
             }
@@ -1019,19 +1179,47 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     assert!(name.to_lowercase().ends_with("sd_1010_m.flv"));
     assert!(!shield.meshes.is_empty());
     assert!(assets.textures.contains_key("sd_1010_m_d"));
-    for id in [973, 977, 658, 506, 459, 468, 513] {
+    let handle = shield
+        .socket_world_matrix(1, &shield.compute_bind_pose_matrices())
+        .unwrap();
+    for (id, frames) in [
+        (73, 64),
+        (70, 78),
+        (72, 78),
+        (71, 46),
+        (69, 46),
+        (972, 20),
+        (505, 90),
+        (365, 90),
+        (459, 240),
+        (468, 240),
+        (513, 240),
+    ] {
+        assert_eq!(
+            assets.clips[&assets.clips_by_id[&id]].duration_frames_60hz(),
+            frames
+        );
+    }
+    for id in [5, 73, 972, 976, 658, 505, 365, 459, 468, 513] {
         let mut pose = assets.sample_pose(Some(&assets.clips_by_id[&id]), 0.3, false);
-        if id == 506 {
+        if id == 505 {
             assets.mirror_parry(&mut pose);
         }
         let (bones, _, _) = assets.skin_pose(&pose);
+        let socket = assets.skeleton.socket_world_matrix(21, &bones).unwrap();
+        let shield_pose = socket * assets.shield_grip;
         assert!(
-            assets
-                .skeleton
-                .socket_world_matrix(21, &bones)
-                .unwrap()
-                .is_finite()
+            (shield_pose * handle)
+                .w_axis
+                .abs_diff_eq(socket.w_axis, 1e-5)
         );
+        assert!((-shield_pose.z_axis).dot(socket.z_axis) > 0.98);
+        if id == 5 {
+            assert!(-shield_pose.z_axis.x > 0.8);
+        }
+        if id == 73 || id == 972 {
+            assert!(shield_pose.z_axis.z > 0.8);
+        }
     }
     let mut app = ViewerApp::with_gamepad(scene, false, None);
     for e in &mut app.encounter.enemies {
@@ -1056,13 +1244,17 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     app.key_block = false;
     for _ in 0..300 {
         let e = &app.encounter.enemies[0];
-        if e.ai.state == AiState::Parried && defense::free(app.player.state_machine.state()) {
+        if e.ai.state == AiState::Parried {
             break;
         }
         app.queued.parry_pressed = e.ai.state == AiState::Windup && e.ai.frame == 42;
         app.tick(Vec2::ZERO);
     }
     assert_eq!(app.encounter.enemies[0].ai.state, AiState::Parried);
+    assert!(matches!(
+        app.player.state_machine.state(),
+        ActionState::Parry { .. }
+    ));
     assert_eq!(app.encounter.player.hp, 730);
     app.queued.attack_pressed = true;
     for _ in 0..115 {
@@ -1089,7 +1281,7 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     app.collision_world.place_opponent(e.body, e.foot);
     app.player.facing_yaw = 0.;
     app.queued.attack_pressed = true;
-    for _ in 0..9 {
+    for _ in 0..6 {
         app.tick(Vec2::ZERO);
     }
     assert_eq!(app.encounter.enemies[0].ai.state, AiState::Idle);
@@ -1100,4 +1292,121 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     assert_eq!(app.encounter.enemies[0].ai.state, AiState::Dead);
     assert_eq!(app.encounter.enemies[0].fighter.hp, 0);
     Ok(())
+}
+
+#[test]
+fn medium_parry_checks_attack_or_torso_for_twelve_native_ticks() {
+    let shield = ShieldSpec::default();
+    let mut player = player_fighter();
+    assert!(shield.parry(&mut player.fsm, &mut player.stamina));
+    let capsule = |z| {
+        let start = player_hurt(Vec3::Z * z);
+        Sweep {
+            start,
+            end: start,
+            radius: 0.15,
+        }
+    };
+    let (near, far) = (capsule(1.6), capsule(3.));
+    for tick in 0..90 {
+        let r = Reach::for_action(player.fsm.state(), Vec3::ZERO, 0.).unwrap();
+        assert_eq!(r.active, (12..24).contains(&tick));
+        assert!(r.interception(shield, 1., far, far).is_none());
+        assert!(r.interception(shield, -1., near, near).is_none());
+        for (attack, torso) in [(near, far), (far, near)] {
+            if r.interception(shield, 1., attack, torso).is_some() {
+                let mut ai = EnemyAiStateMachine {
+                    state: AiState::Attack,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    shield.intercept(&mut player, &mut ai, false, 1., DamagePacket::default(), 0.),
+                    ContactResult::Parried
+                );
+                assert_eq!(ai.state, AiState::Parried);
+            } else {
+                assert!(!r.active);
+            }
+        }
+        player.fsm.tick_frame();
+    }
+    assert!(defense::free(player.fsm.state()));
+}
+
+#[test]
+fn moving_blocking_r1_prioritizes_riposte_and_rechecks_grab() {
+    for (riposte, whiff) in [(true, false), (false, false), (false, true)] {
+        let mut world = CollisionWorld::new();
+        let mut player = PlayerCharacterController::new(
+            Vec3::ZERO,
+            100.,
+            compute_equip_load_state(12, 22., &[], 0.),
+        );
+        player.grounded = true;
+        let foot = player.foot_position();
+        let mut encounter = Encounter::default();
+        let mut rear = Enemy::new(1, foot + Vec3::Z * 1.5, &mut world);
+        rear.yaw = 0.;
+        rear.chest = rear.foot + Vec3::Y;
+        encounter.enemies.push(rear);
+        encounter.lock.0 = Some(1);
+        if riposte {
+            let mut front = Enemy::new(2, foot + Vec3::Z * 2.1 + Vec3::Y * 0.95, &mut world);
+            front.ai.state = AiState::Parried;
+            encounter.enemies.push(front);
+        }
+        let mut input = LocomotionInput {
+            attack_pressed: true,
+            block: true,
+            move_stick: Vec2::X,
+            ..Default::default()
+        };
+        encounter.prepare(&mut player, &mut input);
+        assert!(!input.attack_pressed);
+        if !riposte {
+            assert!(matches!(
+                player.state_machine.state(),
+                ActionState::BackstabAttempt { frame: 0, .. }
+            ));
+            if whiff {
+                encounter.enemies[0].foot += Vec3::Z * 2.;
+            }
+            for _ in 0..15 {
+                player.state_machine.tick_frame();
+                encounter.prepare(&mut player, &mut input);
+            }
+            if whiff {
+                for _ in 15..90 {
+                    player.state_machine.tick_frame();
+                }
+                assert_eq!(player.state_machine.state(), ActionState::Idle);
+                assert!(encounter.paired.is_none());
+                continue;
+            }
+        }
+        let kind = if riposte {
+            CriticalKind::Riposte
+        } else {
+            CriticalKind::Backstab
+        };
+        let victim = &mut encounter.enemies[usize::from(riposte)];
+        assert_eq!(victim.ai.state, AiState::Victim(kind));
+        assert!(player.state_machine.is_invulnerable());
+        assert!(
+            input
+                .critical_position
+                .unwrap()
+                .abs_diff_eq(victim.foot - Vec3::Z * 0.86, 1e-5)
+        );
+        assert!(
+            kind.spec()
+                .strike(
+                    kind.spec().impact,
+                    &mut victim.fighter,
+                    DamagePacket::simple_physical(100., 0.)
+                )
+                .is_some()
+        );
+        assert!(victim.fighter.hp < 220);
+    }
 }

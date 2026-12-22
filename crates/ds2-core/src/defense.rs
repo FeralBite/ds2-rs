@@ -27,9 +27,9 @@ impl Default for ShieldSpec {
             elemental_percent: 50.,
             stability: 50.,
             arc_degrees: 140.,
-            startup: 10,
+            startup: 12,
             active: 12,
-            recovery: 44,
+            recovery: 66,
             stamina_cost: 20.,
         }
     }
@@ -136,9 +136,9 @@ impl CriticalKind {
         let back = self == Self::Backstab;
         CriticalSpec {
             kind: self,
-            reach: 1.4,
-            cone_degrees: 65.,
-            confirm: if back { 9 } else { 0 },
+            reach: if back { 2. } else { 2.2 },
+            cone_degrees: if back { 140. } else { 160. },
+            confirm: if back { 6 } else { 0 },
             duration: 240,
             impact: if back { 58 } else { 108 },
             multiplier: if back { 2.4 } else { 2.8 },
@@ -156,8 +156,13 @@ impl CriticalSpec {
         attacker_yaw: f32,
     ) -> bool {
         if matches!(state, AiState::Dead | AiState::Victim(_))
-            || offset.y.abs() > 0.55
-            || offset.length() > self.reach
+            || offset.y.abs()
+                > if self.kind == CriticalKind::Backstab {
+                    0.9
+                } else {
+                    1.0
+                }
+            || offset.with_y(0.).length() > self.reach
         {
             return false;
         }
@@ -166,11 +171,12 @@ impl CriticalSpec {
         let forward = |yaw: f32| Vec3::new(yaw.sin(), 0., yaw.cos());
         let dot = forward(victim_yaw).dot(dir);
         let threshold = (self.cone_degrees.to_radians() * 0.5).cos();
-        forward(attacker_yaw).dot(-dir) > 0.5
+        forward(attacker_yaw).dot(-dir) > 0.
             && match self.kind {
                 CriticalKind::Backstab => dot <= -threshold,
                 CriticalKind::Riposte => {
-                    matches!(state, AiState::Parried | AiState::GuardBroken) && dot >= threshold
+                    (state == AiState::Parried && dot >= -0.001)
+                        || (state == AiState::GuardBroken && dot >= threshold)
                 }
             }
     }
@@ -185,19 +191,18 @@ impl CriticalSpec {
         attacker_yaw: f32,
     ) -> bool {
         let confirming = self.kind == CriticalKind::Backstab
-            && matches!(player.state(), ActionState::Grab { frame, confirm } if frame >= confirm);
-        if !free(player.state()) && !confirming {
+            && matches!(player.state(), ActionState::BackstabAttempt { frame, confirm } if (confirm..=14).contains(&frame));
+        let follow_up = self.kind == CriticalKind::Riposte
+            && matches!(player.state(), ActionState::Parry { .. });
+        if !free(player.state()) && !confirming && !follow_up {
             return false;
         }
         if !self.eligible(enemy.state, offset, victim_yaw, attacker_yaw) {
-            if confirming {
-                *player = CharacterStateMachine::default();
-            }
             return false;
         }
         if self.confirm > 0 && !confirming {
             return player
-                .transition(ActionState::Grab {
+                .transition(ActionState::BackstabAttempt {
                     frame: 0,
                     confirm: self.confirm,
                 })
@@ -287,10 +292,10 @@ mod tests {
     fn active_parry_only_intercepts_frontal_hits() {
         let spec = ShieldSpec::default();
         for (frame, dot, success) in [
-            (9, 1., false),
-            (10, 1., true),
-            (21, 1., true),
-            (22, 1., false),
+            (11, 1., false),
+            (12, 1., true),
+            (23, 1., true),
+            (24, 1., false),
             (12, -1., false),
         ] {
             let mut p = fighter();
@@ -343,7 +348,7 @@ mod tests {
     #[test]
     fn backstab_rechecks_at_confirm_without_locking_early() {
         let spec = CriticalKind::Backstab.spec();
-        for (offset, success) in [(-Vec3::Z, true), (-2. * Vec3::Z, false), (Vec3::X, false)] {
+        for (offset, success) in [(-Vec3::Z, true), (-2.1 * Vec3::Z, false), (Vec3::X, false)] {
             let mut ai = swing();
             let mut player = CharacterStateMachine::new();
             assert!(spec.try_start(&mut player, &mut ai, -Vec3::Z, 0., 0.));
@@ -361,6 +366,13 @@ mod tests {
                 assert_eq!(ai.state, AiState::Victim(CriticalKind::Backstab));
             } else {
                 assert_eq!(ai.state, AiState::Attack);
+                assert!(matches!(
+                    player.state(),
+                    ActionState::BackstabAttempt { .. }
+                ));
+                for _ in 9..90 {
+                    player.tick_frame();
+                }
                 assert_eq!(player.state(), ActionState::Idle);
             }
         }
