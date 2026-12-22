@@ -3,6 +3,7 @@
 
 pub mod ai;
 pub mod combat;
+pub mod defense;
 pub mod equipment;
 pub mod melee;
 pub mod moveset;

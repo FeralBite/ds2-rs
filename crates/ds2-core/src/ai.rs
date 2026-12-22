@@ -20,6 +20,7 @@ pub struct AiBehaviorSpec {
     pub startup: u32,
     pub active: u32,
     pub recovery: u32,
+    pub stamina_damage: f32,
     pub damage: f32,
     pub poise_damage: f32,
 }
@@ -41,6 +42,7 @@ impl Default for AiBehaviorSpec {
             startup: 54,
             active: 9,
             recovery: 137,
+            stamina_damage: 70.,
             damage: 145.,
             poise_damage: 25.,
         }
@@ -56,6 +58,9 @@ pub enum AiState {
     Attack,
     Recover,
     Staggered,
+    Parried,
+    GuardBroken,
+    Victim(crate::defense::CriticalKind),
     Dead,
     Leash,
 }
@@ -96,6 +101,9 @@ impl EnemyAiStateMachine {
         let next = match self.state {
             Dead => Dead,
             _ if action == ActionState::Dead => Dead,
+            Victim(_) => self.state,
+            Parried | GuardBroken if self.frame >= 168 => Chase,
+            Parried | GuardBroken => self.state,
             _ if matches!(action, ActionState::Stagger { .. }) => Staggered,
             Leash if home < 0.15 => Idle,
             Leash => Leash,

@@ -164,6 +164,7 @@ pub struct LoadedPlayerAssets {
     pub anim_to_rig: Option<Vec<u16>>,
     pub parts: Vec<(String, Flver2)>,
     pub loaded_part_ids: Vec<(String, u32)>,
+    pub shield: Option<(String, Flver2)>,
     pub right_weapon: Option<(String, Flver2)>,
     pub textures: HashMap<String, DdsImage>,
     pub clips: HashMap<String, NsaAnimationClip>,
@@ -503,6 +504,41 @@ impl LoadedPlayerAssets {
         rig.sample_pose(self.anim_to_rig.as_deref(), clip, seconds, looping)
     }
 
+    // The retail small-shield parry is authored for the right hand. Reflect
+    // model-space motion relative to bind so the rig keeps its local bone axes.
+    pub fn mirror_parry(&self, pose: &mut [LocalPose]) {
+        let Some(rig) = &self.rig else { return };
+        let Some(delta) = rig.deltas(pose, &self.rig_inverse_bind) else {
+            return;
+        };
+        let mirror = Mat4::from_scale(glam::Vec3::new(-1., 1., 1.));
+        let world: Vec<_> = rig
+            .bone_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let other = name
+                    .strip_prefix("L_")
+                    .map(|n| format!("R_{n}"))
+                    .or_else(|| name.strip_prefix("R_").map(|n| format!("L_{n}")));
+                let j = other
+                    .and_then(|n| rig.bone_names.iter().position(|b| b == &n))
+                    .unwrap_or(i);
+                mirror * delta[j] * mirror * self.rig_inverse_bind[i].inverse()
+            })
+            .collect();
+        for (i, local) in pose.iter_mut().enumerate() {
+            let parent = rig.parent_indices[i];
+            let m = if parent < 0 {
+                world[i]
+            } else {
+                world[parent as usize].inverse() * world[i]
+            };
+            local.translation = m.w_axis.truncate();
+            local.rotation = glam::Quat::from_mat4(&m).normalize();
+        }
+    }
+
     pub fn skin_pose(&self, pose: &[LocalPose]) -> (Vec<Mat4>, Vec<Vec<Mat4>>, Option<Mat4>) {
         let Some(delta) = self
             .rig
@@ -636,46 +672,50 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         "player starter equipment summary"
     );
 
-    let mut right_weapon = None;
-    for wp_path in [
-        "model/parts/weapon/wp_1000_m.bnd",
-        "model/parts/weapon/wp_1010_m.bnd",
-    ] {
-        if let Ok(vp) = VfsPath::parse(wp_path)
-            && let Ok(bytes) = vfs.read_decompressed(&vp)
-            && let Ok(bnd) = Bnd4Archive::parse(&bytes)
-        {
-            for entry in bnd.entries() {
-                let entry_name = entry
-                    .virtual_path
-                    .as_deref()
-                    .or(entry.name.as_deref())
-                    .unwrap_or_default();
-                let lower = entry_name.to_ascii_lowercase();
-                if (lower.ends_with(".flv") || lower.ends_with(".flver")) && right_weapon.is_none()
-                {
-                    if let Ok(raw) = bnd.entry_bytes(entry.index)
-                        && let Ok(flver) = Flver2::parse(&raw)
+    let mut load_item = |paths: &[&str]| {
+        let mut item = None;
+        for &wp_path in paths {
+            if let Ok(vp) = VfsPath::parse(wp_path)
+                && let Ok(bytes) = vfs.read_decompressed(&vp)
+                && let Ok(bnd) = Bnd4Archive::parse(&bytes)
+            {
+                for entry in bnd.entries() {
+                    let entry_name = entry
+                        .virtual_path
+                        .as_deref()
+                        .or(entry.name.as_deref())
+                        .unwrap_or_default();
+                    let lower = entry_name.to_ascii_lowercase();
+                    if (lower.ends_with(".flv") || lower.ends_with(".flver")) && item.is_none() {
+                        if let Ok(raw) = bnd.entry_bytes(entry.index)
+                            && let Ok(flver) = Flver2::parse(&raw)
+                        {
+                            item = Some((entry_name.to_owned(), flver));
+                        }
+                    } else if lower.ends_with(".tpf")
+                        && let Ok(raw) = bnd.entry_bytes(entry.index)
+                        && let Ok(tpf) = TpfPackage::parse(&raw)
                     {
-                        right_weapon = Some((entry_name.to_owned(), flver));
-                    }
-                } else if lower.ends_with(".tpf")
-                    && let Ok(raw) = bnd.entry_bytes(entry.index)
-                    && let Ok(tpf) = TpfPackage::parse(&raw)
-                {
-                    for te in tpf.entries {
-                        if let Ok(dds) = te.parse_dds() {
-                            textures.insert(te.name.to_ascii_lowercase(), dds);
+                        for te in tpf.entries {
+                            if let Ok(dds) = te.parse_dds() {
+                                textures.insert(te.name.to_ascii_lowercase(), dds);
+                            }
                         }
                     }
                 }
-            }
-            if right_weapon.is_some() {
-                break;
+                if item.is_some() {
+                    break;
+                }
             }
         }
-    }
 
+        item
+    };
+    let right_weapon = load_item(&[
+        "model/parts/weapon/wp_1000_m.bnd",
+        "model/parts/weapon/wp_1010_m.bnd",
+    ]);
+    let shield = load_item(&["model/parts/shield/sd_1010_m.bnd"]);
     // Human[Skin][AO_0] on the Imported Manchettes uses a shared body
     // diffuse. Allow a loose common TPF override before using a neutral skin tone.
     if let Ok(bytes) =
@@ -771,6 +811,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         anim_to_rig,
         parts,
         loaded_part_ids,
+        shield,
         right_weapon,
         textures,
         clips,

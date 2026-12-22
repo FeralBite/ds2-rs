@@ -194,6 +194,14 @@ pub enum HitOutcome {
 /// Resolves an incoming [`DamagePacket`] using exact SotFS physical/elemental mitigation,
 /// counter-hit & sweet-spot multipliers, and hyper-armor poise rules.
 pub fn resolve_hit(target: &mut Combatant, packet: &DamagePacket) -> HitOutcome {
+    resolve_absorbed(target, packet, 0., 0.)
+}
+pub(crate) fn resolve_absorbed(
+    target: &mut Combatant,
+    packet: &DamagePacket,
+    physical: f32,
+    elemental: f32,
+) -> HitOutcome {
     if target.hp <= 0 || target.fsm.state() == ActionState::Dead {
         return HitOutcome::AlreadyDead;
     }
@@ -248,8 +256,11 @@ pub fn resolve_hit(target: &mut Combatant, packet: &DamagePacket) -> HitOutcome 
     let final_phys = mitigated_phys * counter_mult * sweet_mult;
     let final_elem = mitigated_elem * sweet_mult;
 
-    let total_damage = if packet.has_positive_damage() {
-        (final_phys + final_elem).floor().max(1.0) as i32
+    let remaining = final_phys * (1. - physical) + final_elem * (1. - elemental);
+    let total_damage = if packet.has_positive_damage()
+        && (remaining > 0. || (physical == 0. && elemental == 0.))
+    {
+        remaining.floor().max(1.0) as i32
     } else {
         0
     };
