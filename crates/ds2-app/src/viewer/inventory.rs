@@ -538,6 +538,7 @@ pub(super) fn draw(
     m: &EquipmentMenuState,
     p: &PlayerCharacterController,
     enc: &Encounter,
+    guard_frame: Option<u32>,
     debug: bool,
 ) {
     let (w, h) = renderer.surface_size().unwrap_or((1280, 720));
@@ -612,8 +613,19 @@ pub(super) fn draw(
         );
         use ds2_core::timeact::CancelKind::*;
         let state = p.playback_state;
-        let clip = p.action_clip(state);
-        let sample = p.timeact_sample(state);
+        let guard = guard_frame
+            .and_then(|_| assets.guard_clip())
+            .and_then(|k| assets.clips.get(k)?.clip_id);
+        let clip = p.action_clip(state).or(guard);
+        let sample =
+            if let (Some(frame), Some(id), None) = (guard_frame, guard, p.action_clip(state)) {
+                assets
+                    .timelines
+                    .get(&id)
+                    .map(|a| ds2_core::timeact::TimeActRunner(a).sample(0., frame as f32 / 60.))
+            } else {
+                p.bound_sample(state)
+            };
         let mut flags = String::new();
         if p.active_hands().contains(&true) {
             flags.push_str(" [HIT]")
@@ -629,6 +641,7 @@ pub(super) fn draw(
             .and_then(|name| assets.clips.get(name))
             .map_or(0, |c| c.duration_frames_60hz());
         let (source, frame) = if let Some(s) = sample {
+            flags.push_str(&format!(" [SPD:{:.2}]", s.speed));
             if s.poise.is_some() {
                 flags.push_str(" [POISE]")
             }
@@ -649,7 +662,10 @@ pub(super) fn draw(
                 (s.now * 60.).round() as u32,
             )
         } else {
-            ("FALLBACK".into(), state.current_frame())
+            (
+                if clip.is_some() { "FALLBACK" } else { "-" }.into(),
+                state.current_frame(),
+            )
         };
         let id = clip.map_or_else(|| "-".into(), |id| id.to_string());
         ui.text(
@@ -747,6 +763,7 @@ fn retail_hud_and_picker_render_offscreen() {
             },
             &p,
             &enc,
+            None,
             true,
         );
         gpu.set_hud(&renderer, &hud);

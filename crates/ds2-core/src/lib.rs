@@ -2,6 +2,7 @@
 //! state machines, and combat resolution.
 
 pub mod ai;
+pub mod animation;
 pub mod combat;
 pub mod defense;
 pub mod equipment;

@@ -612,19 +612,19 @@ fn load_timelines(
     path: &str,
     bundle: &MorphemeBundle,
     raw: &[u8],
+    binder: &Bnd4Archive,
 ) -> ds2_core::timeact::Timelines {
-    if std::env::var("DS2_TIMEACT").as_deref() != Ok("1") {
-        return Default::default();
-    }
     let load = || -> anyhow::Result<_> {
         let bytes = vfs.read_decompressed(&VfsPath::parse(path)?)?;
         let bank = ds2_formats::timeact::TimeActBank::parse(&bytes)?;
         let tracks = ds2_formats::timeact::clip_tracks(bundle, raw);
+        let tracks = ds2_formats::timeact::resolve_tracks(&bank, tracks, binder);
         let actions = ds2_core::timeact::compile_bank(&bank, &tracks);
         info!(
             path,
             timelines = bank.timelines.len(),
-            clips = actions.len(),
+            resolved_clips = actions.len(),
+            total_mapped_clips = tracks.len(),
             events = actions.values().map(|a| a.mapped()).sum::<usize>(),
             "loaded TimeAct"
         );
@@ -813,7 +813,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
                 && let Ok(bundle) = MorphemeBundle::parse_simple_bundle(&raw)
             {
-                timelines = load_timelines(vfs, "timeact/chr/c000100_pl.tae", &bundle, &raw);
+                timelines = load_timelines(vfs, "timeact/chr/c000100_pl.tae", &bundle, &raw, &bnd);
                 if let Some(first_rig) = bundle.rigs.first() {
                     info!(
                         nmb = entry_name,

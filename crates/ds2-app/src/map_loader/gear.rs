@@ -425,7 +425,7 @@ impl LoadedPlayerAssets {
                     AttackKind::RollingAttack => 5,
                     AttackKind::BackstepAttack => 6,
                 };
-                result.apply_playback(kind, w.speeds[bank][slot]);
+                result.apply_motion(kind, w.speeds[bank][slot], self.timelines.get(&id));
             }
         }
         result
@@ -618,25 +618,6 @@ impl LoadedPlayerAssets {
     }
     /// Keep the two-handed grip facing the authored direction even when
     /// the pelvis twists underneath it during the dash and strafe cycles.
-    pub(crate) fn upper_pose(
-        &self,
-        key: Option<&str>,
-        time: f32,
-        looping: bool,
-        base: &[LocalPose],
-    ) -> Vec<LocalPose> {
-        let mut pose = self.sample_pose(key, time, looping);
-        if let Some(rig) = &self.rig
-            && let Some(i) = rig.bone_names.iter().position(|n| n == "Spine")
-            && let Ok(parent) = usize::try_from(rig.parent_indices[i])
-            && let (Some(gait), Some(layer)) = (rig.world(base), rig.world(&pose))
-        {
-            let spine = gait[parent].inverse() * layer[i];
-            pose[i].rotation = glam::Quat::from_mat4(&spine).normalize();
-        }
-        pose
-    }
-
     pub(crate) fn guard_clip(&self) -> Option<&str> {
         let l = &self.kit.loadout;
         let (id, _) = l.guard_clips()?;
@@ -809,6 +790,40 @@ fn retail_kit() {
         .unwrap();
     let mut a = load_player_assets(&vfs).unwrap();
     let kit = &a.kit;
+    let mut audited = std::collections::HashSet::new();
+    for item in kit.catalog.items(0) {
+        let Gear::Hand(w) = item.gear else { continue };
+        let Some(name) = a.motion_clip(w.motions[0][0]) else {
+            continue;
+        };
+        let id = a.clips[&name].clip_id.unwrap();
+        if ![389, 384, 383, 261, 380].contains(&id) || !audited.insert(id) {
+            continue;
+        }
+        let kind = AttackKind::Light(0);
+        let moves = a.fit_moveset(w, WeaponStance::OneHanded, &HashMap::from([(kind, name)]));
+        let step = moves.step(kind).unwrap();
+        let action = &a.timelines[&id];
+        let release = action
+            .release(ds2_core::timeact::CancelKind::Combo(0))
+            .unwrap();
+        let tick = (0..step.duration_frames)
+            .find(|&f| step.seconds(f) >= release)
+            .unwrap();
+        println!(
+            "R1 clip {id} duration {} combo {tick} source {} rates {:?}",
+            step.duration_frames,
+            release * 60.,
+            w.speeds[0][0]
+        );
+        for (window, rate) in action.speed_windows.iter().zip(w.speeds[0][0]) {
+            let window = window.unwrap();
+            assert_eq!(step.speed((window.start + window.end) * 0.5), rate);
+        }
+        assert!(step.seconds(step.duration_frames - 1) < action.duration);
+        assert!(step.seconds(step.duration_frames) + 1e-5 >= action.duration);
+    }
+    assert!(audited.contains(&261) && audited.contains(&380));
     for gear in (0..10)
         .filter_map(|i| kit.loadout.equipped(i))
         .chain(kit.armor.into_iter().flatten().map(Gear::Armor))
@@ -868,14 +883,23 @@ fn retail_kit() {
                 let plate = a.item_transform(hand, true, &bones);
                 let elbow = plate.inverse() * bones[10].w_axis;
                 assert!(elbow.z >= -1e-5, "gait {gait} t={t} elbow={elbow:?}");
-                let layer = a.upper_pose(a.guard_clip(), 20. / 60., false, &pose);
-                crate::pose::PoseBlender::upper_body(
-                    &a.rig.as_ref().unwrap().bone_names,
-                    &mut pose,
-                    layer,
-                    false,
-                    1.,
-                );
+                let layer = a.sample_pose(a.guard_clip(), 20. / 60., false);
+                let rig = a.rig.as_ref().unwrap();
+                let expected = rig.world(&layer).unwrap();
+                ds2_core::animation::upper_body(rig, &mut pose, layer, 1.);
+                let blended = rig.world(&pose).unwrap();
+                for bone in ["Spine", "Head", "R_UpperArm", "L_Hand"] {
+                    let i = rig.bone_names.iter().position(|n| n == bone).unwrap();
+                    assert!(
+                        expected[i]
+                            .to_scale_rotation_translation()
+                            .1
+                            .dot(blended[i].to_scale_rotation_translation().1)
+                            .abs()
+                            > 0.9999,
+                        "{bone} gait {gait}"
+                    );
+                }
                 let bones = a.skin_pose(&pose).0;
                 let socket = a.skeleton.socket_world_matrix(21, &bones).unwrap();
                 let item = a.item_transform(socket, true, &bones);
@@ -901,14 +925,8 @@ fn retail_kit() {
             for gait in [5, 47, 46, 43, 70, 72, 71, 69, 55, 58, 57, 54] {
                 for t in [0., 0.2, 0.4, 0.6] {
                     let mut pose = a.sample_pose(Some(&a.clips_by_id[&gait]), t, true);
-                    let layer = a.upper_pose(Some(&a.clips_by_id[&id]), 0.33, false, &pose);
-                    crate::pose::PoseBlender::upper_body(
-                        &a.rig.as_ref().unwrap().bone_names,
-                        &mut pose,
-                        layer,
-                        true,
-                        1.,
-                    );
+                    let layer = a.sample_pose(Some(&a.clips_by_id[&id]), 0.33, false);
+                    ds2_core::animation::upper_body(a.rig.as_ref().unwrap(), &mut pose, layer, 1.);
                     let (bones, _, socket) = a.skin_pose(&pose);
                     let socket = socket.unwrap();
                     let transform = a.item_transform(socket, false, &bones);
@@ -1025,17 +1043,9 @@ fn retail_kit() {
                         .collect::<Vec<_>>()
                 );
             }
-            let expected = match id {
-                389 => Some((77, 36)),
-                407 => Some((86, 36)),
-                214 => Some((122, 42)),
-                193 => Some((132, 63)),
-                383 => Some((106, 52)),
-                236 => Some((136, 65)),
-                _ => None,
-            };
-            if let Some(timing) = expected {
-                assert_eq!((step.duration_frames, step.combo_cancel_frame), timing);
+            if let Some(action) = a.timelines.get(&id) {
+                assert!(step.seconds(step.duration_frames - 1) < action.duration);
+                assert!(step.seconds(step.duration_frames) + 1e-5 >= action.duration);
             }
             assert_eq!(
                 step.duration_frames,

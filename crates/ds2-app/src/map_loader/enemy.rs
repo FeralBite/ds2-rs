@@ -55,7 +55,7 @@ impl EnemyAssets {
         let binder = Bnd4Archive::parse(&animations)?;
         let raw = binder.entry_bytes_by_path("c1000.nmb")?;
         let bundle = MorphemeBundle::parse_simple_bundle(&raw)?;
-        let timelines = load_timelines(vfs, "timeact/chr/c100000_pl.tae", &bundle, &raw);
+        let timelines = load_timelines(vfs, "timeact/chr/c100000_pl.tae", &bundle, &raw, &binder);
         let channels = full_channel_map(&bundle)
             .context("missing c1000 channel map")?
             .to_vec();
