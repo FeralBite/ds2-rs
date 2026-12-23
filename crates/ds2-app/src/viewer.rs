@@ -683,19 +683,9 @@ impl ViewerApp {
                     {
                         // _43_ is a static two-hand pose. _45_ includes the
                         // entire entry, so hold its final sample over the gait.
-                        let stance = assets.upper_pose(
-                            Some(key),
-                            assets.clips[key].duration,
-                            false,
-                            &target,
-                        );
-                        crate::pose::PoseBlender::upper_body(
-                            &rig.bone_names,
-                            &mut target,
-                            stance,
-                            true,
-                            1.,
-                        );
+                        let stance =
+                            assets.sample_pose(Some(key), assets.clips[key].duration, false);
+                        ds2_core::animation::upper_body(rig, &mut target, stance, 1.);
                     }
                     if let ActionState::StanceSwitch {
                         frame,
@@ -705,27 +695,19 @@ impl ViewerApp {
                     } = self.player.playback_state
                         && let Some(key) = assets.clips_by_id.get(&clip)
                     {
-                        let mut layer =
-                            assets.upper_pose(Some(key), frame as f32 * dt, false, &target);
+                        let mut layer = assets.sample_pose(Some(key), frame as f32 * dt, false);
                         if change == (GearChange::Cycle { left: false }) {
                             assets.mirror_parry(&mut layer);
                         }
                         let weight = ((frame + 1).min(duration - frame) as f32 / 4.).min(1.);
-                        crate::pose::PoseBlender::upper_body(
-                            &rig.bone_names,
-                            &mut target,
-                            layer,
-                            true,
-                            weight,
-                        );
+                        ds2_core::animation::upper_body(rig, &mut target, layer, weight);
                     }
                     self.blender.guard_layer(
                         self.encounter.blocking,
                         free && loadout.guard().is_some(),
-                        loadout.two_handed(),
-                        &rig.bone_names,
+                        rig,
                         &mut target,
-                        |time, base| assets.upper_pose(assets.guard_clip(), time, false, base),
+                        |time| assets.sample_pose(assets.guard_clip(), time, false),
                     );
                 }
                 let kind = if looping {
@@ -1090,6 +1072,7 @@ impl ViewerApp {
                 &self.menu,
                 &self.player,
                 &self.encounter,
+                self.blender.guard_frame,
                 self.show_hud,
             );
         }

@@ -154,8 +154,10 @@ impl<'a> TimeActBank<'a> {
 pub struct ClipTracks {
     pub timeline: u32,
     pub seconds: f32,
-    /// (user data, normalized duration) for the named CancelControl tracks.
+    /// (user data, normalized end) for the named CancelControl tracks.
     pub cancels: Vec<(u32, f32)>,
+    /// AttackSpeedControl user data and normalized start/end.
+    pub speeds: Vec<(u32, f32, f32)>,
 }
 pub fn clip_tracks(bundle: &MorphemeBundle, raw: &[u8]) -> HashMap<i32, ClipTracks> {
     let payload =
@@ -164,12 +166,14 @@ pub fn clip_tracks(bundle: &MorphemeBundle, raw: &[u8]) -> HashMap<i32, ClipTrac
     for c in bundle.chunks.iter().filter(|c| c.asset_type == 4) {
         let Some(data) = payload(c) else { continue };
         let r = Reader(data);
-        if let (Ok(1), Ok(name), Ok(32), Ok(duration), Ok(key)) =
-            (r.word(0), r.ptr(8), r.ptr(24), r.word(36), r.word(40))
-        {
-            let name = data[name..].split(|&x| x == 0).next().unwrap_or_default();
-            tracks.insert(c.asset_id, (name, key, f32::from_bits(duration)));
+        let (Ok(count), Ok(name), Ok(32)) = (r.word(0), r.ptr(8), r.ptr(24)) else {
+            continue;
+        };
+        if !(1..=256).contains(&count) || r.bytes(32, count as usize * 12).is_err() {
+            continue;
         }
+        let name = data[name..].split(|&x| x == 0).next().unwrap_or_default();
+        tracks.insert(c.asset_id, (name, &data[32..32 + count as usize * 12]));
     }
     let mut out = HashMap::new();
     for net in bundle
@@ -206,13 +210,27 @@ pub fn clip_tracks(bundle: &MorphemeBundle, raw: &[u8]) -> HashMap<i32, ClipTrac
                 let Ok(track) = set.word(base + i * 8) else {
                     continue;
                 };
-                if let Some(&(name, key, duration)) = tracks.get(&track) {
-                    if name == b"TimeAct" {
+                let Some(&(name, events)) = tracks.get(&track) else {
+                    continue;
+                };
+                for event in events.as_chunks::<12>().0 {
+                    let r = Reader(event);
+                    let start = f32::from_bits(r.word(0).unwrap());
+                    let duration = f32::from_bits(r.word(4).unwrap());
+                    let key = r.word(8).unwrap();
+                    if name == b"TimeAct" && events.len() == 12 {
                         binding.timeline = key;
-                        found = true
-                    } else if name.starts_with(b"CancelControl_") && (0.0..=1.0).contains(&duration)
+                        found = true;
+                    } else if (0.0..=1.0).contains(&start)
+                        && duration > 0.
+                        && start + duration <= 1.00001
                     {
-                        binding.cancels.push((key, duration))
+                        let end = (start + duration).min(1.);
+                        if name == b"AttackSpeedControl" && matches!(key, 150 | 151) {
+                            binding.speeds.push((key, start, end));
+                        } else if name.starts_with(b"CancelControl_") {
+                            binding.cancels.push((key, end));
+                        }
                     }
                 }
             }
@@ -224,9 +242,79 @@ pub fn clip_tracks(bundle: &MorphemeBundle, raw: &[u8]) -> HashMap<i32, ClipTrac
     out
 }
 
+/// Prefer explicit network links. Unreferenced NSA assets can still have a
+/// player timeline named by the decimal aXX_YY_ZZZZ motion code.
+pub fn resolve_tracks(
+    bank: &TimeActBank,
+    mut tracks: HashMap<i32, ClipTracks>,
+    binder: &crate::Bnd4Archive,
+) -> HashMap<i32, ClipTracks> {
+    let clips: std::collections::HashSet<_> = binder
+        .entries()
+        .iter()
+        .filter(|e| e.name.as_deref().is_some_and(|n| n.ends_with(".nsa")))
+        .filter_map(|e| e.id)
+        .collect();
+    tracks.retain(|clip, _| clips.contains(clip));
+    let ids: std::collections::HashSet<_> = bank.timelines.iter().map(|t| t.id).collect();
+    for entry in binder.entries() {
+        let (Some(clip), Some(path)) = (entry.id, entry.name.as_deref()) else {
+            continue;
+        };
+        if tracks.get(&clip).is_some_and(|b| ids.contains(&b.timeline)) {
+            continue;
+        }
+        let Some(timeline) = motion_id(path).filter(|id| ids.contains(id)) else {
+            continue;
+        };
+        let Ok(data) = binder.entry_bytes(entry.index) else {
+            continue;
+        };
+        let Ok(bits) = Reader(&data).word(0x28) else {
+            continue;
+        };
+        let seconds = f32::from_bits(bits);
+        if seconds.is_finite() && seconds > 0. {
+            tracks.insert(
+                clip,
+                ClipTracks {
+                    timeline,
+                    seconds,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    tracks
+}
+
+fn motion_id(path: &str) -> Option<u32> {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()?
+        .strip_suffix(".nsa")?
+        .strip_prefix('a')?;
+    let mut fields = name.split('_');
+    let mut id = 0;
+    for width in [2, 2, 4] {
+        let digits = fields.next()?;
+        if digits.len() != width || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        id = id * 10u32.pow(width as u32) + digits.parse::<u32>().ok()?;
+    }
+    Some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decimal_motion_code() {
+        assert_eq!(motion_id("chr/a32_01_0011_test.nsa"), Some(32010011));
+        assert_eq!(motion_id("a00_12_0021.nsa"), Some(120021));
+        assert_eq!(motion_id("a32_1_0011.nsa"), None);
+    }
     fn put(b: &mut [u8], p: usize, v: usize) {
         b[p..p + 4].copy_from_slice(&(v as u32).to_le_bytes())
     }
@@ -315,20 +403,30 @@ mod tests {
                 chunk(10, 1, 0, 192),
                 chunk(4, 17, 192, 80),
                 chunk(4, 18, 272, 80),
+                chunk(4, 19, 352, 80),
             ],
             ..Default::default()
         };
-        let mut raw = vec![0; 352];
+        let mut raw = vec![0; 432];
         for (off, val) in [
             (12, 192),
             (20, 7),
             (40, 2f32.to_bits() as usize),
             (88, 88),
-            (128, 2),
+            (128, 3),
             (136, 88),
-            (144, 104),
+            (144, 112),
             (152, 17),
             (160, 18),
+            (168, 19),
+            (352, 2),
+            (360, 56),
+            (376, 32),
+            (388, 0.25f32.to_bits() as usize),
+            (392, 150),
+            (396, 0.5f32.to_bits() as usize),
+            (400, 0.25f32.to_bits() as usize),
+            (404, 151),
         ] {
             put(&mut raw, off, val)
         }
@@ -344,13 +442,15 @@ mod tests {
             }
             raw[pos + 44..pos + 44 + name.len()].copy_from_slice(name.as_bytes());
         }
+        raw[408..426].copy_from_slice(b"AttackSpeedControl");
         let bindings = clip_tracks(&bundle, &raw);
         assert_eq!(
             bindings[&7],
             ClipTracks {
                 timeline: 123,
                 seconds: 2.,
-                cancels: vec![(31, 0.5)]
+                cancels: vec![(31, 0.5)],
+                speeds: vec![(150, 0., 0.25), (151, 0.5, 0.75)]
             }
         );
         put(&mut raw, 136, usize::MAX);

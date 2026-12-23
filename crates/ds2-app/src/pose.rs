@@ -33,6 +33,7 @@ pub enum PoseKind {
 pub struct PoseBlender {
     pub durations: BlendDurations,
     guard: GuardPhase,
+    pub(crate) guard_frame: Option<u32>,
     clip: Option<String>,
     kind: PoseKind,
     sample_time: f32,
@@ -74,11 +75,11 @@ impl PoseBlender {
         &mut self,
         held: bool,
         locomotion: bool,
-        both: bool,
-        names: &[String],
+        rig: &ds2_formats::MorphemeRig,
         base: &mut [LocalPose],
-        sample: impl FnOnce(f32, &[LocalPose]) -> Vec<LocalPose>,
+        sample: impl FnOnce(f32) -> Vec<LocalPose>,
     ) {
+        self.guard_frame = None;
         if !locomotion {
             self.guard = GuardPhase::Down;
             return;
@@ -87,28 +88,9 @@ impl PoseBlender {
         if frame == 0 {
             return;
         }
+        self.guard_frame = Some(frame);
         let weight = (frame as f32 / 5.).min(1.);
-        Self::upper_body(names, base, sample(frame as f32 / 60., base), both, weight);
-    }
-
-    pub(crate) fn upper_body(
-        names: &[String],
-        base: &mut [LocalPose],
-        pose: Vec<LocalPose>,
-        both: bool,
-        weight: f32,
-    ) {
-        for ((bone, raised), name) in base.iter_mut().zip(pose).zip(names) {
-            let mask = match name.as_str() {
-                "Spine" | "Spine1" => 1.,
-                "R_Clavicle" | "R_UpperArm" | "R_Forearm" | "R_Hand" | "R_Weapon" if both => 1.,
-                n if both && n.starts_with("R_Finger") => 1.,
-                "L_Clavicle" | "L_UpperArm" | "L_Forearm" | "L_Hand" | "L_Weapon" => 1.,
-                n if n.starts_with("L_Finger") => 1.,
-                _ => continue,
-            };
-            *bone = bone.blend(raised, weight * mask);
-        }
+        ds2_core::animation::upper_body(rig, base, sample(frame as f32 / 60.), weight);
     }
 
     /// A one-shot can restart during its cancel window with the same clip key.
@@ -260,12 +242,15 @@ fn guard_reverses_without_replacing_gait() {
     use glam::Vec3;
     let mut b = PoseBlender::default();
     let names = ["Spine", "L_Hand", "L_Thigh", "R_Hand"].map(String::from);
+    let mut rig = ds2_formats::MorphemeRig::from_bone_names(names.to_vec());
+    rig.parent_indices = vec![-1, 0, -1, 0];
     for tick in 0..=42 {
         let mut pose = [LocalPose::at(Vec3::ZERO); 4];
-        b.guard_layer(tick < 22, true, false, &names, &mut pose, |t, _| {
+        b.guard_layer(tick < 22, true, &rig, &mut pose, |t| {
             vec![LocalPose::at(Vec3::X * t); 4]
         });
-        assert_eq!(pose[2..], [LocalPose::at(Vec3::ZERO); 2]);
+        assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));
+        assert_eq!(pose[3], pose[1]);
         match tick {
             5 => assert_eq!(b.guard, GuardPhase::GuardStart(6)),
             20 => {
@@ -283,13 +268,15 @@ fn guard_reverses_without_replacing_gait() {
 #[test]
 fn two_hand_stance_and_guard_preserve_the_gait() {
     use glam::Vec3;
-    let names = ["L_Hand", "R_Hand", "R_Thigh"].map(String::from);
+    let names = ["L_Hand", "R_Hand", "R_Thigh", "Spine"].map(String::from);
     let mut blender = PoseBlender::default();
+    let mut rig = ds2_formats::MorphemeRig::from_bone_names(names.to_vec());
+    rig.parent_indices = vec![3, 3, -1, -1];
     for tick in 0..44 {
-        let mut pose = [LocalPose::at(Vec3::ZERO); 3];
-        PoseBlender::upper_body(&names, &mut pose, vec![LocalPose::at(Vec3::X); 3], true, 1.);
-        blender.guard_layer(tick < 22, true, true, &names, &mut pose, |_, _| {
-            vec![LocalPose::at(Vec3::Y); 3]
+        let mut pose = [LocalPose::at(Vec3::ZERO); 4];
+        ds2_core::animation::upper_body(&rig, &mut pose, vec![LocalPose::at(Vec3::X); 4], 1.);
+        blender.guard_layer(tick < 22, true, &rig, &mut pose, |_| {
+            vec![LocalPose::at(Vec3::Y); 4]
         });
         assert_eq!(pose[0], pose[1]);
         assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));

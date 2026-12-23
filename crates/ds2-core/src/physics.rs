@@ -2743,6 +2743,72 @@ mod tests {
     }
 
     #[test]
+    fn buffered_followup_waits_for_scaled_source_release() {
+        use crate::timeact::*;
+        for (heavy, left) in [(false, false), (true, false), (false, true)] {
+            let (world, mut p) = grounded_player();
+            let kind = if heavy {
+                AttackKind::Heavy(0)
+            } else {
+                AttackKind::Light(0)
+            };
+            let step = p.moveset.step_mut(kind).unwrap();
+            step.clip = Some(7);
+            step.duration_frames = 120;
+            let action = ActionTimeline {
+                id: 123,
+                duration: 2.,
+                speed_windows: [
+                    Some(Window {
+                        start: 0.,
+                        end: 0.5,
+                    }),
+                    None,
+                ],
+                hits: vec![HitboxWindow {
+                    time: Window {
+                        start: 0.6,
+                        end: 0.75,
+                    },
+                    selector: 0,
+                }],
+                cancels: vec![CancelWindow {
+                    kind: CancelKind::Combo(usize::from(heavy)),
+                    time: Window { start: 1., end: 2. },
+                }],
+                ..Default::default()
+            };
+            p.moveset.apply_motion(kind, [0.5, 1.], Some(&action));
+            if left {
+                p.left_moveset = Some(p.moveset.clone());
+                p.buffered_left = true;
+            }
+            p.timelines = std::sync::Arc::new([(7, action)].into());
+            p.start_attack(if heavy {
+                Command::Heavy
+            } else {
+                Command::Light
+            })
+            .unwrap();
+            let instance = p.attack_instance_id;
+            // Half speed for 30 source ticks delays frame 60 until tick 90.
+            for tick in 0..=90 {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        left_pressed: left,
+                        attack_pressed: !heavy && tick == 78,
+                        heavy_attack_pressed: heavy && tick == 78,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(p.left_attack, left);
+                assert_eq!(p.attack_instance_id, instance + u64::from(tick == 90));
+            }
+        }
+    }
+
+    #[test]
     fn timeact_handoff_and_fallback() {
         use crate::timeact::*;
         let (world, player) = flat_jump_world();
