@@ -1,8 +1,29 @@
 # ds2-rs Project State
 
+**Active milestone — Phase 7 (Data-Driven `TimeAct` Event Engine)**
+
+## Phase 6B — Retail HUD, Live Equipment/Inventory UI & `SpEffectParam` Passives
+
+**Complete (Functional Core Verified in Majula)** · PRs #41–#42
+
+- **Item text and icons.** The UI loads live English names and descriptions from `FMG` files and retail item icons from `TPF` files through `ds2-vfs`.
+- **Equipment and inventory.** The full SotFS layout provides 3 right-hand, 3 left-hand, 4 armor and 4 ring slots. The live retail `InventoryCatalog` filters out internal bare-body `ArmorParam` rows. Players can reliably hot-swap arbitrary retail weapons, shields, armor and rings in Majula.
+- **Empty armor slots.** Bare-body meshes (`bd`, `am`, `lg`) fill empty slots. The renderer skins the bare head and hair and honors helmet flags that hide hair or the head.
+- **Passives.** The data-driven `SpEffectParam` evaluator applies ring and special-armor effects in gameplay and reflects them in Equipment preview deltas and Player Status. Effects include percentage changes to HP, stamina and equip load, stamina regeneration, attack rating (AR), poise, defenses, attributes and periodic HP regeneration or drain.
+- **Weapon combos.** Category-based combo mapping enables multi-hit follow-up attacks across the retail weapon catalog.
+- **HUD and Start Menu.** The renderer slices HUD elements and frames from retail `menu` `TPF` atlases. The six-icon top-bar Start Menu shell includes Equipment, Inventory, Player Status, Messages, Options and System.
+
+### Deferred Polish Backlog (Post-Core Mechanics)
+
+These items do not block Phases 7–8.
+
+- Replace the pixel debug font with the retail `.ccm` serif font, fix header-bar overlap and align HUD gauges.
+- Slice the six exact retail Start Menu medallions and match retail Equipment and Player Status screen proportions.
+- Add a default hair-color tint uniform for currently white, untinted hair. Resolve the bare loincloth diffuse texture to eliminate its white fallback.
+
 ## Phase 6A — Live PARAM Equipment, Stances, Equip Load, Stamina & Core Combat Polish
 
-**Complete & Verified in Majula** · PRs #35–#39 · **Next up is Phase 6B — Retail HUD & Live Inventory UI.**
+**Complete & Verified in Majula** · PRs #35–#39
 
 - **Live equipment.** The loader decrypts retail `Game/enc_regulation.bnd.dcx` with AES-128-CTR and reads `WeaponParam`, `ArmorParam` and `RingParam`. The key comes from the external `DS2_REGULATION_AES_KEY` environment variable (`~/.config/ds2-rs/env`). Synthetic fixtures cover decryption and loadout behavior in headless CI.
 - **Sockets and hitboxes.** Weapons and shields share a rigid `FLVER2` attachment pipeline across all four stances. Use `F2` to check socket gizmos against the rendered gear and hitboxes.
@@ -14,8 +35,8 @@
 
 | Phase | Deliverable |
 | --- | --- |
-| **6B (Next) — Retail HUD & Live Inventory UI** | Load item names and descriptions from `FMG` and icons and HUD atlases from menu `TPF` files. Expose every equipment, ring and consumable slot so arbitrary retail gear combinations can be stress-tested in Majula. |
-| **7 — Data-driven `TimeAct` events** | Parse `/timeact/chr` and add an opt-in runner for cancel windows, i-frames, active hitboxes, hyperarmor and mesh-swap frames. |
+| **6B (Complete)** | Verified the retail HUD, live equipment and inventory UI, and `SpEffectParam` passives in Majula. |
+| **7 (Active) — Data-Driven `TimeAct` Event Engine** | Parse `/timeact/chr` and add an opt-in runner for cancel windows, i-frames, active hitboxes, hyperarmor and mesh-swap frames. |
 | **8 — Morpheme 4.1 graph runtime** | Implement a clean-room `.nmb` runtime for all weapon classes and enemy networks. Use `PARAM` categories to drive state machines, transitions, blend trees and bone masks. |
 | **9 — World scripting and enemy AI** | Run `EMEVD` and `ESD` scripts and drive enemy behavior from game data. |
 | **10 — World, audio, saves and modding** | Stream all 28 maps, integrate `FMOD`/`kira` audio, support `.sl2` saves and stabilize the `ds2-mod` override and scripting SDK. |
