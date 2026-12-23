@@ -15,7 +15,7 @@ pub(super) struct Enemy {
     foot: Vec3,
     yaw: f32,
     body: OpponentCollider,
-    fighter: Combatant,
+    pub(super) fighter: Combatant,
     blender: crate::pose::PoseBlender,
     home: Vec3,
     ai: EnemyAiStateMachine,
@@ -32,8 +32,8 @@ pub(super) struct Enemy {
     pub palette: Vec<Mat4>,
     chest: Vec3,
 }
-const PLAYER_HP: i32 = 750;
-const ENEMY_HP: i32 = 420;
+pub(super) const PLAYER_HP: i32 = 750;
+pub(super) const ENEMY_HP: i32 = 420;
 fn player_fighter() -> Combatant {
     Combatant::new(PLAYER_HP, 100., DefenseProfile::default())
 }
@@ -349,6 +349,7 @@ impl Reach {
 }
 
 pub(super) struct Encounter {
+    pub max_hp: i32,
     pub player: Combatant,
     pub shield: ShieldSpec,
     pub blocking: bool,
@@ -373,6 +374,7 @@ pub(super) struct Encounter {
 impl Default for Encounter {
     fn default() -> Self {
         Self {
+            max_hp: PLAYER_HP,
             player: player_fighter(),
             shield: Default::default(),
             blocking: false,
@@ -458,13 +460,26 @@ impl Encounter {
         use ds2_core::equipment::WeaponStance;
         let l = &assets.kit.loadout;
         let (def, load) = l.defense_and_load();
+        let (hp, stamina) = l.maxima(PLAYER_HP, 100.);
+        if self.player.hp == self.max_hp {
+            self.player.hp = hp;
+        } else {
+            self.player.hp = self.player.hp.min(hp);
+        }
+        self.max_hp = hp;
+        if player.stamina == player.max_stamina {
+            player.stamina = stamina;
+        } else {
+            player.stamina = player.stamina.min(stamina);
+        }
+        player.max_stamina = stamina;
         self.player.poise = (self.player.poise + def.max_poise - self.player.defense.max_poise)
             .clamp(0., def.max_poise);
         self.player.defense = def;
         // The controller owns player recovery. This combat snapshot only ticks poise.
         self.player.stamina_regen_per_sec = 0.;
         player.equip_load = load;
-        let w = l.primary().unwrap();
+        let w = l.primary();
         let stance = l.stance();
         player.moveset = assets.moveset(if l.two_handed() {
             stance
@@ -476,8 +491,14 @@ impl Encounter {
         player.parry_spec = l.parry_spec();
         self.shield = l.guard().unwrap_or_default();
         self.packets = [
-            w.packet(l.attrs, l.two_handed()),
-            l.left[0].unwrap().packet(l.attrs, false),
+            w.map_or_else(
+                || ds2_core::DamagePacket::simple_physical(0., 0.),
+                |w| w.packet(l.attrs, l.two_handed()),
+            ),
+            l.left[0].map_or_else(
+                || ds2_core::DamagePacket::simple_physical(0., 0.),
+                |w| w.packet(l.attrs, false),
+            ),
         ];
         self.blade = assets
             .right_weapon
@@ -487,20 +508,9 @@ impl Encounter {
         self.active = None;
         self.second = None;
         println!(
-            "{} / {} | {} | {} | {stance:?} | AR {} | poise {:.1} | VIT {} | Powerstance eligible={} STR/DEX shortfall {:?}",
-            l.right[0].unwrap().name,
-            l.left[0].unwrap().name,
-            if l.armor[0].unwrap().0.id == 11100100 {
-                "Imported"
-            } else {
-                "Havel"
-            },
-            if l.rings[0].is_some() {
-                "Royal Soldier's Ring"
-            } else {
-                "no ring"
-            },
-            w.rating(l.attrs, l.two_handed()).total_display(),
+            "Gear {:?} | {stance:?} | AR {} | poise {:.1} | VIT {} | Powerstance eligible={} STR/DEX shortfall {:?}",
+            [l.right[0], l.left[0]].map(|v| v.map(|w| w.id)),
+            w.map_or(0, |w| w.rating(l.attrs, l.two_handed()).total_display()),
             def.max_poise,
             l.attrs.vitality,
             l.eligible(),
@@ -561,6 +571,7 @@ impl Encounter {
             world.set_opponent_alive(e.body, true);
         }
         self.player = player_fighter();
+        self.max_hp = PLAYER_HP;
         self.paired = None;
         self.blocking = false;
         self.attachments = [None; 2];
@@ -943,73 +954,6 @@ impl Encounter {
             }
         }
         self.lock.retain(player.position, &self.targets());
-    }
-    pub fn hud(&self, hud: &mut ds2_render::pipeline::Hud, player: &PlayerCharacterController) {
-        let crimson = [0.68, 0.016, 0.046, 1.];
-        let amber = [1., 0.54, 0.04, 1.];
-        let green = [0.02, 0.55, 0.21, 1.];
-        let mut bars = |x, hp, secondary, color: [f32; 4], thin: bool| {
-            hud.bar([x, 0.035, 0.236, 0.042], 1., [0.012, 0.009, 0.01, 0.82]);
-            hud.bar([x + 0.003, 0.04, 0.23, 0.016], hp, crimson);
-            let track = [x + 0.003, 0.061, 0.23, if thin { 0.006 } else { 0.011 }];
-            // Keep the warning visible even at zero stamina or poise.
-            hud.bar(track, 1., [color[0], color[1], color[2], 0.18]);
-            hud.bar(track, secondary, color);
-        };
-        let tired = player.exhausted
-            || player.stamina_delay_frames > 0
-            || player.stamina < 0.
-            || matches!(
-                player.state_machine.state(),
-                ActionState::GuardBroken { .. }
-            );
-        bars(
-            0.025,
-            self.player.hp as f32 / PLAYER_HP as f32,
-            player.stamina.abs() / player.max_stamina,
-            if player.stamina < 0. {
-                crimson
-            } else if tired {
-                amber
-            } else {
-                green
-            },
-            false,
-        );
-        if let Some(e) = self
-            .enemies
-            .iter()
-            .filter(|e| {
-                Some(e.id) == self.lock.0 || e.recent_damage > 0 || e.ai.state == AiState::Parried
-            })
-            .max_by_key(|e| (Some(e.id) == self.lock.0, e.recent_damage))
-        {
-            let parried = e.ai.state == AiState::Parried;
-            bars(
-                0.739,
-                e.fighter.hp as f32 / ENEMY_HP as f32,
-                e.fighter.poise / e.fighter.defense.max_poise,
-                if parried { [1., 0.95, 0.4, 1.] } else { amber },
-                true,
-            );
-        }
-        let load = player.equip_load.load_percent;
-        hud.bar(
-            [0.028, 0.091, 0.23, 0.005],
-            (load / 100.).min(1.),
-            if load > 100. {
-                crimson
-            } else if load >= 70. {
-                amber
-            } else {
-                green
-            },
-        );
-        hud.bar(
-            [0.028, 0.08, 0.23, 0.006],
-            self.player.poise / self.player.defense.max_poise.max(0.01),
-            amber,
-        );
     }
     pub fn draw(
         &self,

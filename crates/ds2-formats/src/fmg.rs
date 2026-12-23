@@ -485,3 +485,23 @@ mod tests {
         assert!(catalog.resolve_item(9999999).is_none());
     }
 }
+
+impl FmgCatalog {
+    pub fn display_name(&self, text_id: u32, param_id: u32) -> String {
+        self.item_name(text_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("PARAM {param_id}"))
+    }
+}
+
+#[test]
+fn equipment_lookup_and_missing_name() {
+    let mut c = FmgCatalog::new();
+    c.add_names_table(FmgTable::parse(&FmgTable::encode_v1(&[(9, "Test"), (10, " ")])).unwrap());
+    assert_eq!(c.display_name(9, 1), "Test");
+    for i in [10, 11] {
+        assert_eq!(c.display_name(i, 2), "PARAM 2");
+    }
+}

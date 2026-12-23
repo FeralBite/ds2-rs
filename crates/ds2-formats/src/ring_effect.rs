@@ -16,6 +16,21 @@ fn section(data: &[u8], offset: usize, stride: usize) -> Option<&[u8]> {
 
 /// Returns the equip-load factor for a ring, or None for missing or malformed effects.
 pub fn equip_load_multiplier(data: &[u8], ring: u32) -> Option<f32> {
+    modifiers(data, ring)?.capacity
+}
+
+#[derive(Default, Debug)]
+pub struct RingModifiers {
+    pub hp: Option<f32>,
+    pub stamina: Option<f32>,
+    pub capacity: Option<f32>,
+    pub recovery: Option<f32>,
+    pub poise: Option<f32>,
+}
+
+/// Decode direct stat changes only. Conditional effects need an event runner.
+pub fn modifiers(data: &[u8], ring: u32) -> Option<RingModifiers> {
+    let mut result = RingModifiers::default();
     if !data.starts_with(b"EVD\0\0\xff\0\0") {
         return None;
     }
@@ -34,18 +49,35 @@ pub fn equip_load_multiplier(data: &[u8], ring: u32) -> Option<f32> {
         .as_chunks::<32>()
         .0
     {
-        // Bank 1000, instruction 1, stat 9 (equipment capacity).
-        if op[..8] != [232, 3, 0, 0, 1, 0, 0, 0] || word(op, 8)? != 12 {
+        let code = word(op, 0)?;
+        let size = word(op, 8)?;
+        let arg = word(op, 16)?;
+        if code == (100090 | (1 << 32)) && size == 8 {
+            let params = args.get(arg..arg.checked_add(8)?)?;
+            if params[..4] == [0; 4] {
+                let value = f32::from_le_bytes(params[4..].try_into().ok()?);
+                if value.is_finite() && value > 0. {
+                    result.recovery = Some(value);
+                }
+            }
+        }
+        if size != 12 || (code != 1000 && code != (1000 | (1 << 32))) {
             continue;
         }
-        let arg = word(op, 16)?;
         let params = args.get(arg..arg.checked_add(12)?)?;
-        if word(params, 0) == Some(9) {
-            let factor = f32::from_le_bytes(params[8..].try_into().ok()?);
-            return (factor.is_finite() && factor > 0.).then_some(factor);
+        let value = f32::from_le_bytes(params[8..].try_into().ok()?);
+        if !value.is_finite() || value <= 0. {
+            continue;
+        }
+        match (code >> 32, word(params, 0)?) {
+            (1, 7) => result.hp = Some(value),
+            (1, 8) => result.stamina = Some(value),
+            (1, 9) => result.capacity = Some(value),
+            (0, 0) => result.poise = Some(value),
+            _ => {}
         }
     }
-    None
+    Some(result)
 }
 
 #[test]

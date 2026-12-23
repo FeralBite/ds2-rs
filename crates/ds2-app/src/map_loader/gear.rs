@@ -9,9 +9,13 @@ pub(crate) struct Kit {
     pub loadout: PlayerLoadout,
     armor: [Option<ArmorPiece>; 4],
     ring: EquippedRing,
-    spare_parts: Vec<Mesh>,
+    spare_parts: Vec<(u32, Mesh)>,
+    pub catalog: InventoryCatalog,
     items: HashMap<(bool, u32), Mesh>,
     peaks: HashMap<(u32, String), u32>,
+    // Only dynamic textures need eviction. Startup textures include the face,
+    // both presets and shared skin, which must survive a loadout change.
+    dynamic_textures: HashMap<String, Vec<u32>>,
 }
 
 fn row(file: &ParamFile, id: u32, size: usize) -> Result<&[u8]> {
@@ -29,6 +33,19 @@ fn number(bytes: &[u8], offset: usize) -> Result<f32> {
         "invalid equipment value at {offset}"
     );
     Ok(v)
+}
+
+/// Prefer the player variant, but some armor records only ship the other cut.
+fn part_path(vfs: &VirtualFileSystem, dir: &str, prefix: &str, model: u32, armor: bool) -> String {
+    let path = |variant| format!("model/parts/{dir}/{prefix}_{model:04}_{variant}.bnd");
+    let male = path('m');
+    if armor && vfs.resolve_layer(&male).is_err() {
+        let female = path('f');
+        if vfs.resolve_layer(&female).is_ok() {
+            return female;
+        }
+    }
+    male
 }
 
 impl Kit {
@@ -76,17 +93,19 @@ impl Kit {
             {
                 for (slot, i) in indices.into_iter().enumerate() {
                     let event = u32::from_le_bytes(actions[4 * i..4 * i + 4].try_into()?);
-                    let data = row(&motion, event, 16)?;
+                    let Ok(data) = row(&motion, event, 16) else {
+                        continue;
+                    };
                     motions[bank][slot] = u32::from_le_bytes(data[..4].try_into()?);
                     speeds[bank][slot] = [number(data, 8)?, number(data, 12)?];
                 }
             }
             let class = match motions[0][0] / 1_000_000 {
+                _ if id >= 11_000_000 => WeaponClass::Shield,
                 21 => WeaponClass::Knife,
                 29 => WeaponClass::StraightSword,
                 31 => WeaponClass::Greatsword,
-                44 | 45 => WeaponClass::Shield,
-                n => anyhow::bail!("unsupported motion family {n} in category {category}"),
+                family => WeaponClass::Other(family),
             };
             let rid = record.reinforce_id.try_into()?;
             let reinforce = WeaponReinforceRecord::from_param_row(
@@ -98,16 +117,19 @@ impl Kit {
             )?)?;
             let mut spec = WeaponSpec::from_records(&record, &reinforce, &stats, 0);
             // The other reinforcement channels are potential infusion bases.
-            // This kit contains only uninfused physical weapons.
-            spec.base_damage = ElementalSplit {
-                physical: spec.base_damage.physical,
-                ..Default::default()
-            };
-            spec.scaling = WeaponScalingFactors {
-                str_scaling: spec.scaling.str_scaling,
-                dex_scaling: spec.scaling.dex_scaling,
-                ..Default::default()
-            };
+            // Preserve the verified uninfused physical kit. For other families
+            // retain the split and scaling decoded from the reinforcement row.
+            if !matches!(class, WeaponClass::Other(_)) {
+                spec.base_damage = ElementalSplit {
+                    physical: spec.base_damage.physical,
+                    ..Default::default()
+                };
+                spec.scaling = WeaponScalingFactors {
+                    str_scaling: spec.scaling.str_scaling,
+                    dex_scaling: spec.scaling.dex_scaling,
+                    ..Default::default()
+                };
+            }
             let def = row(&reinforcements, rid, 120)?;
             let guard = ShieldSpec {
                 physical_percent: number(def, 80)?,
@@ -134,6 +156,7 @@ impl Kit {
                 "invalid weapon {id}"
             );
             Ok(EquippedWeapon {
+                id,
                 name,
                 model,
                 class,
@@ -190,6 +213,93 @@ impl Kit {
             Some(weapon(11010000, "Small Leather Shield")?),
         ];
         loadout.armor = set(11100100)?;
+        let mut text = ds2_formats::FmgCatalog::new();
+        let english = |path: &str| -> Result<_> {
+            Ok(ds2_formats::FmgTable::parse(
+                &vfs.read_localized_text("english", path)?,
+            )?)
+        };
+        if let Ok(t) = english("itemname.fmg") {
+            text.add_names_table(t);
+        }
+        if let Ok(t) = english("detailedexplanation.fmg") {
+            text.add_descriptions_table(t);
+        }
+        let mut catalog = InventoryCatalog::default();
+        let mut add = |gear: Gear, model: u32, id: u32| {
+            let key = gear.id();
+            catalog.0[gear.group()].push(InventoryItem {
+                gear,
+                model,
+                name: text.display_name(key, id),
+                description: text.item_description(key).unwrap_or_default().to_owned(),
+            });
+        };
+        for r in &weapons.table().rows {
+            if r.id >= 1_000_000
+                && let Ok(w) = weapon(r.id, "Weapon")
+            {
+                add(Gear::Hand(w), w.model, r.id);
+            }
+        }
+        for r in &armor.table().rows {
+            if r.id < 10_000_000 {
+                continue;
+            }
+            let Ok(d) = armor.decode_row(r.id, &ArmorParamRecord::sotfs_paramdef()) else {
+                continue;
+            };
+            if let Ok(piece) = ArmorParamRecord::from_param_row(&d)
+                && (1..=4).contains(&piece.slot_category)
+                && let Ok(model) = d.req_u32("Armor Set ID")
+                && let Ok(row) =
+                    ar.decode_row(piece.reinforce_id, &ArmorReinforceRecord::sotfs_paramdef())
+                && let Ok(def) = ArmorReinforceRecord::from_param_row(&row)
+            {
+                add(Gear::Armor((piece, def)), model, r.id);
+            }
+        }
+        let effects = archive.entry_bytes_by_path("SpEffectRing.emevd").ok();
+        let rings = table("Ring")?;
+        for r in &rings.table().rows {
+            if r.id >= 40_000_000
+                && let Ok(row) = rings.decode_row(r.id, &RingParamRecord::sotfs_paramdef())
+                && let Ok(piece) = RingParamRecord::from_param_row(&row)
+            {
+                let effect = effects
+                    .as_deref()
+                    .and_then(|e| ds2_formats::ring_effect::modifiers(e, r.id))
+                    .unwrap_or_default();
+                add(
+                    Gear::Ring((
+                        piece,
+                        RingEffectModifiers {
+                            equip_load_bonus_ratio: effect.capacity.unwrap_or(1.) - 1.,
+                            hp_bonus_ratio: effect.hp.unwrap_or(1.) - 1.,
+                            stamina_bonus_ratio: effect.stamina.unwrap_or(1.) - 1.,
+                            stamina_regen_bonus_ratio: effect.recovery.unwrap_or(1.) - 1.,
+                            bonus_poise: effect.poise.unwrap_or_default(),
+                            ..Default::default()
+                        },
+                    )),
+                    0,
+                    r.id,
+                );
+            }
+        }
+        for items in &mut catalog.0 {
+            items.sort_by_key(|i| i.gear.id());
+        }
+        let shields = catalog.0[0]
+            .iter()
+            .filter(|i| matches!(i.gear,Gear::Hand(w) if w.class==WeaponClass::Shield))
+            .count();
+        println!(
+            "Inventory: {} weapons, {shields} shields, {} armor, {} rings",
+            catalog.0[0].len() - shields,
+            catalog.0[1..5].iter().map(Vec::len).sum::<usize>(),
+            catalog.0[5].len()
+        );
         Ok(Self {
             loadout,
             armor: set(11160100)?,
@@ -200,9 +310,11 @@ impl Kit {
                     ..Default::default()
                 },
             ),
+            catalog,
             spare_parts: vec![],
             items: HashMap::new(),
             peaks: HashMap::new(),
+            dynamic_textures: HashMap::new(),
         })
     }
     pub(super) fn meshes(&mut self, mut read: impl FnMut(&[&str]) -> Option<Mesh>) -> Result<()> {
@@ -230,19 +342,25 @@ impl Kit {
         }
         for (dir, prefix) in [("head", "hd"), ("body", "bd"), ("arm", "am"), ("leg", "lg")] {
             let path = format!("model/parts/{dir}/{prefix}_1160_m.bnd");
-            self.spare_parts
-                .push(read(&[&path]).with_context(|| path.clone())?);
+            self.spare_parts.push((
+                21160100 + self.spare_parts.len() as u32,
+                read(&[&path]).with_context(|| path.clone())?,
+            ));
         }
         Ok(())
     }
-    pub(super) fn mesh(&self, w: EquippedWeapon) -> Mesh {
-        self.items[&(w.class == WeaponClass::Shield, w.model)].clone()
+    pub(super) fn mesh(&self, w: EquippedWeapon) -> Option<Mesh> {
+        self.items
+            .get(&(w.class == WeaponClass::Shield, w.model))
+            .cloned()
     }
 }
 
 impl LoadedPlayerAssets {
     pub(crate) fn moveset(&self, stance: WeaponStance) -> ds2_core::MovesetSpec {
-        let w = self.kit.loadout.primary().unwrap();
+        let Some(w) = self.kit.loadout.primary() else {
+            return ds2_core::MovesetSpec::default();
+        };
         let clips = if stance == WeaponStance::Powerstance {
             &self.resolved_clips.dual
         } else {
@@ -297,24 +415,158 @@ impl LoadedPlayerAssets {
     pub(crate) fn swap_armor(&mut self) {
         let kit = &mut self.kit;
         std::mem::swap(&mut kit.loadout.armor, &mut kit.armor);
-        for ((i, (name, id)), spare) in self
-            .loaded_part_ids
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, (_, id))| matches!(id,21100100..=21100103|21160100..=21160103))
-            .zip(&mut kit.spare_parts)
-        {
-            std::mem::swap(&mut self.parts[i], spare);
-            *id = if *id < 21160100 {
-                *id + 60000
-            } else {
-                *id - 60000
-            };
-            *name = self.parts[i].0.clone();
-            if let Some(rig) = &self.rig {
-                self.part_skins[i] = PartSkin::new(&self.parts[i].1, rig);
+        let spare = std::mem::take(&mut kit.spare_parts);
+        for i in (0..self.parts.len()).rev() {
+            if (20_000_000..30_000_000).contains(&self.loaded_part_ids[i].1) {
+                let id = self.loaded_part_ids.remove(i).1;
+                kit.spare_parts.push((id, self.parts.remove(i)));
+                if self.rig.is_some() {
+                    self.part_skins.remove(i);
+                }
             }
         }
+        kit.spare_parts.reverse();
+        for (id, mesh) in spare {
+            self.loaded_part_ids.push((mesh.0.clone(), id));
+            if let Some(rig) = &self.rig {
+                self.part_skins.push(PartSkin::new(&mesh.1, rig));
+            }
+            self.parts.push(mesh);
+        }
+    }
+    pub(crate) fn change_slot(
+        &mut self,
+        vfs: &VirtualFileSystem,
+        slot: usize,
+        next: PlayerLoadout,
+    ) -> Result<()> {
+        let gear = next.equipped(slot);
+        let mut replacement = vec![];
+        if let Some(item) = gear.and_then(|g| self.kit.catalog.get(g))
+            && slot < 10
+        {
+            let (dir, prefix) = match item.gear {
+                Gear::Hand(w) if w.class == WeaponClass::Shield => ("shield", "sd"),
+                Gear::Hand(_) => ("weapon", "wp"),
+                _ => [("head", "hd"), ("body", "bd"), ("arm", "am"), ("leg", "lg")][slot - 6],
+            };
+            let path = part_path(vfs, dir, prefix, item.model, slot >= 6);
+            let bytes = vfs
+                .read_decompressed(&VfsPath::parse(&path)?)
+                .with_context(|| path.clone())?;
+            let bnd = Bnd4Archive::parse(&bytes)?;
+            let mut textures = HashMap::new();
+            for entry in bnd.entries() {
+                let name = entry
+                    .virtual_path
+                    .as_deref()
+                    .or(entry.name.as_deref())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if name.ends_with(".flv") || name.ends_with(".flver") {
+                    let mut mesh = Flver2::parse(&bnd.entry_bytes(entry.index)?)?;
+                    ensure!(
+                        mesh.bones.len() <= 1024
+                            && mesh
+                                .meshes
+                                .iter()
+                                .flat_map(|m| &m.vertices)
+                                .all(|v| v.position.is_finite()),
+                        "invalid mesh in {path}"
+                    );
+                    if !mesh
+                        .meshes
+                        .iter()
+                        .any(|m| !m.vertices.is_empty() && !m.face_sets.is_empty())
+                    {
+                        continue;
+                    }
+                    if (21100100..=21100103).contains(&item.gear.id()) {
+                        skinning::bind_imported_cape(&mut mesh);
+                        skinning::weld_manchette_weights(&mut mesh);
+                    }
+                    replacement.push((name, mesh));
+                } else if name.ends_with(".tpf") {
+                    for t in TpfPackage::parse(&bnd.entry_bytes(entry.index)?)?.entries {
+                        if let Ok(dds) = t.parse_dds() {
+                            textures.insert(t.name.to_ascii_lowercase(), dds);
+                        }
+                    }
+                }
+            }
+            ensure!(!replacement.is_empty(), "no mesh in {path}");
+            if let Gear::Hand(w) = item.gear {
+                // Rigid parts share one item transform. Keep the primary grip and
+                // dummies, and rebase material indices from additional FLVERs.
+                let mut main = replacement.remove(0);
+                for (_, mut extra) in replacement.drain(..) {
+                    for mesh in &mut extra.meshes {
+                        mesh.material_index = mesh
+                            .material_index
+                            .checked_add(main.1.materials.len())
+                            .context("material index overflow")?;
+                    }
+                    main.1.meshes.extend(extra.meshes);
+                    main.1.materials.extend(extra.materials);
+                }
+                self.kit
+                    .items
+                    .insert((w.class == WeaponClass::Shield, w.model), main);
+            }
+            for (stem, dds) in textures {
+                if !self.textures.contains_key(&stem)
+                    || self.kit.dynamic_textures.contains_key(&stem)
+                {
+                    let owners = self.kit.dynamic_textures.entry(stem.clone()).or_default();
+                    if !owners.contains(&item.gear.id()) {
+                        owners.push(item.gear.id());
+                    }
+                }
+                self.textures.insert(stem, dds);
+            }
+        }
+        if (6..10).contains(&slot) {
+            if let Some(old) = self.kit.loadout.equipped(slot) {
+                for i in (0..self.parts.len()).rev() {
+                    if self.loaded_part_ids[i].1 == old.id() {
+                        self.loaded_part_ids.remove(i);
+                        self.parts.remove(i);
+                        if self.rig.is_some() {
+                            self.part_skins.remove(i);
+                        }
+                    }
+                }
+            }
+            if let Some(g) = gear {
+                for mesh in replacement {
+                    if let Some(rig) = &self.rig {
+                        self.part_skins.push(PartSkin::new(&mesh.1, rig));
+                    }
+                    self.loaded_part_ids.push((mesh.0.clone(), g.id()));
+                    self.parts.push(mesh);
+                }
+            }
+        }
+        self.kit.items.retain(|key, _| {
+            next.right
+                .iter()
+                .chain(&next.left)
+                .flatten()
+                .any(|w| (w.class == WeaponClass::Shield, w.model) == *key)
+        });
+        self.kit.dynamic_textures.retain(|stem, owners| {
+            owners.retain(|id| {
+                (0..10).any(|i| next.equipped(i).is_some_and(|g| g.id() == *id))
+                    || self.kit.spare_parts.iter().any(|(key, _)| key == id)
+            });
+            if owners.is_empty() {
+                self.textures.remove(stem);
+            }
+            !owners.is_empty()
+        });
+        self.kit.loadout = next;
+        self.bind_gear();
+        Ok(())
     }
     pub(crate) fn toggle_ring(&mut self) {
         let slot = &mut self.kit.loadout.rings[0];
@@ -373,20 +625,29 @@ impl LoadedPlayerAssets {
 
     pub(crate) fn bind_gear(&mut self) {
         let l = &self.kit.loadout;
-        let primary = l.primary().unwrap();
-        self.right_weapon = Some(self.kit.mesh(primary));
+        self.right_weapon = l.primary().and_then(|w| self.kit.mesh(w));
         self.shield = l.left[0]
             .filter(|_| !l.two_handed())
-            .map(|w| self.kit.mesh(w));
+            .and_then(|w| self.kit.mesh(w));
         let grip = |item: &Option<Mesh>| {
             item.as_ref()
                 .and_then(|(_, m)| m.socket_world_matrix(1, &m.compute_bind_pose_matrices()))
+                .filter(|g| g.is_finite() && g.determinant().abs() > 1e-6)
                 .map_or(Mat4::IDENTITY, |g| g.inverse())
         };
         self.weapon_grip = grip(&self.right_weapon);
         self.shield_grip = grip(&self.shield);
+        let Some(primary) = l.primary().or_else(|| l.left_melee()) else {
+            self.resolved_clips.attacks.clear();
+            self.resolved_clips.dual.clear();
+            self.resolved_clips.left.clear();
+            return;
+        };
         use AttackKind::*;
         let resolve = |code: u32| {
+            if code == 0 {
+                return None;
+            }
             let prefix = format!(
                 "a{:02}_{:02}_{:04}_",
                 code / 1_000_000,
@@ -487,6 +748,9 @@ impl LoadedPlayerAssets {
             }
         }
         self.resolved_clips.left = left;
+        if l.primary().is_none() {
+            attacks.clear();
+        }
         self.resolved_clips.attacks = attacks;
         self.resolved_clips.dual = dual;
     }
@@ -500,6 +764,14 @@ fn retail_kit() {
         .unwrap();
     let mut a = load_player_assets(&vfs).unwrap();
     let kit = &a.kit;
+    for gear in (0..10)
+        .filter_map(|i| kit.loadout.equipped(i))
+        .chain(kit.armor.into_iter().flatten().map(Gear::Armor))
+        .chain([Gear::Ring(kit.ring)])
+    {
+        let item = kit.catalog.get(gear).unwrap();
+        assert!(!item.name.starts_with("PARAM ") && !item.description.is_empty());
+    }
     assert_eq!(
         kit.loadout.primary().unwrap().spec.base_damage.physical,
         57.
@@ -716,4 +988,71 @@ fn retail_kit() {
         assert_eq!(a.resolved_clips.dual[&kind], a.clips_by_id[&id]);
     }
     assert!(a.shield.as_ref().unwrap().0.contains("1000"));
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation key"]
+fn retail_inventory_swaps() {
+    let mut vfs = VirtualFileSystem::new();
+    vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env().unwrap())
+        .unwrap();
+    let mut a = load_player_assets(&vfs).unwrap();
+    for (slot, (dir, prefix)) in [("head", "hd"), ("body", "bd"), ("arm", "am"), ("leg", "lg")]
+        .into_iter()
+        .enumerate()
+    {
+        for item in a
+            .kit
+            .catalog
+            .items(slot + 6)
+            .iter()
+            .filter(|i| !i.name.starts_with("PARAM "))
+        {
+            let path = part_path(&vfs, dir, prefix, item.model, true);
+            assert!(vfs.resolve_layer(&path).is_ok(), "missing model {path}");
+            if path.ends_with("_f.bnd") {
+                let next = a.kit.loadout.preview(slot + 6, Some(item.gear));
+                a.change_slot(&vfs, slot + 6, next).unwrap();
+                break;
+            }
+        }
+    }
+    let before = a.kit.loadout.primary().unwrap();
+    let proposed = a.kit.loadout.preview(0, a.kit.loadout.equipped(1));
+    assert!(
+        a.change_slot(&VirtualFileSystem::new(), 0, proposed)
+            .is_err()
+    );
+    assert_eq!(a.kit.loadout.primary().unwrap().id, before.id);
+    assert!(a.right_weapon.is_some());
+    for slot in 0..14 {
+        let next = a.kit.loadout.preview(slot, None);
+        a.change_slot(&vfs, slot, next).unwrap();
+        assert!(a.kit.loadout.equipped(slot).is_none());
+    }
+    assert!(a.right_weapon.is_none() && a.shield.is_none());
+    for slot in [0, 3, 6, 7, 8, 9, 10] {
+        let gear = a
+            .kit
+            .catalog
+            .items(slot)
+            .iter()
+            .rev()
+            .find(|i| {
+                let compatible = match i.gear {
+                    Gear::Hand(w) => (w.class == WeaponClass::Shield) == (slot == 3),
+                    _ => true,
+                };
+                compatible && !i.name.starts_with("PARAM ")
+            })
+            .unwrap()
+            .gear;
+        a.change_slot(&vfs, slot, a.kit.loadout.preview(slot, Some(gear)))
+            .unwrap();
+        assert_eq!(a.kit.loadout.equipped(slot).unwrap().id(), gear.id());
+    }
+    assert!(a.right_weapon.is_some() && a.shield.is_some());
+    assert_eq!(a.parts.len(), a.evaluate_t_pose().1.len());
+    a.swap_armor();
+    assert_eq!(a.kit.loadout.armor[1].unwrap().0.id, 11160101);
 }

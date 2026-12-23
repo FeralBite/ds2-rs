@@ -44,6 +44,14 @@ fn vs_hud(in: LineVertexInput) -> LineVertexOutput {
 }
 
 @fragment
+fn fs_hud(in: LineVertexOutput) -> @location(0) vec4<f32> {
+    if in.color.a >= 0.0 { return in.color; }
+    let dimensions = vec2<f32>(textureDimensions(icon));
+    return textureLoad(icon, vec2<i32>(in.color.xy * dimensions), 0);
+}
+@group(0) @binding(1) var icon: texture_2d<f32>;
+
+@fragment
 fn fs_line(in: LineVertexOutput) -> @location(0) vec4<f32> {
     return in.color;
 }
@@ -66,8 +74,42 @@ struct DebugLineVertex {
 
 /// Screen rectangles in normalized top-left coordinates.
 #[derive(Default)]
-pub struct Hud(Vec<DebugLineVertex>);
+pub struct Hud(Vec<DebugLineVertex>, Vec<(u32, u32)>);
+fn hud_binding(
+    renderer: &Renderer,
+    pipeline: &ScenePipeline,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    renderer
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("HUD image"),
+            layout: &pipeline.hud_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        })
+}
 impl Hud {
+    pub fn image(&mut self, id: u32, rect: [f32; 4], [u, v, w, h]: [f32; 4]) {
+        let start = self.0.len();
+        self.bar(rect, 1., [0.; 4]);
+        // Negative alpha tags textured vertices. Solid rectangles reuse the
+        // previous binding, preserving draw order without extra state changes.
+        for (vertex, [x, y]) in self.0[start..].iter_mut().zip([
+            [u, v],
+            [u, v + h],
+            [u + w, v],
+            [u + w, v],
+            [u, v + h],
+            [u + w, v + h],
+        ]) {
+            vertex.color = [x, y, 0., -1.];
+        }
+        self.1.push((start as u32, id));
+    }
+
     pub fn bar(&mut self, [x, y, w, h]: [f32; 4], fill: f32, color: [f32; 4]) {
         let fill = fill.clamp(0., 1.);
         if !fill.is_finite() || fill == 0. {
@@ -712,7 +754,7 @@ impl ScenePipeline {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &debug_shader,
-                    entry_point: Some("fs_line"),
+                    entry_point: Some(if depth.is_some() { "fs_line" } else { "fs_hud" }),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
@@ -870,6 +912,8 @@ pub struct GpuScene {
     overlay_count: u32,
     hud: Option<wgpu::Buffer>,
     hud_count: u32,
+    hud_images: HashMap<u32, Option<wgpu::BindGroup>>,
+    hud_batches: Vec<(u32, u32)>,
     debug_line_buffer: Option<wgpu::Buffer>,
     debug_line_vertex_count: u32,
     debug_wireframe_visible: bool,
@@ -933,7 +977,10 @@ impl GpuScene {
             });
         }
 
+        let white = hud_binding(renderer, &pipeline, &gpu_textures[0].view);
         Ok(Self {
+            hud_images: HashMap::from([(0, Some(white))]),
+            hud_batches: vec![],
             pipeline,
             _textures: gpu_textures,
             material_bind_groups,
@@ -1250,8 +1297,34 @@ impl GpuScene {
         Self::upload_overlay(renderer, &mut self.overlay, &vertices);
     }
 
+    pub fn cache_hud_image(
+        &mut self,
+        renderer: &Renderer,
+        id: u32,
+        load: impl FnOnce() -> Option<DdsImage>,
+    ) -> bool {
+        self.hud_images
+            .entry(id)
+            .or_insert_with(|| {
+                let image = load()?;
+                if image.width.max(image.height)
+                    > renderer.device().limits().max_texture_dimension_2d
+                    || image.array_layers != 1
+                {
+                    return None;
+                }
+                let gpu = upload_dds_texture(renderer, "HUD", &image, true).ok()?;
+                Some(hud_binding(renderer, &self.pipeline, &gpu.view))
+            })
+            .is_some()
+    }
+
     pub fn set_hud(&mut self, renderer: &Renderer, hud: &Hud) {
         self.hud_count = hud.0.len() as u32;
+        self.hud_batches.clear();
+        self.hud_batches.push((0, 0));
+        self.hud_batches.extend_from_slice(&hud.1);
+        self.hud_batches.push((self.hud_count, 0));
         Self::upload_overlay(renderer, &mut self.hud, &hud.0);
     }
 
@@ -1459,7 +1532,13 @@ impl GpuScene {
             });
             pass.set_pipeline(&self.pipeline.hud_pipeline);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..self.hud_count, 0..1);
+            for pair in self.hud_batches.windows(2) {
+                let (start, id) = pair[0];
+                if let Some(Some(binding)) = self.hud_images.get(&id) {
+                    pass.set_bind_group(0, binding, &[]);
+                    pass.draw(start..pair[1].0, 0..1);
+                }
+            }
         }
         renderer.queue().submit(Some(encoder.finish()));
     }
@@ -1875,13 +1954,29 @@ impl<'a> TextureIndex<'a> {
         let Some((stem, scale)) = layer else {
             return Ok(None);
         };
+        let player = self.player;
         let Some(source) = self.resolve(label, stem.clone()) else {
             return Ok(None);
         };
         let index = if let Some(index) = source.uploaded {
             index
         } else {
-            let texture = upload_dds_texture(renderer, &stem, source.dds, true)?;
+            // A failed material must not prevent the other parts of a live
+            // actor from loading. Index zero is the neutral fallback.
+            if source.dds.width.max(source.dds.height)
+                > renderer.device().limits().max_texture_dimension_2d
+            {
+                println!("[warn] failed to load model {label}: oversized texture {stem}");
+                return Ok(None);
+            }
+            let texture = match upload_dds_texture(renderer, &stem, source.dds, true) {
+                Ok(texture) => texture,
+                Err(error) if player => {
+                    println!("[warn] failed to load model {label}: {stem} {error}");
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
             let index = textures.len();
             textures.push(texture);
             source.uploaded = Some(index);
@@ -1891,6 +1986,90 @@ impl<'a> TextureIndex<'a> {
             index,
             scale: scale.to_array().map(f32::to_bits),
         }))
+    }
+}
+
+impl Hud {
+    /// Five columns of seven pixels per glyph. Batch contiguous runs into quads.
+    pub fn text(&mut self, origin: [f32; 2], pixel: [f32; 2], text: &str, color: [f32; 4]) {
+        for (i, ch) in text.chars().enumerate() {
+            let columns = match ch.to_ascii_uppercase() {
+                'A' => [126, 9, 9, 9, 126],
+                'B' => [127, 73, 73, 73, 54],
+                'C' => [62, 65, 65, 65, 34],
+                'D' => [127, 65, 65, 34, 28],
+                'E' => [127, 73, 73, 73, 65],
+                'F' => [127, 9, 9, 9, 1],
+                'G' => [62, 65, 73, 73, 122],
+                'H' => [127, 8, 8, 8, 127],
+                'I' => [0, 65, 127, 65, 0],
+                'J' => [32, 64, 65, 63, 1],
+                'K' => [127, 8, 20, 34, 65],
+                'L' => [127, 64, 64, 64, 64],
+                'M' => [127, 2, 12, 2, 127],
+                'N' => [127, 4, 8, 16, 127],
+                'O' => [62, 65, 65, 65, 62],
+                'P' => [127, 9, 9, 9, 6],
+                'Q' => [62, 65, 81, 33, 94],
+                'R' => [127, 9, 25, 41, 70],
+                'S' => [38, 73, 73, 73, 50],
+                'T' => [1, 1, 127, 1, 1],
+                'U' => [63, 64, 64, 64, 63],
+                'V' => [31, 32, 64, 32, 31],
+                'W' => [127, 32, 24, 32, 127],
+                'X' => [99, 20, 8, 20, 99],
+                'Y' => [3, 4, 120, 4, 3],
+                'Z' => [97, 81, 73, 69, 67],
+                '0' => [62, 81, 73, 69, 62],
+                '1' => [0, 66, 127, 64, 0],
+                '2' => [98, 81, 73, 73, 70],
+                '3' => [34, 65, 73, 73, 54],
+                '4' => [24, 20, 18, 127, 16],
+                '5' => [39, 69, 69, 69, 57],
+                '6' => [62, 73, 73, 73, 50],
+                '7' => [1, 113, 9, 5, 3],
+                '8' => [54, 73, 73, 73, 54],
+                '9' => [38, 73, 73, 73, 62],
+                ' ' => continue,
+                '.' => [0, 96, 96, 0, 0],
+                ',' => [0, 64, 48, 0, 0],
+                ':' => [0, 54, 54, 0, 0],
+                '-' | '–' | '—' => [8; 5],
+                '/' => [32, 16, 8, 4, 2],
+                '%' => [35, 19, 8, 100, 98],
+                '+' => [8, 8, 62, 8, 8],
+                '>' => [0, 65, 34, 20, 8],
+                '(' | '[' => [0, 28, 34, 65, 0],
+                ')' | ']' => [0, 65, 34, 28, 0],
+                '\'' | '’' => [0, 0, 3, 0, 0],
+                '"' => [0, 3, 0, 3, 0],
+                '!' => [0, 0, 95, 0, 0],
+                _ => [2, 1, 89, 5, 2],
+            };
+            for (x, bits) in columns.into_iter().enumerate() {
+                let mut y = 0;
+                while y < 7 {
+                    if bits & (1 << y) == 0 {
+                        y += 1;
+                        continue;
+                    }
+                    let start = y;
+                    while y < 7 && bits & (1 << y) != 0 {
+                        y += 1;
+                    }
+                    self.bar(
+                        [
+                            origin[0] + (i * 6 + x) as f32 * pixel[0],
+                            origin[1] + start as f32 * pixel[1],
+                            pixel[0],
+                            (y - start) as f32 * pixel[1],
+                        ],
+                        1.,
+                        color,
+                    );
+                }
+            }
+        }
     }
 }
 
