@@ -9,6 +9,7 @@ pub(crate) struct Kit {
     pub loadout: PlayerLoadout,
     armor: [Option<ArmorPiece>; 4],
     ring: EquippedRing,
+    hidden_body: Vec<(u32, Mesh)>,
     spare_parts: Vec<(u32, Mesh)>,
     pub catalog: InventoryCatalog,
     items: HashMap<(bool, u32), Mesh>,
@@ -100,13 +101,8 @@ impl Kit {
                     speeds[bank][slot] = [number(data, 8)?, number(data, 12)?];
                 }
             }
-            let class = match motions[0][0] / 1_000_000 {
-                _ if id >= 11_000_000 => WeaponClass::Shield,
-                21 => WeaponClass::Knife,
-                29 => WeaponClass::StraightSword,
-                31 => WeaponClass::Greatsword,
-                family => WeaponClass::Other(family),
-            };
+            let class =
+                WeaponClass::from_motion(w.req_i32("Weapon Type ID")?.try_into()?, motions[0][0]);
             let rid = record.reinforce_id.try_into()?;
             let reinforce = WeaponReinforceRecord::from_param_row(
                 &reinforcements.decode_row(rid, &WeaponReinforceRecord::sotfs_paramdef())?,
@@ -170,6 +166,45 @@ impl Kit {
         };
         let armor = table("Armor")?;
         let ar = table("ArmorReinforce")?;
+        let masks = table("EquipInterfere")?;
+        let damage = table("PlayerDamage")?;
+        let armor_events = archive.entry_bytes_by_path("SpEffectArmor.emevd")?;
+        let passive = |data: &[u8], id| {
+            let e = ds2_formats::ring_effect::modifiers(data, id).unwrap_or_default();
+            let drain = e
+                .periodic_damage
+                .and_then(|(key, period)| {
+                    let d = row(&damage, key, 16).ok()?;
+                    Some(u16::from_le_bytes([d[12], d[13]]) as f32 / period)
+                })
+                .unwrap_or_default();
+            RingEffectModifiers {
+                attributes: e.attributes,
+                attack: e.attack,
+                physical_def: e.defense[0],
+                bonus_elemental_def: e.defense[1..].try_into().unwrap(),
+                hp_per_second: e.heal_per_second - drain,
+                equip_load_bonus_ratio: e.capacity.unwrap_or(1.) - 1.,
+                hp_bonus_ratio: e.hp.unwrap_or(1.) - 1.,
+                stamina_bonus_ratio: e.stamina.unwrap_or(1.) - 1.,
+                stamina_regen_bonus_ratio: e.recovery.unwrap_or(1.) - 1.,
+                bonus_poise: e.poise.unwrap_or_default(),
+                ..Default::default()
+            }
+        };
+        let decorate = |mut piece: ArmorParamRecord, d: &ds2_formats::DecodedParamRow| {
+            piece.effect = passive(&armor_events, piece.id + 10_000_000);
+            if piece.slot_category == 1
+                && let Ok(key) = d.req_u32("Equip Interfere ID")
+                && let Ok(mask) = row(&masks, key, 72)
+            {
+                // Male interference bank. Coverings can suppress hair independently of the face.
+                piece.hide_face =
+                    mask[63] != 0 || (mask[64] != 0 && mask[67] == 0 && mask[24] != 0);
+                piece.hide_hair = piece.hide_face || mask[64] != 0;
+            }
+            piece
+        };
         let set = |base: u32| -> Result<[Option<ArmorPiece>; 4]> {
             let mut out = [None; 4];
             for (i, slot) in out.iter_mut().enumerate() {
@@ -184,19 +219,14 @@ impl Kit {
                 let defense = ArmorReinforceRecord::from_param_row(
                     &ar.decode_row(piece.reinforce_id, &ArmorReinforceRecord::sotfs_paramdef())?,
                 )?;
-                *slot = Some((piece, defense));
+                *slot = Some((decorate(piece, &decoded), defense));
             }
             Ok(out)
         };
         let ring = RingParamRecord::from_param_row(
             &table("Ring")?.decode_row(40030000, &RingParamRecord::sotfs_paramdef())?,
         )?;
-        let multiplier = archive
-            .find_entry_by_path("SpEffectRing.emevd")
-            .map(|e| archive.entry_bytes(e.index))
-            .transpose()?
-            .and_then(|data| ds2_formats::ring_effect::equip_load_multiplier(&data, ring.id))
-            .unwrap_or(1.);
+        let effects = archive.entry_bytes_by_path("SpEffectRing.emevd")?;
         let mut loadout = PlayerLoadout::default();
         loadout.attrs.strength = 20;
         loadout.attrs.dexterity = 15;
@@ -219,7 +249,9 @@ impl Kit {
                 &vfs.read_localized_text("english", path)?,
             )?)
         };
-        if let Ok(t) = english("itemname.fmg") {
+        let names = english("itemname.fmg");
+        let localized = names.is_ok();
+        if let Ok(t) = names {
             text.add_names_table(t);
         }
         if let Ok(t) = english("detailedexplanation.fmg") {
@@ -255,36 +287,24 @@ impl Kit {
                 && let Ok(row) =
                     ar.decode_row(piece.reinforce_id, &ArmorReinforceRecord::sotfs_paramdef())
                 && let Ok(def) = ArmorReinforceRecord::from_param_row(&row)
+                && InventoryCatalog::player_armor(
+                    model,
+                    text.item_name(r.id + 10_000_000),
+                    localized,
+                )
             {
-                add(Gear::Armor((piece, def)), model, r.id);
+                add(Gear::Armor((decorate(piece, &d), def)), model, r.id);
             }
         }
-        let effects = archive.entry_bytes_by_path("SpEffectRing.emevd").ok();
+
         let rings = table("Ring")?;
         for r in &rings.table().rows {
             if r.id >= 40_000_000
                 && let Ok(row) = rings.decode_row(r.id, &RingParamRecord::sotfs_paramdef())
                 && let Ok(piece) = RingParamRecord::from_param_row(&row)
             {
-                let effect = effects
-                    .as_deref()
-                    .and_then(|e| ds2_formats::ring_effect::modifiers(e, r.id))
-                    .unwrap_or_default();
-                add(
-                    Gear::Ring((
-                        piece,
-                        RingEffectModifiers {
-                            equip_load_bonus_ratio: effect.capacity.unwrap_or(1.) - 1.,
-                            hp_bonus_ratio: effect.hp.unwrap_or(1.) - 1.,
-                            stamina_bonus_ratio: effect.stamina.unwrap_or(1.) - 1.,
-                            stamina_regen_bonus_ratio: effect.recovery.unwrap_or(1.) - 1.,
-                            bonus_poise: effect.poise.unwrap_or_default(),
-                            ..Default::default()
-                        },
-                    )),
-                    0,
-                    r.id,
-                );
+                let effect = passive(&effects, r.id);
+                add(Gear::Ring((piece, effect)), 0, r.id);
             }
         }
         for items in &mut catalog.0 {
@@ -303,14 +323,9 @@ impl Kit {
         Ok(Self {
             loadout,
             armor: set(11160100)?,
-            ring: (
-                ring,
-                RingEffectModifiers {
-                    equip_load_bonus_ratio: multiplier - 1.,
-                    ..Default::default()
-                },
-            ),
+            ring: (ring, passive(&effects, ring.id)),
             catalog,
+            hidden_body: vec![],
             spare_parts: vec![],
             items: HashMap::new(),
             peaks: HashMap::new(),
@@ -412,6 +427,28 @@ impl LoadedPlayerAssets {
         }
         result
     }
+    pub(super) fn sync_body(&mut self) {
+        let visible = self.kit.loadout.bare_parts();
+        for (i, &(_, id, _)) in BASE_PARTS.iter().enumerate() {
+            if visible[i] {
+                if let Some(j) = self.kit.hidden_body.iter().position(|(key, _)| *key == id) {
+                    let (_, mesh) = self.kit.hidden_body.swap_remove(j);
+                    self.part_skins.push(
+                        self.rig
+                            .as_ref()
+                            .map(|r| PartSkin::new(&mesh.1, r))
+                            .unwrap_or_default(),
+                    );
+                    self.loaded_part_ids.push((mesh.0.clone(), id));
+                    self.parts.push(mesh);
+                }
+            } else if let Some(j) = self.loaded_part_ids.iter().position(|(_, key)| *key == id) {
+                self.kit.hidden_body.push((id, self.parts.remove(j)));
+                self.loaded_part_ids.remove(j);
+                self.part_skins.remove(j);
+            }
+        }
+    }
     pub(crate) fn swap_armor(&mut self) {
         let kit = &mut self.kit;
         std::mem::swap(&mut kit.loadout.armor, &mut kit.armor);
@@ -420,19 +457,21 @@ impl LoadedPlayerAssets {
             if (20_000_000..30_000_000).contains(&self.loaded_part_ids[i].1) {
                 let id = self.loaded_part_ids.remove(i).1;
                 kit.spare_parts.push((id, self.parts.remove(i)));
-                if self.rig.is_some() {
-                    self.part_skins.remove(i);
-                }
+                self.part_skins.remove(i);
             }
         }
         kit.spare_parts.reverse();
         for (id, mesh) in spare {
             self.loaded_part_ids.push((mesh.0.clone(), id));
-            if let Some(rig) = &self.rig {
-                self.part_skins.push(PartSkin::new(&mesh.1, rig));
-            }
+            self.part_skins.push(
+                self.rig
+                    .as_ref()
+                    .map(|r| PartSkin::new(&mesh.1, r))
+                    .unwrap_or_default(),
+            );
             self.parts.push(mesh);
         }
+        self.sync_body();
     }
     pub(crate) fn change_slot(
         &mut self,
@@ -531,17 +570,18 @@ impl LoadedPlayerAssets {
                     if self.loaded_part_ids[i].1 == old.id() {
                         self.loaded_part_ids.remove(i);
                         self.parts.remove(i);
-                        if self.rig.is_some() {
-                            self.part_skins.remove(i);
-                        }
+                        self.part_skins.remove(i);
                     }
                 }
             }
             if let Some(g) = gear {
                 for mesh in replacement {
-                    if let Some(rig) = &self.rig {
-                        self.part_skins.push(PartSkin::new(&mesh.1, rig));
-                    }
+                    self.part_skins.push(
+                        self.rig
+                            .as_ref()
+                            .map(|r| PartSkin::new(&mesh.1, r))
+                            .unwrap_or_default(),
+                    );
                     self.loaded_part_ids.push((mesh.0.clone(), g.id()));
                     self.parts.push(mesh);
                 }
@@ -565,6 +605,7 @@ impl LoadedPlayerAssets {
             !owners.is_empty()
         });
         self.kit.loadout = next;
+        self.sync_body();
         self.bind_gear();
         Ok(())
     }
@@ -623,6 +664,22 @@ impl LoadedPlayerAssets {
         }
     }
 
+    fn motion_clip(&self, code: u32) -> Option<String> {
+        if code == 0 {
+            return None;
+        }
+        let prefix = format!(
+            "a{:02}_{:02}_{:04}_",
+            code / 1_000_000,
+            code / 10000 % 100,
+            code % 10000
+        );
+        self.clips
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .min()
+            .cloned()
+    }
     pub(crate) fn bind_gear(&mut self) {
         let l = &self.kit.loadout;
         self.right_weapon = l.primary().and_then(|w| self.kit.mesh(w));
@@ -644,22 +701,7 @@ impl LoadedPlayerAssets {
             return;
         };
         use AttackKind::*;
-        let resolve = |code: u32| {
-            if code == 0 {
-                return None;
-            }
-            let prefix = format!(
-                "a{:02}_{:02}_{:04}_",
-                code / 1_000_000,
-                code / 10000 % 100,
-                code % 10000
-            );
-            self.clips
-                .keys()
-                .filter(|k| k.starts_with(&prefix))
-                .min()
-                .cloned()
-        };
+        let resolve = |code| self.motion_clip(code);
         let mut attacks = HashMap::new();
         let mut dual = HashMap::new();
         let mut left = HashMap::new();
@@ -1017,6 +1059,54 @@ fn retail_inventory_swaps() {
             }
         }
     }
+    // Verify complete motion banks without loading every weapon mesh.
+    let mut checked = 0;
+    let mut missing = 0;
+    for item in a.kit.catalog.items(0) {
+        let Gear::Hand(w) = item.gear else { continue };
+        if !(21..=37).contains(&(w.motions[0][0] / 1_000_000)) {
+            continue;
+        }
+        for (bank, stance) in [WeaponStance::OneHanded, WeaponStance::TwoHandedRight]
+            .into_iter()
+            .enumerate()
+        {
+            let mut clips = HashMap::new();
+            for (i, kind) in [
+                AttackKind::Light(0),
+                AttackKind::Light(1),
+                AttackKind::Heavy(0),
+                AttackKind::Heavy(1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let code = w.motions[bank][i];
+                if let Some(name) = a.motion_clip(code) {
+                    clips.insert(kind, name);
+                }
+            }
+            if clips.len() != 4 {
+                missing += 1;
+                continue;
+            }
+            let moves = a.fit_moveset(w, stance, &clips);
+            for kind in [AttackKind::Light(0), AttackKind::Heavy(0)] {
+                let step = moves.step(kind).unwrap();
+                assert!(
+                    step.combo_cancel_frame < step.duration_frames,
+                    "family {} {kind:?} {} / {}",
+                    w.motions[0][0] / 1_000_000,
+                    step.combo_cancel_frame,
+                    step.duration_frames
+                );
+            }
+            checked += 1;
+        }
+    }
+    println!("Motion banks checked {checked}, incomplete {missing}");
+    assert!(checked > 0);
+    assert_eq!(missing, 0);
     let before = a.kit.loadout.primary().unwrap();
     let proposed = a.kit.loadout.preview(0, a.kit.loadout.equipped(1));
     assert!(
@@ -1031,6 +1121,32 @@ fn retail_inventory_swaps() {
         assert!(a.kit.loadout.equipped(slot).is_none());
     }
     assert!(a.right_weapon.is_none() && a.shield.is_none());
+    for &(_, id, _) in &BASE_PARTS {
+        let j = a
+            .loaded_part_ids
+            .iter()
+            .position(|(_, key)| *key == id)
+            .unwrap();
+        if id <= 1003 {
+            for t in [0., 0.25, 0.5] {
+                let (_, pal, _) = a.evaluate_pose_mode(a.resolved_clips.idle.as_deref(), t, true);
+                for mesh in &a.parts[j].1.meshes {
+                    let mut min = 99f32;
+                    for v in &mesh.vertices {
+                        let (indices, weights) = mesh.resolve_vertex_skinning(v);
+                        let y = indices
+                            .into_iter()
+                            .zip(weights)
+                            .map(|(i, w)| pal[j][i as usize].transform_point3(v.position).y * w)
+                            .sum::<f32>();
+                        min = min.min(y);
+                    }
+                    assert!(min > 1.0, "face layer {id} min y {min}");
+                }
+            }
+        }
+    }
+
     for slot in [0, 3, 6, 7, 8, 9, 10] {
         let gear = a
             .kit

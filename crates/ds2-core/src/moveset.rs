@@ -213,6 +213,9 @@ impl MovesetSpec {
     /// Attack1L/H, Attack2L/H, Avoid, Move. Keep authored contact intact
     /// when a sampled weapon peak falls after a control event.
     pub fn bind_handoffs(&mut self, kind: AttackKind, id: i32, duration: u32) {
+        let Some(step) = self.step_mut(kind) else {
+            return;
+        };
         let mut frames = match id {
             228 => [42, 48, 28, 36, 46, 58],
             222 => [34, 40, 28, 36, 40, 52],
@@ -254,10 +257,16 @@ impl MovesetSpec {
             276 => [66, 68, 66, 68, 64, 76],
             312 => [68, 90, 63, 68, 68, 110],
             346 => [70, 70, 70, 70, 80, 82],
-            _ => [duration; 6],
-        };
-        let Some(step) = self.step_mut(kind) else {
-            return;
+            // Keep the fitted category window for unmeasured clips. Waiting
+            // until duration resets the combo index to zero before dispatch.
+            _ => [
+                step.combo_cancel_frame,
+                step.combo_cancel_frame,
+                step.combo_cancel_frame,
+                step.combo_cancel_frame,
+                duration,
+                duration,
+            ],
         };
         step.duration_frames = duration;
         for f in &mut frames {

@@ -55,6 +55,9 @@ fn group(slot: usize) -> usize {
     }
 }
 impl InventoryCatalog {
+    pub fn player_armor(model: u32, name: Option<&str>, localized: bool) -> bool {
+        !matches!(model, 1001 | 1002) && (!localized || name.is_some_and(|s| !s.trim().is_empty()))
+    }
     pub fn items(&self, slot: usize) -> &[InventoryItem] {
         &self.0[group(slot)]
     }
@@ -66,10 +69,119 @@ impl InventoryCatalog {
         items.get(index)
     }
 }
+pub struct SpEffectEvaluator;
+impl SpEffectEvaluator {
+    pub fn evaluate(l: &PlayerLoadout) -> RingEffectModifiers {
+        let mut out = RingEffectModifiers::default();
+        for e in l
+            .rings
+            .iter()
+            .flatten()
+            .map(|(_, e)| e)
+            .chain(l.armor.iter().flatten().map(|(a, _)| &a.effect))
+        {
+            for (v, b) in out.attributes.iter_mut().zip(e.attributes) {
+                *v += b;
+            }
+            for i in 0..5 {
+                out.attack[i] += e.attack[i];
+                out.attack_ratio[i] = (1. + out.attack_ratio[i]) * (1. + e.attack_ratio[i]) - 1.;
+            }
+            for (v, b) in out
+                .bonus_elemental_def
+                .iter_mut()
+                .zip(e.bonus_elemental_def)
+            {
+                *v += b;
+            }
+            out.physical_def += e.physical_def;
+            out.bonus_poise += e.bonus_poise;
+            out.hp_per_second += e.hp_per_second;
+            out.recovery_flat += e.recovery_flat;
+            out.stamina_regen_bonus_ratio += e.stamina_regen_bonus_ratio;
+            for (v, b) in [
+                (&mut out.hp_bonus_ratio, e.hp_bonus_ratio),
+                (&mut out.stamina_bonus_ratio, e.stamina_bonus_ratio),
+                (&mut out.equip_load_bonus_ratio, e.equip_load_bonus_ratio),
+            ] {
+                *v = (1. + *v) * (1. + b) - 1.;
+            }
+        }
+        out
+    }
+}
 impl PlayerLoadout {
+    /// Face, scalp, hair, torso, arms and legs, independent of inventory slots.
+    pub fn bare_parts(&self) -> [bool; 6] {
+        let head = self.armor[0].map(|(a, _)| a);
+        let face = head.is_none_or(|a| !a.hide_face);
+        let hair = head.is_none_or(|a| !a.hide_hair);
+        [
+            face,
+            face,
+            hair,
+            self.armor[1].is_none(),
+            self.armor[2].is_none(),
+            self.armor[3].is_none(),
+        ]
+    }
+    pub fn effects(&self) -> RingEffectModifiers {
+        SpEffectEvaluator::evaluate(self)
+    }
+    pub fn effective_attrs(&self) -> Attributes {
+        let mut a = self.attrs;
+        for (v, b) in [
+            &mut a.vigor,
+            &mut a.endurance,
+            &mut a.vitality,
+            &mut a.attunement,
+            &mut a.strength,
+            &mut a.dexterity,
+            &mut a.adaptability,
+            &mut a.intelligence,
+            &mut a.faith,
+        ]
+        .into_iter()
+        .zip(self.effects().attributes)
+        {
+            *v = v.saturating_add_signed(b).min(99);
+        }
+        a
+    }
+    pub fn rating(&self, w: EquippedWeapon, two: bool) -> AttackRatingBreakdown {
+        let mut r = w.rating(self.effective_attrs(), two);
+        let e = self.effects();
+        for (i, v) in [
+            &mut r.physical,
+            &mut r.magic,
+            &mut r.fire,
+            &mut r.lightning,
+            &mut r.dark,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *v = (*v * (1. + e.attack_ratio[i]) + e.attack[i]).max(0.);
+        }
+        r
+    }
+    pub fn packet(&self, w: EquippedWeapon, two: bool) -> crate::DamagePacket {
+        self.rating(w, two).to_damage_packet(
+            w.spec.physical_type,
+            w.spec.poise_damage,
+            w.spec.counter_strength,
+        )
+    }
+
     pub fn maxima(&self, base_hp: i32, base_stamina: f32) -> (i32, f32) {
         let (mut hp, mut stamina) = (base_hp as f32, base_stamina);
-        for (_, effect) in self.rings.iter().flatten() {
+        let a = self.effective_attrs();
+        hp += DerivedStats::compute_max_hp(&a) as f32
+            - DerivedStats::compute_max_hp(&self.attrs) as f32;
+        stamina += DerivedStats::compute_max_stamina(a.endurance) as f32
+            - DerivedStats::compute_max_stamina(self.attrs.endurance) as f32;
+        {
+            let effect = self.effects();
             hp *= 1. + effect.hp_bonus_ratio;
             stamina *= 1. + effect.stamina_bonus_ratio;
         }
@@ -109,8 +221,8 @@ impl PlayerLoadout {
     pub fn hand_ar(&self, left: bool) -> u32 {
         let hand = if left { self.left[0] } else { self.right[0] };
         hand.map_or(0, |w| {
-            w.rating(
-                self.attrs,
+            self.rating(
+                w,
                 self.two_handed() && left == (self.stance() == WeaponStance::TwoHandedLeft),
             )
             .total_display()
@@ -121,6 +233,12 @@ impl PlayerLoadout {
 pub enum MenuMode {
     #[default]
     Closed,
+    TopBar,
+    Inventory,
+    PlayerStatus,
+    Messages,
+    Options,
+    System,
     SlotSelect,
     ItemPicker,
 }
@@ -133,7 +251,9 @@ pub enum MenuInput {
     Remove,
 }
 #[derive(Default, Debug)]
-pub struct EquipmentMenuState {
+pub struct PauseMenuState {
+    pub tab: usize,
+    pub category: usize,
     pub mode: MenuMode,
     pub slot: usize,
     pub cursor: usize,
@@ -147,7 +267,27 @@ pub fn stat_delta(old: f32, new: f32, lower_is_better: bool) -> f32 {
         new - old
     }
 }
-impl EquipmentMenuState {
+pub type EquipmentMenuState = PauseMenuState;
+impl PauseMenuState {
+    pub const TABS: [&'static str; 6] = [
+        "Equipment",
+        "Inventory",
+        "Player Status",
+        "Messages",
+        "Options",
+        "System",
+    ];
+    pub const GROUPS: [&'static str; 4] = ["Weapons", "Shields", "Armor", "Rings"];
+    pub fn browser<'a>(&self, c: &'a InventoryCatalog) -> Vec<&'a InventoryItem> {
+        c.0.iter()
+            .flatten()
+            .filter(|i| match i.gear {
+                Gear::Hand(w) => self.category == usize::from(w.class == WeaponClass::Shield),
+                Gear::Armor(_) => self.category == 2,
+                Gear::Ring(_) => self.category == 3,
+            })
+            .collect()
+    }
     pub fn capture_gameplay(&self, input: &mut crate::LocomotionInput) {
         if self.captures() {
             *input = crate::LocomotionInput {
@@ -170,9 +310,44 @@ impl EquipmentMenuState {
         use MenuMode::*;
         let items = c.items(self.slot);
         match (self.mode, key) {
-            (Closed, Toggle) => self.mode = SlotSelect,
+            (Closed, Toggle) => self.mode = TopBar,
             (Closed, _) => {}
-            (_, Toggle) | (SlotSelect, Back) => self.mode = Closed,
+            (_, Toggle) | (TopBar, Back) => self.mode = Closed,
+            (TopBar, Move(d)) => {
+                self.tab = (self.tab as i64 + d.signum() as i64).rem_euclid(6) as usize
+            }
+            (TopBar, Confirm) => {
+                self.cursor = 0;
+                self.mode = [
+                    SlotSelect,
+                    Inventory,
+                    PlayerStatus,
+                    Messages,
+                    Options,
+                    System,
+                ][self.tab];
+            }
+            (Inventory, Move(d)) => {
+                if d.unsigned_abs() == 1 {
+                    self.category = (self.category as i32 + d).rem_euclid(4) as usize;
+                    self.cursor = 0;
+                } else {
+                    let len = self.browser(c).len();
+                    let step = if d.unsigned_abs() == PAGE as u32 {
+                        d
+                    } else {
+                        d.signum()
+                    };
+                    self.cursor = self
+                        .cursor
+                        .saturating_add_signed(step as isize)
+                        .min(len.saturating_sub(1));
+                }
+            }
+            (SlotSelect | Inventory | PlayerStatus | Messages | Options | System, Back) => {
+                self.mode = TopBar
+            }
+            (TopBar | Inventory | PlayerStatus | Messages | Options | System, _) => {}
             (ItemPicker, Back) => self.mode = SlotSelect,
             (SlotSelect, Confirm) if !items.is_empty() => {
                 self.cursor = items
