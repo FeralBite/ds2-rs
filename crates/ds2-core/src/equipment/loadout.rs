@@ -14,11 +14,14 @@ pub enum WeaponClass {
     Knife,
     StraightSword,
     Greatsword,
+    /// Other retail motion families use generic timing until their clips are fitted.
+    Other(u32),
     Shield,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct EquippedWeapon {
+    pub id: u32,
     pub name: &'static str,
     pub model: u32,
     pub class: WeaponClass,
@@ -43,7 +46,7 @@ impl EquippedWeapon {
         // Action categories identify attacks, but do not contain frame events.
         let delay = match self.class {
             WeaponClass::Knife => 0,
-            WeaponClass::StraightSword => 4,
+            WeaponClass::StraightSword | WeaponClass::Other(_) => 4,
             WeaponClass::Greatsword => 10,
             WeaponClass::Shield => 6,
         } + index as u32 * 2;
@@ -96,6 +99,9 @@ pub struct PlayerLoadout {
     pub armor: [Option<ArmorPiece>; 4],
     pub rings: [Option<EquippedRing>; 4],
     stance: WeaponStance,
+    active: [usize; 2],
+    pub spell: Option<u32>,
+    pub quick_item: Option<u32>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GearChange {
@@ -167,7 +173,7 @@ impl PlayerLoadout {
             (WeaponStance::Powerstance, Greatsword) => 99,
             (WeaponStance::Powerstance, _) => 101,
             (_, Knife) => 94,
-            (_, StraightSword) => 92,
+            (_, StraightSword | Other(_)) => 92,
             (_, Greatsword) => 91,
             (_, Shield) if self.primary()?.model == 1010 => 86,
             (_, Shield) => 85,
@@ -239,7 +245,7 @@ impl PlayerLoadout {
             WeaponClass::Knife => (508, 12, 8, 42),
             WeaponClass::StraightSword => (505, 18, 6, 35),
             WeaponClass::Greatsword => (347, 30, 10, 39),
-            WeaponClass::Shield => return None,
+            WeaponClass::Shield | WeaponClass::Other(_) => return None,
         };
         Some(ShieldSpec {
             weapon_parry_clip: Some(clip),
@@ -280,6 +286,8 @@ impl PlayerLoadout {
         };
         r.class != WeaponClass::Shield
             && r.class == l.class
+            && (!matches!(r.class, WeaponClass::Other(_))
+                || (r.motions[2][0] != 0 && l.motions[2][0] != 0))
             && self.powerstance_shortfall() == (0, 0)
     }
     pub fn stance(&self) -> WeaponStance {
@@ -305,13 +313,36 @@ impl PlayerLoadout {
             target
         };
     }
+    // Combat always reads the front of each hand. Translate stable menu slot
+    // numbers to the rotated storage used by the stance and combat code.
+    pub fn active_slot(&self, left: bool) -> usize {
+        self.active[usize::from(left)]
+    }
+    pub(super) fn hand_slot(&mut self, slot: usize) -> &mut Option<EquippedWeapon> {
+        let i = (slot % 3 + 3 - self.active_slot(slot >= 3)) % 3;
+        if slot < 3 {
+            &mut self.right[i]
+        } else {
+            &mut self.left[i]
+        }
+    }
+    pub(super) fn settle_stance(&mut self) {
+        self.stance = self.stance();
+    }
     pub fn cycle(&mut self, left: bool) {
         let slots = if left {
             &mut self.left
         } else {
             &mut self.right
         };
-        slots.rotate_left(1);
+        let index = &mut self.active[usize::from(left)];
+        for _ in 0..3 {
+            slots.rotate_left(1);
+            *index = (*index + 1) % 3;
+            if slots[0].is_some() {
+                break;
+            }
+        }
         self.stance = self.stance();
     }
     pub fn primary(&self) -> Option<EquippedWeapon> {
@@ -397,6 +428,7 @@ mod tests {
     use WeaponStance::*;
     fn weapon(class: WeaponClass, stamina: f32) -> EquippedWeapon {
         EquippedWeapon {
+            id: 1,
             name: "test",
             model: 1,
             class,
@@ -423,6 +455,141 @@ mod tests {
                 counter_strength: 120,
                 weight: 3.,
             },
+        }
+    }
+
+    #[test]
+    fn all_slots_have_stable_indices_and_empty_hands_are_safe() {
+        let mut l = PlayerLoadout::default();
+        for slot in 0..14 {
+            let id = slot as u32 + 1;
+            let g = match slot {
+                0..6 => Gear::Hand(EquippedWeapon {
+                    id,
+                    ..weapon(WeaponClass::Knife, 12.)
+                }),
+                6..10 => Gear::Armor((
+                    ArmorParamRecord {
+                        id,
+                        armor_id: id,
+                        slot_category: (slot - 5) as u8,
+                        reinforce_id: 0,
+                        weight: 1.,
+                        durability: 1.,
+                        poise: 2.,
+                    },
+                    ArmorReinforceRecord {
+                        id,
+                        base_physical: [0.; 4],
+                        max_physical: [0.; 4],
+                        base_elemental: [0.; 4],
+                        max_elemental: [0.; 4],
+                        max_reinforce_level: 0,
+                    },
+                )),
+                _ => Gear::Ring((
+                    RingParamRecord {
+                        id,
+                        weight: 1.,
+                        durability: 1.,
+                        repair_cost: 0,
+                        item_discovery: 0,
+                    },
+                    Default::default(),
+                )),
+            };
+            l = l.preview(slot, Some(g));
+            assert_eq!(l.equipped(slot).unwrap().id(), g.id());
+        }
+        for left in [false, true] {
+            let i = if left { 3 } else { 0 };
+            l = l.preview(i + 1, None);
+            l.cycle(left);
+            assert_eq!(l.active_slot(left), 2);
+            assert_eq!(l.equipped(i).unwrap().id(), i as u32 + 1);
+            l.cycle(left);
+            assert_eq!(l.active_slot(left), 0);
+        }
+        for i in 0..14 {
+            l = l.preview(i, None);
+            assert!(l.equipped(i).is_none());
+        }
+        l.cycle(false);
+        l.cycle(true);
+        assert!(l.primary().is_none() && l.guard().is_none());
+        assert_eq!(l.defense_and_load().1.equipped_weight, 0.);
+    }
+    #[test]
+    fn menu_captures_and_previews_before_confirmation() {
+        let mut menu = EquipmentMenuState::default();
+        let l = PlayerLoadout::default();
+        let mut c = InventoryCatalog::default();
+        let mut w = weapon(WeaponClass::Greatsword, 30.);
+        w.spec.weight = 100.;
+        c.0[0].push(InventoryItem {
+            gear: Gear::Hand(w),
+            name: "test".into(),
+            description: String::new(),
+            model: 1,
+        });
+        assert!(!menu.captures());
+        menu.input(MenuInput::Toggle, &c, &l);
+        assert!(menu.captures());
+        let mut input = crate::LocomotionInput {
+            attack_pressed: true,
+            dodge_pressed: true,
+            block: true,
+            ..Default::default()
+        };
+        menu.capture_gameplay(&mut input);
+        assert!(!input.attack_pressed && !input.dodge_pressed && !input.block);
+        menu.input(MenuInput::Confirm, &c, &l);
+        assert_eq!(menu.mode, MenuMode::ItemPicker);
+        let preview = l.preview(menu.slot, Some(c.items(0)[0].gear));
+        assert!(
+            stat_delta(
+                l.hand_ar(false) as f32,
+                preview.hand_ar(false) as f32,
+                false
+            ) > 0.
+        );
+        assert!(
+            stat_delta(
+                l.defense_and_load().1.load_percent,
+                preview.defense_and_load().1.load_percent,
+                true
+            ) < 0.
+        );
+        assert_ne!(
+            preview.defense_and_load().1.roll_tier,
+            l.defense_and_load().1.roll_tier
+        );
+        assert!(l.primary().is_none());
+        let changed = menu.input(MenuInput::Confirm, &c, &l).unwrap();
+        assert_eq!(menu.mode, MenuMode::SlotSelect);
+        assert!(changed.primary().is_some());
+        menu.input(MenuInput::Back, &c, &changed);
+        assert!(!menu.captures());
+    }
+    #[test]
+    fn hud_anchors_fit() {
+        for (w, h) in [(1920, 1080), (2520, 1080), (1024, 768)] {
+            let l = HudLayout::new(w, h);
+            for [x, y, width, height] in [
+                l.rect(14., 17., 392., 68.),
+                l.rect(23., l.height - 260., 220., 245.),
+                l.rect(l.width - 250., l.height - 72., 217., 42.),
+                l.rect((l.width - 1216.) / 2., (l.height - 642.) / 2., 1216., 642.),
+            ] {
+                assert!(
+                    x >= 0.
+                        && y >= 0.
+                        && width > 0.
+                        && height > 0.
+                        && x + width <= 1.
+                        && y + height <= 1.
+                );
+            }
         }
     }
     fn trigger(l: &PlayerLoadout, l2: bool) -> crate::PlayerCharacterController {

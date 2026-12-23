@@ -2,7 +2,7 @@
 
 use ds2_app::{
     DS2_GAME_DIR_ENV, load_map_scene, mount_vfs_with_mods, parse_cli_args,
-    render_headless_validation, resolve_game_dir, run_windowed_viewer_with_options,
+    render_headless_validation, resolve_game_dir, viewer::run_with_vfs,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -52,5 +52,5 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    run_windowed_viewer_with_options(scene, cli.t_pose)
+    run_with_vfs(scene, cli.t_pose, vfs)
 }

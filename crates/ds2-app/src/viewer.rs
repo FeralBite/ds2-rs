@@ -1,6 +1,10 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
 mod encounter;
+mod inventory;
+use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
+use ds2_vfs::VirtualFileSystem;
+
 use ds2_core::equipment::GearChange;
 use encounter::Encounter;
 use std::sync::Arc;
@@ -123,9 +127,24 @@ pub fn run_windowed_viewer(scene: LoadedMapScene) -> anyhow::Result<()> {
 
 /// Launches the windowed 60 FPS viewer for `scene` with optional `--t-pose` startup state.
 pub fn run_windowed_viewer_with_options(scene: LoadedMapScene, t_pose: bool) -> anyhow::Result<()> {
+    let vfs = if scene.player_assets.is_some() {
+        crate::mount_vfs_with_mods(&ds2_vfs::resolve_game_dir_from_env()?)?.0
+    } else {
+        VirtualFileSystem::new()
+    };
+    run_with_vfs(scene, t_pose, vfs)
+}
+
+/// Retain the same mod layers for menu and equipment requests throughout play.
+pub fn run_with_vfs(
+    scene: LoadedMapScene,
+    t_pose: bool,
+    vfs: VirtualFileSystem,
+) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = ViewerApp::new(scene, t_pose);
+    app.vfs = vfs;
     event_loop.run_app(&mut app)?;
     if let Some(err) = app.fatal_error {
         return Err(err);
@@ -134,6 +153,9 @@ pub fn run_windowed_viewer_with_options(scene: LoadedMapScene, t_pose: bool) -> 
 }
 
 struct ViewerApp {
+    vfs: VirtualFileSystem,
+    menu: EquipmentMenuState,
+    suppress_pad: bool,
     scene: LoadedMapScene,
     collision_world: CollisionWorld,
     window: Option<Arc<Window>>,
@@ -198,11 +220,14 @@ impl ViewerApp {
             player.clip_frames = assets.action_clip_frames();
             encounter.equip(assets, &mut player);
             println!(
-                "Third person: 1 Dagger/Longsword/Claymore, 2 Drangleic Shield/Dagger/Small Leather Shield, F6 Imported/Havel, F7 Royal Soldier's Ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
+                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 Havel/previous armor, F7 Royal Soldier's Ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
             );
         }
 
         Self {
+            vfs: VirtualFileSystem::new(),
+            menu: Default::default(),
+            suppress_pad: false,
             scene,
             collision_world,
             window: None,
@@ -306,19 +331,118 @@ impl ViewerApp {
             if let Some(renderer) = &self.renderer
                 && let Err(e) = self.upload_player(renderer, &mut scene)
             {
-                self.fatal_error = Some(e);
+                println!("[warn] failed to load model {e:#}");
             }
             self.gpu_scene = Some(scene);
         }
     }
 
+    fn menu_input(&mut self, input: MenuInput) {
+        let Some(a) = &mut self.scene.player_assets else {
+            return;
+        };
+        let next = self.menu.input(input, &a.kit.catalog, &a.kit.loadout);
+        self.input = Default::default();
+        self.space_held = false;
+        self.gamepad_east_held = false;
+        self.key_block = false;
+        self.pad_block = false;
+        self.stance_start = None;
+        self.queued = Default::default();
+        self.player.reset_buttons();
+        self.suppress_pad = true;
+        if let Some(next) = next {
+            if !ds2_core::defense::free(self.player.state_machine.state()) {
+                println!("Gear locked during action");
+                return;
+            }
+            if let Err(e) = a.change_slot(&self.vfs, self.menu.slot, next) {
+                println!("[warn] failed to load model {e:#}");
+                return;
+            }
+            self.encounter.equip(a, &mut self.player);
+            self.update_player_pose(Vec2::ZERO);
+            self.refresh_player_mesh();
+        }
+    }
+    fn menu_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
+        use KeyCode::*;
+        let open = self.menu.captures();
+        if !open && !matches!(code, Tab | Escape) {
+            return false;
+        }
+        if !pressed {
+            return true;
+        }
+        let columns = if self.menu.mode == MenuMode::ItemPicker {
+            6
+        } else {
+            7
+        };
+        let input = match code {
+            Tab => MenuInput::Toggle,
+            Escape if !open => MenuInput::Toggle,
+            Escape | Backspace => MenuInput::Back,
+            KeyW | ArrowUp => MenuInput::Move(-columns),
+            KeyS | ArrowDown => MenuInput::Move(columns),
+            KeyA | ArrowLeft => MenuInput::Move(-1),
+            KeyD | ArrowRight => MenuInput::Move(1),
+            KeyQ | PageUp => MenuInput::Move(-(PAGE as i32)),
+            KeyE | PageDown => MenuInput::Move(PAGE as i32),
+            Enter | NumpadEnter => MenuInput::Confirm,
+            KeyX | Delete => MenuInput::Remove,
+            _ => return true,
+        };
+        if !repeat || matches!(input, MenuInput::Move(_)) {
+            self.menu_input(input);
+        }
+        true
+    }
     fn poll_gamepad(&mut self) {
         let Some(gilrs) = &mut self.gilrs else {
             return;
         };
         let mut toggle = false;
         let mut stance = None;
+        let mut events = vec![];
         while let Some(event) = gilrs.next_event() {
+            events.push(event);
+        }
+        for event in events {
+            if let EventType::ButtonPressed(button, _) = event.event {
+                let key = match button {
+                    Button::Start => Some(KeyCode::Tab),
+                    Button::East => Some(KeyCode::Backspace),
+                    Button::South => Some(KeyCode::Enter),
+                    Button::West => Some(KeyCode::Delete),
+                    Button::LeftTrigger => Some(KeyCode::PageUp),
+                    Button::RightTrigger => Some(KeyCode::PageDown),
+                    Button::DPadUp => Some(KeyCode::ArrowUp),
+                    Button::DPadDown => Some(KeyCode::ArrowDown),
+                    Button::DPadLeft => Some(KeyCode::ArrowLeft),
+                    Button::DPadRight => Some(KeyCode::ArrowRight),
+                    _ => None,
+                };
+                if let Some(key) = key
+                    && self.menu_key(key, true, false)
+                {
+                    continue;
+                }
+                if button == Button::DPadLeft || button == Button::DPadRight {
+                    self.gear(
+                        if button == Button::DPadLeft {
+                            KeyCode::Digit2
+                        } else {
+                            KeyCode::Digit1
+                        },
+                        false,
+                    );
+                }
+            }
+            if self.menu.captures() {
+                continue;
+            }
+
             if let EventType::ButtonReleased(Button::North, _) = event.event
                 && let Some(start) = self.stance_start.take()
             {
@@ -340,6 +464,18 @@ impl ViewerApp {
             }
         }
 
+        if self.menu.captures() {
+            return;
+        }
+        let Some(gilrs) = &self.gilrs else { return };
+        if self.suppress_pad {
+            self.suppress_pad = gilrs
+                .gamepads()
+                .any(|(_, g)| g.is_pressed(Button::East) || g.is_pressed(Button::LeftTrigger));
+            if self.suppress_pad {
+                return;
+            }
+        }
         let mut move_x = 0.0f32;
         let mut move_y = 0.0f32;
         let mut look_x = 0.0f32;
@@ -623,12 +759,14 @@ impl ViewerApp {
                         assets.item_transform(socket, true, &wb),
                     )
                 });
-            self.weapon = right_sock.map(|socket| {
-                compose_attached_weapon_matrix(
-                    self.player.world_matrix(),
-                    assets.item_transform(socket, false, &wb),
-                )
-            });
+            self.weapon = right_sock
+                .filter(|_| assets.right_weapon.is_some())
+                .map(|socket| {
+                    compose_attached_weapon_matrix(
+                        self.player.world_matrix(),
+                        assets.item_transform(socket, false, &wb),
+                    )
+                });
         }
     }
 
@@ -700,6 +838,7 @@ impl ViewerApp {
             dodge_down: self.space_held || self.gamepad_east_held,
             ..std::mem::take(&mut self.queued)
         };
+        self.menu.capture_gameplay(&mut input);
         let rising = input.block && !self.last_block;
         self.last_block = input.block;
         if let Some(a) = &self.scene.player_assets {
@@ -852,6 +991,13 @@ impl ViewerApp {
 
         self.poll_gamepad();
         match self.camera_mode {
+            CameraMode::FreeCam if self.menu.captures() => {
+                self.sim_accumulator = (self.sim_accumulator + dt.min(0.1)).min(0.25);
+                while self.sim_accumulator >= FIXED_DT_60HZ {
+                    self.tick(Vec2::ZERO);
+                    self.sim_accumulator -= FIXED_DT_60HZ;
+                }
+            }
             CameraMode::FreeCam => {
                 self.camera.update(&self.input, dt);
             }
@@ -898,7 +1044,9 @@ impl ViewerApp {
         let (Some(renderer), Some(gpu_scene)) = (&mut self.renderer, &mut self.gpu_scene) else {
             return;
         };
-        if self.camera_mode == CameraMode::ThirdPerson && !self.palettes.is_empty() {
+        if (self.camera_mode == CameraMode::ThirdPerson || self.menu.captures())
+            && !self.palettes.is_empty()
+        {
             let palettes: Vec<_> = self.palettes.iter().map(Vec::as_slice).collect();
             gpu_scene.update_actor(
                 0,
@@ -919,8 +1067,18 @@ impl ViewerApp {
             CameraMode::ThirdPerson => self.third_person_camera.uniform(aspect),
         };
         let mut hud = ds2_render::pipeline::Hud::default();
-        if self.show_hud {
-            self.encounter.hud(&mut hud, &self.player);
+        if let Some(a) = &self.scene.player_assets {
+            inventory::draw(
+                renderer,
+                gpu_scene,
+                &mut hud,
+                &self.vfs,
+                a,
+                &self.menu,
+                &self.player,
+                &self.encounter,
+                self.show_hud,
+            );
         }
         gpu_scene.set_hud(renderer, &hud);
         self.encounter.draw(gpu_scene, renderer, &cam_uniform);
@@ -1007,7 +1165,7 @@ impl ApplicationHandler for ViewerApp {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (Tab=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (on), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, Esc=release/exit)"
+            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (on), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
         );
 
         self.window = Some(window);
@@ -1034,6 +1192,8 @@ impl ApplicationHandler for ViewerApp {
                     renderer.resize(new_size.width, new_size.height);
                 }
             }
+            WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. }
+                if self.menu.captures() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
@@ -1068,6 +1228,9 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    if self.menu_key(code, pressed, event.repeat) {
+                        return;
+                    }
                     match code {
                         KeyCode::KeyX
                         | KeyCode::Digit1
@@ -1145,12 +1308,12 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::ControlLeft | KeyCode::KeyQ => self.input.down = pressed,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => self.input.sprint = pressed,
-                        KeyCode::Tab
+                        KeyCode::KeyC
                             if pressed && !event.repeat && self.encounter.lock.0.is_some() =>
                         {
                             self.select(1)
                         }
-                        KeyCode::Tab if pressed && !event.repeat => {
+                        KeyCode::KeyC if pressed && !event.repeat => {
                             self.player.reset_buttons();
                             self.key_block = false;
                             self.queued = LocomotionInput::default();
@@ -1161,7 +1324,7 @@ impl ApplicationHandler for ViewerApp {
                             };
                             info!(mode = ?self.camera_mode, "toggled camera mode");
                         }
-                        KeyCode::Escape if pressed => {
+                        KeyCode::F10 if pressed => {
                             if self.cursor_grabbed {
                                 self.set_cursor_grab(false);
                             } else {
@@ -1186,6 +1349,7 @@ impl ApplicationHandler for ViewerApp {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && !self.menu.captures()
             && (self.cursor_grabbed || self.right_mouse_held)
         {
             self.input.mouse_delta.0 += dx as f32;

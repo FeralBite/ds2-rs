@@ -898,6 +898,10 @@ impl RingParamRecord {
 /// Stat modifiers contributed by an equipped ring (equip-load multiplier, stamina regen, poise, elemental DEF).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct RingEffectModifiers {
+    #[serde(default)]
+    pub hp_bonus_ratio: f32,
+    #[serde(default)]
+    pub stamina_bonus_ratio: f32,
     pub equip_load_bonus_ratio: f32,
     pub stamina_regen_bonus_ratio: f32,
     pub bonus_poise: f32,
@@ -1036,3 +1040,6 @@ pub fn aggregate_armor_and_rings(
 
 mod loadout;
 pub use loadout::*;
+
+mod inventory;
+pub use inventory::*;
