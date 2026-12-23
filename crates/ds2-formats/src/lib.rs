@@ -26,6 +26,7 @@ pub mod param;
 pub mod paramdef;
 pub mod regulation;
 pub mod ring_effect;
+pub mod timeact;
 pub mod tpf;
 
 pub use bnd4::{Bnd4Archive, Bxf4Archive};

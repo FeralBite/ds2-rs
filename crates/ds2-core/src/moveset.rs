@@ -13,6 +13,8 @@ pub enum AttackKind {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AttackStepSpec {
+    #[serde(skip)]
+    pub clip: Option<i32>,
     /// Authored contact end (60 Hz ticks), start speed and recovery speed.
     #[serde(default)]
     playback: Option<(u32, f32, f32)>,
@@ -112,6 +114,7 @@ impl MovesetSpec {
 
     fn one_handed(light_frames: u32, heavy_frames: u32, dash_frames: u32) -> Self {
         let light = AttackStepSpec {
+            clip: None,
             playback: None,
             stamina_cost: crate::DEFAULT_ATTACK_STAMINA_COST,
             duration_frames: light_frames,
@@ -126,6 +129,7 @@ impl MovesetSpec {
             fallback_distance: 0.62,
         };
         let heavy = AttackStepSpec {
+            clip: None,
             playback: None,
             stamina_cost: 36.,
             duration_frames: heavy_frames,
@@ -197,7 +201,7 @@ impl MovesetSpec {
         step.move_cancel_frame = step.move_cancel_frame.max(end + 10).min(duration);
     }
 
-    fn step_mut(&mut self, kind: AttackKind) -> Option<&mut AttackStepSpec> {
+    pub fn step_mut(&mut self, kind: AttackKind) -> Option<&mut AttackStepSpec> {
         use AttackKind::*;
         match kind {
             Light(i) => self.r1_chain.get_mut(i),

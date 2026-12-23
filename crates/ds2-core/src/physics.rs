@@ -734,7 +734,9 @@ pub struct PlayerCharacterController {
     pub tuning: LocomotionTuning,
     pub attack_instance_id: u64,
     pub attack_kind: AttackKind,
-    attack_step: AttackStepSpec,
+    pub(crate) attack_step: AttackStepSpec,
+    pub timelines: crate::timeact::Timelines,
+    pub shield_clip: i32,
     pub jump_phase: JumpPhase,
     pub phase_frame: u32,
     pub pivot_frame: u32,
@@ -754,6 +756,8 @@ impl PlayerCharacterController {
         Self {
             tuning: LocomotionTuning::default(),
             attack_instance_id: 0,
+            timelines: Default::default(),
+            shield_clip: 505,
             attack_kind: AttackKind::Light(0),
             attack_step: moveset.r1_chain[0],
             moveset,
@@ -837,6 +841,51 @@ impl PlayerCharacterController {
         }
     }
 
+    fn bind_controls(&mut self) {
+        use crate::timeact::CancelKind::*;
+        let state = self.state_machine.state();
+        let Some(sample) = self.timeact_sample(state) else {
+            return;
+        };
+        let a = sample.timeline;
+        if a.cancels.is_empty() {
+            return;
+        }
+        let release = |kind| {
+            let Some(time) = a.release(kind) else {
+                return u32::MAX;
+            };
+            let mut lo = 0;
+            let mut hi = match state {
+                ActionState::Parry {
+                    startup,
+                    active,
+                    recovery,
+                    ..
+                } => startup + active + recovery,
+                _ => state.default_cancel_start_frame().unwrap_or_default(),
+            };
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let sec = match state {
+                    ActionState::Attack { .. } => self.attack_seconds(mid),
+                    ActionState::Parry { weapon_clip, .. } => {
+                        crate::timeact::parry_seconds(weapon_clip.unwrap_or(self.shield_clip), mid)
+                    }
+                    _ => mid as f32 / 60.,
+                };
+                if sec < time { lo = mid + 1 } else { hi = mid }
+            }
+            lo
+        };
+        let combo = (0..4).map(|i| release(Combo(i))).min().unwrap();
+        self.state_machine.set_windows(CancelFrames {
+            combo,
+            dodge: release(Roll),
+            movement: release(Move),
+        });
+    }
+
     /// Requests a roll honoring equip-load [`RollTier`], stamina, and cancel windows.
     pub fn try_roll(&mut self, world_dir: Vec3) -> Result<(), StateTransitionError> {
         let (total_frames, cancel_frame) = match self.equip_load.roll_tier {
@@ -876,6 +925,7 @@ impl PlayerCharacterController {
             dodge: cancel_frame,
             movement: total_frames,
         });
+        self.bind_controls();
         self.action_direction = if world_dir.length_squared() > 1e-4 {
             world_dir.normalize()
         } else {
@@ -919,6 +969,7 @@ impl PlayerCharacterController {
             dodge: spec.dodge,
             movement: spec.frames,
         });
+        self.bind_controls();
         let (sy, cy) = self.facing_yaw.sin_cos();
         self.action_direction = Vec3::new(-sy, 0.0, -cy);
         Ok(())
@@ -930,6 +981,16 @@ impl PlayerCharacterController {
 
     /// Right and left swept volumes for the interval just integrated.
     pub fn active_hands(&self) -> [bool; 2] {
+        if matches!(self.playback_state, ActionState::Attack { .. })
+            && let Some(sample) = self.timeact_sample(self.playback_state)
+        {
+            let mut hands = [false; 2];
+            for hit in sample.hits() {
+                let (hand, _slot) = hit.hand_slot(self.left_attack, self.dual_attack);
+                hands[hand] = true;
+            }
+            return hands;
+        }
         if CharacterStateMachine::for_playback(self.playback_state).is_attack_active() {
             [!self.left_attack, self.left_attack || self.dual_attack]
         } else {
@@ -948,7 +1009,11 @@ impl PlayerCharacterController {
         let heavy = command != Command::Light;
         use AttackKind::*;
         // CancelControl_Attack1H/2H ends later than the light follow-up.
-        if heavy
+        let live = self
+            .timeact_sample(self.state_machine.state())
+            .filter(|s| !s.timeline.cancels.is_empty());
+        if live.is_none()
+            && heavy
             && let ActionState::Roll { frame, .. } = self.state_machine.state()
             && frame
                 < if self.equip_load.roll_tier == RollTier::Fast {
@@ -964,9 +1029,14 @@ impl PlayerCharacterController {
         let same_hand = self.dual_attack == dual && self.left_attack == left;
         // Mirrored attacks exchange the source clip's Attack1 and Attack2 tracks.
         let secondary = (dual || left) ^ self.left_attack;
-        if let ActionState::Attack { frame, .. } = self.state_machine.state()
+        let index = usize::from(heavy) + 2 * usize::from(secondary);
+        if let Some(sample) = live {
+            if !sample.allows(crate::timeact::CancelKind::Combo(index)) {
+                return Err(StateTransitionError::ActionLocked);
+            }
+        } else if let ActionState::Attack { frame, .. } = self.state_machine.state()
             && let Some(handoffs) = self.attack_step.attack_handoffs
-            && frame < handoffs[usize::from(heavy) + 2 * usize::from(secondary)]
+            && frame < handoffs[index]
         {
             return Err(StateTransitionError::ActionLocked);
         }
@@ -1004,6 +1074,7 @@ impl PlayerCharacterController {
         } else {
             self.clip_frames.attack
         } {
+            step.clip = None;
             step.duration_frames = total;
             step.attack_handoffs = None;
             step.recovery_start = None;
@@ -1040,6 +1111,7 @@ impl PlayerCharacterController {
         self.heavy_attack = heavy;
         self.dual_attack = dual;
         self.left_attack = left;
+        self.bind_controls();
         Ok(())
     }
 
@@ -1144,10 +1216,25 @@ impl PlayerCharacterController {
                 Command::Parry => {
                     if self.grounded
                         && !self.exhausted
-                        && self.parry_spec.is_some_and(|shield| {
+                        && self.parry_spec.is_some_and(|mut shield| {
+                            let clip = shield.weapon_parry_clip.unwrap_or(self.shield_clip);
+                            if let Some(w) =
+                                self.timelines.get(&clip).and_then(|a| a.parries.first())
+                            {
+                                let total = shield.startup + shield.active + shield.recovery;
+                                let at = |t| {
+                                    (0..total)
+                                        .find(|&f| crate::timeact::parry_seconds(clip, f) >= t)
+                                        .unwrap_or(total)
+                                };
+                                shield.startup = at(w.start);
+                                shield.active = at(w.end) - shield.startup;
+                                shield.recovery = total - at(w.end);
+                            }
                             shield.parry(&mut self.state_machine, &mut self.stamina)
                         })
                     {
+                        self.bind_controls();
                         self.start_regen_delay();
                     }
                     Ok(())
@@ -1156,6 +1243,16 @@ impl PlayerCharacterController {
             if result != Err(StateTransitionError::ActionLocked) {
                 self.state_machine.clear_buffer();
             }
+        }
+        // Guard has its own release track, independent of movement or dodge.
+        if input.block
+            && self.grounded
+            && self.state_machine.pending().is_none()
+            && self
+                .timeact_sample(self.state_machine.state())
+                .is_some_and(|s| s.allows(crate::timeact::CancelKind::Guard))
+        {
+            self.state_machine = CharacterStateMachine::for_playback(ActionState::Locomotion);
         }
         if stick_mag > 0.
             && matches!(
@@ -2641,6 +2738,57 @@ mod tests {
                     );
                     assert_eq!(player.gait == LocomotionGait::Attack, frame == start);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn timeact_handoff_and_fallback() {
+        use crate::timeact::*;
+        let (world, player) = flat_jump_world();
+        let clip = player.equip_load.roll_tier.clip_id().unwrap();
+        for live in [false, true] {
+            let mut p = player.clone();
+            if live {
+                p.timelines = std::sync::Arc::new(
+                    [(
+                        clip,
+                        ActionTimeline {
+                            duration: 1.,
+                            iframes: vec![Window {
+                                start: 0.1,
+                                end: 0.2,
+                            }],
+                            cancels: vec![CancelWindow {
+                                kind: CancelKind::Roll,
+                                time: Window {
+                                    start: 0.25,
+                                    end: 1.,
+                                },
+                            }],
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                );
+            }
+            p.try_roll(Vec3::Z).unwrap();
+            for frame in 0..=15 {
+                p.step_frame(
+                    &world,
+                    &LocomotionInput {
+                        roll_pressed: frame == 10,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    p.playback_state.current_frame(),
+                    if live && frame == 15 { 0 } else { frame }
+                );
+                assert_eq!(
+                    p.combat_snapshot().is_invulnerable(),
+                    !live || (6..12).contains(&frame)
+                );
             }
         }
     }

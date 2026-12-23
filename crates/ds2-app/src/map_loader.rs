@@ -172,6 +172,7 @@ impl LoadedMapScene {
 /// Loaded player master skeleton, armor parts, right-hand weapon, Morpheme rig, and `.nsa` clips.
 #[derive(Debug, Clone)]
 pub struct LoadedPlayerAssets {
+    pub timelines: ds2_core::timeact::Timelines,
     pub(crate) kit: gear::Kit,
     pub skeleton: Flver2,
     pub rig: Option<MorphemeRig>,
@@ -606,6 +607,35 @@ impl LoadedPlayerAssets {
     }
 }
 
+fn load_timelines(
+    vfs: &VirtualFileSystem,
+    path: &str,
+    bundle: &MorphemeBundle,
+    raw: &[u8],
+) -> ds2_core::timeact::Timelines {
+    if std::env::var("DS2_TIMEACT").as_deref() != Ok("1") {
+        return Default::default();
+    }
+    let load = || -> anyhow::Result<_> {
+        let bytes = vfs.read_decompressed(&VfsPath::parse(path)?)?;
+        let bank = ds2_formats::timeact::TimeActBank::parse(&bytes)?;
+        let tracks = ds2_formats::timeact::clip_tracks(bundle, raw);
+        let actions = ds2_core::timeact::compile_bank(&bank, &tracks);
+        info!(
+            path,
+            timelines = bank.timelines.len(),
+            clips = actions.len(),
+            events = actions.values().map(|a| a.mapped()).sum::<usize>(),
+            "loaded TimeAct"
+        );
+        Ok(actions)
+    };
+    load().unwrap_or_else(|error| {
+        warn!(path,%error,"using fallback timings");
+        Default::default()
+    })
+}
+
 /// Loads the player character skeleton (`c0001.bnd`), optional armor/weapon parts, and Morpheme
 /// animation clips (`morpheme4/chr/c0001.anibnd.dcx`) from `vfs`.
 pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlayerAssets> {
@@ -765,6 +795,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let mut rig = None;
     let mut anim_to_rig = None;
     let mut clips = HashMap::new();
+    let mut timelines = Default::default();
     let mut clips_by_id = HashMap::new();
     if let Ok(vp) = VfsPath::parse(PLAYER_ANIBND)
         && let Ok(bytes) = vfs.read_decompressed(&vp)
@@ -782,6 +813,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
                 && let Ok(bundle) = MorphemeBundle::parse_simple_bundle(&raw)
             {
+                timelines = load_timelines(vfs, "timeact/chr/c000100_pl.tae", &bundle, &raw);
                 if let Some(first_rig) = bundle.rigs.first() {
                     info!(
                         nmb = entry_name,
@@ -835,6 +867,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         })
         .collect();
     let mut assets = LoadedPlayerAssets {
+        timelines,
         skeleton_slots,
         part_skins,
         skeleton,

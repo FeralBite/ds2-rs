@@ -12,6 +12,7 @@ pub use moveset::{AttackKind, AttackStepSpec, MovesetSpec};
 pub mod physics;
 pub mod state_machine;
 pub mod stats;
+pub mod timeact;
 
 pub use combat::{
     Combatant, DamagePacket, DefenseProfile, HitOutcome, PLAYER_INNATE_ELEMENTAL_DEF,

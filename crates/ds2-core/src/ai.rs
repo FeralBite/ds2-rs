@@ -24,6 +24,20 @@ pub struct AiBehaviorSpec {
     pub damage: f32,
     pub poise_damage: f32,
 }
+impl AiBehaviorSpec {
+    /// The Majula skeleton's attack has one continuous parryable sweep.
+    pub fn bind_timeact(&mut self, action: &crate::timeact::ActionTimeline) {
+        if let [hit] = action.hits.as_slice() {
+            let (start, end) = hit.time.ticks();
+            let total = (action.duration * 60.).round() as u32;
+            if start < end && end <= total {
+                self.startup = start;
+                self.active = end - start;
+                self.recovery = total - end;
+            }
+        }
+    }
+}
 impl Default for AiBehaviorSpec {
     fn default() -> Self {
         Self {
