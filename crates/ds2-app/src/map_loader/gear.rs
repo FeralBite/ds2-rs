@@ -407,6 +407,9 @@ impl LoadedPlayerAssets {
                 result.fit_clip(kind, self.clips[name].duration_frames_60hz(), peak);
             }
             let id = self.clips[name].clip_id.unwrap_or(-1);
+            if let Some(step) = result.step_mut(kind) {
+                step.clip = self.clips[name].clip_id;
+            }
             result.bind_handoffs(kind, id, self.clips[name].duration_frames_60hz());
             if w.class != WeaponClass::Shield {
                 let bank = match stance {
@@ -998,6 +1001,30 @@ fn retail_kit() {
         for (kind, id) in roles.into_iter().zip(banks[1]).take(4) {
             assert_eq!(a.resolved_clips.left[&kind], a.clips_by_id[&id]);
             let step = left.step(kind).unwrap();
+            if let Some(action) = a.timelines.get(&id) {
+                println!(
+                    "clip {id} -> {} fallback {}..{} live {:?} dual {:?}",
+                    action.id,
+                    step.startup,
+                    step.startup + step.active,
+                    action
+                        .hits
+                        .iter()
+                        .map(|h| {
+                            let at = |t| {
+                                (0..step.duration_frames)
+                                    .find(|&f| step.seconds(f) >= t)
+                                    .unwrap_or(step.duration_frames)
+                            };
+                            (at(h.time.start), at(h.time.end))
+                        })
+                        .collect::<Vec<_>>(),
+                    a.kit.loadout.primary().unwrap().motions[2][..4]
+                        .iter()
+                        .map(|&code| a.motion_clip(code).and_then(|key| a.clips[&key].clip_id))
+                        .collect::<Vec<_>>()
+                );
+            }
             let expected = match id {
                 389 => Some((77, 36)),
                 407 => Some((86, 36)),

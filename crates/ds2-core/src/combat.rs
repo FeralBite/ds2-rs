@@ -145,6 +145,8 @@ pub struct Combatant {
     pub stamina_regen_per_sec: f32,
     pub poise: f32,
     pub hyper_armor_active: bool,
+    #[serde(skip)]
+    pub timeact_poise: Option<f32>,
     pub defense: DefenseProfile,
     pub fsm: CharacterStateMachine,
 }
@@ -159,6 +161,7 @@ impl Combatant {
             stamina_regen_per_sec: crate::stats::BASE_STAMINA_REGEN_PER_SEC,
             poise: defense.max_poise,
             hyper_armor_active: false,
+            timeact_poise: None,
             defense,
             fsm: CharacterStateMachine::new(),
         }
@@ -270,7 +273,9 @@ pub(crate) fn resolve_absorbed(
     if target.hp == 0 {
         let _ = target.fsm.transition(ActionState::Dead);
     } else {
-        let hyper_mult = if target.hyper_armor_active && target.fsm.is_attack_active() {
+        let hyper_mult = if let Some(mult) = target.timeact_poise {
+            mult
+        } else if target.hyper_armor_active && target.fsm.is_attack_active() {
             0.5
         } else {
             1.0

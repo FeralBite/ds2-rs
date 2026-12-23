@@ -488,6 +488,13 @@ impl Encounter {
         });
         player.left_moveset = assets.left_moveset();
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
+        player.timelines = assets.timelines.clone();
+        player.shield_clip =
+            if l.guard_clips().is_some_and(|c| c.0 == 973) && player.timelines.contains_key(&506) {
+                506
+            } else {
+                505
+            };
         player.parry_spec = l.parry_spec();
         self.shield = l.guard().unwrap_or_default();
         self.packets = [
@@ -541,6 +548,9 @@ impl Encounter {
             };
             let foot = origin - Vec3::Y * distance;
             let mut enemy = Enemy::new(index + 1, foot, world);
+            if let Some(action) = assets.timelines.get(&105) {
+                enemy.ai.spec.bind_timeact(action);
+            }
             enemy.pose(assets);
             result.enemies.push(enemy);
         }
@@ -614,7 +624,11 @@ impl Encounter {
             frame, weapon_clip, ..
         } = state
         {
-            if weapon_clip.is_none() && frame >= 50 {
+            if weapon_clip.is_none()
+                && player.timeact_sample(state).map_or(frame >= 50, |s| {
+                    s.allows(ds2_core::timeact::CancelKind::Combo(0))
+                })
+            {
                 input.attack_pressed |= std::mem::take(&mut self.riposte_requested);
             } else if input.attack_pressed
                 && self.enemies.iter().any(|e| e.ai.state == AiState::Parried)
@@ -730,7 +744,10 @@ impl Encounter {
         self.active = weapons[0].zip(self.blade).map(sweep);
         self.second = weapons[1].zip(self.offhand).map(sweep);
         self.player.tick_frame();
-        self.player.fsm = ds2_core::CharacterStateMachine::for_playback(player.playback_state);
+        self.player.fsm = player.combat_snapshot();
+        self.player.timeact_poise = player
+            .timeact_sample(player.playback_state)
+            .and_then(|s| s.poise);
         self.player.stamina = player.stamina;
         let foot = player.foot_position();
         // Keep the actual contact capsule visible on the first execution tick.
@@ -1307,12 +1324,33 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         app.tick(Vec2::ZERO);
     }
     app.key_block = true;
-    let mut swept = false;
+    let mut hands = [false; 2];
+    let mut together = false;
     for _ in 0..40 {
         app.tick(Vec2::ZERO);
-        swept |= app.encounter.active.is_some() && app.encounter.second.is_some();
+        let sweeps = [
+            app.encounter.active.is_some(),
+            app.encounter.second.is_some(),
+        ];
+        together |= sweeps == [true, true];
+        for i in 0..2 {
+            hands[i] |= sweeps[i]
+        }
+        if app.player.timelines.contains_key(&417) {
+            let time = app
+                .player
+                .attack_seconds(app.player.playback_state.current_frame());
+            assert_eq!(
+                sweeps,
+                [
+                    (28. / 60. ..36. / 60.).contains(&time),
+                    (16. / 60. ..22. / 60.).contains(&time)
+                ]
+            );
+        }
     }
-    assert!(swept && app.player.dual_attack);
+    assert!(app.player.dual_attack && hands == [true, true]);
+    assert_eq!(together, !app.player.timelines.contains_key(&417));
     let renderer = app.renderer.as_ref().unwrap();
     crate::render_headless_frame(renderer, app.gpu_scene.as_ref().unwrap(), &camera, 640, 360);
     renderer
@@ -1614,7 +1652,11 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         );
         assert_eq!(
             app.encounter.reach.unwrap().active,
-            (12..20).contains(&frame)
+            if app.player.timelines.contains_key(&508) {
+                (10..21).contains(&frame)
+            } else {
+                (12..20).contains(&frame)
+            }
         );
         while app.encounter.hitstop > 0 {
             app.tick(Vec2::ZERO);

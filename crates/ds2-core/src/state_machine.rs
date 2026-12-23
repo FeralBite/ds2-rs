@@ -148,6 +148,11 @@ pub struct CharacterStateMachine {
     #[serde(default)]
     windows: Option<CancelFrames>,
     cancel_start_override: Option<u32>,
+    /// Frame-local overrides for a sampled combat snapshot.
+    #[serde(skip)]
+    pub(crate) sampled_invulnerable: Option<bool>,
+    #[serde(skip)]
+    pub(crate) sampled_attack: Option<bool>,
 }
 
 impl Default for CharacterStateMachine {
@@ -164,6 +169,8 @@ impl CharacterStateMachine {
             pending: None,
             windows: None,
             cancel_start_override: None,
+            sampled_invulnerable: None,
+            sampled_attack: None,
         }
     }
 
@@ -224,6 +231,8 @@ impl CharacterStateMachine {
         if !forced && !self.can_enter(next) {
             return Err(StateTransitionError::ActionLocked);
         }
+        self.sampled_invulnerable = None;
+        self.sampled_attack = None;
         self.state = next;
         self.windows = None;
         self.cancel_start_override = if forced { None } else { cancel_start_override };
@@ -277,6 +286,8 @@ impl CharacterStateMachine {
 
     /// Advances the current timed action by one 60 FPS frame.
     pub fn tick_frame(&mut self) {
+        self.sampled_invulnerable = None;
+        self.sampled_attack = None;
         self.pending = self
             .pending
             .and_then(|(cmd, left)| (left > 1).then(|| (cmd, left - 1)));
@@ -408,6 +419,9 @@ impl CharacterStateMachine {
 
     /// Returns `true` when the character currently has roll or backstep invulnerability frames.
     pub fn is_invulnerable(&self) -> bool {
+        if let Some(active) = self.sampled_invulnerable {
+            return active;
+        }
         match self.state {
             ActionState::Critical { frame, iframes, .. }
             | ActionState::Roll { frame, iframes, .. } => frame < iframes,
@@ -423,6 +437,9 @@ impl CharacterStateMachine {
 
     /// Returns `true` when an attack hitbox window is currently active.
     pub fn is_attack_active(&self) -> bool {
+        if let Some(active) = self.sampled_attack {
+            return active;
+        }
         matches!(
             self.state,
             ActionState::Attack {

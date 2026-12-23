@@ -4,6 +4,7 @@ use glam::Vec3;
 /// Immutable skeleton resources shared by all c1000 instances.
 #[derive(Debug, Clone)]
 pub struct EnemyAssets {
+    pub timelines: ds2_core::timeact::Timelines,
     pub mesh: Flver2,
     pub textures: HashMap<String, DdsImage>,
     pub run: NsaAnimationClip,
@@ -52,8 +53,9 @@ impl EnemyAssets {
         }
         let animations = read("morpheme4/chr/c1000.anibnd.dcx")?;
         let binder = Bnd4Archive::parse(&animations)?;
-        let bundle =
-            MorphemeBundle::parse_simple_bundle(&binder.entry_bytes_by_path("c1000.nmb")?)?;
+        let raw = binder.entry_bytes_by_path("c1000.nmb")?;
+        let bundle = MorphemeBundle::parse_simple_bundle(&raw)?;
+        let timelines = load_timelines(vfs, "timeact/chr/c100000_pl.tae", &bundle, &raw);
         let channels = full_channel_map(&bundle)
             .context("missing c1000 channel map")?
             .to_vec();
@@ -88,6 +90,7 @@ impl EnemyAssets {
             Ok(clip.with_clip_id(id))
         };
         Ok(Self {
+            timelines,
             run: clip(92, "0010_Jog_")?,
             walk: clip(93, "0010_Walk_")?,
             attack: clip(105, "Attack_10_")?,

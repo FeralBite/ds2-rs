@@ -610,25 +610,63 @@ pub(super) fn draw(
                 BLUE
             },
         );
-        let clip = assets
-            .clips
-            .get(
-                assets
-                    .resolved_clips
-                    .attacks
-                    .get(&p.attack_kind)
-                    .map_or("", String::as_str),
+        use ds2_core::timeact::CancelKind::*;
+        let state = p.playback_state;
+        let clip = p.action_clip(state);
+        let sample = p.timeact_sample(state);
+        let mut flags = String::new();
+        if p.active_hands().contains(&true) {
+            flags.push_str(" [HIT]")
+        }
+        if p.combat_snapshot().is_invulnerable() {
+            flags.push_str(" [IFRAME]")
+        }
+        if state.is_parry_active() {
+            flags.push_str(" [PARRY]")
+        }
+        let total = clip
+            .and_then(|id| assets.clips_by_id.get(&id))
+            .and_then(|name| assets.clips.get(name))
+            .map_or(0, |c| c.duration_frames_60hz());
+        let (source, frame) = if let Some(s) = sample {
+            if s.poise.is_some() {
+                flags.push_str(" [POISE]")
+            }
+            let mut allowed = vec![];
+            if (0..4).any(|i| s.allows(Combo(i))) {
+                allowed.push("COMBO")
+            }
+            for (kind, label) in [(Roll, "ROLL"), (Guard, "GUARD"), (Move, "MOVE")] {
+                if s.allows(kind) {
+                    allowed.push(label)
+                }
+            }
+            if !allowed.is_empty() {
+                flags.push_str(&format!(" [CANCEL:{}]", allowed.join("/")))
+            }
+            (
+                format!("TAE {}", s.timeline.id),
+                (s.now * 60.).round() as u32,
             )
-            .and_then(|c| c.clip_id);
+        } else {
+            ("FALLBACK".into(), state.current_frame())
+        };
+        let id = clip.map_or_else(|| "-".into(), |id| id.to_string());
+        ui.text(
+            34.,
+            114.,
+            1.6,
+            &format!("Clip {id} {source} f{frame:02}/{total:02}{flags}"),
+            PAPER,
+        );
         ui.text(
             34.,
             94.,
             1.7,
             &format!(
-                "Regen {:.2}/s   Load {:.1}%   Attack clip {:?}",
+                "Regen {:.2}/s   Load {:.1}%",
                 p.recovery_rate(enc.blocking),
-                p.equip_load.load_percent,
-                clip
+                p.equip_load.load_percent
             ),
             PAPER,
         );
