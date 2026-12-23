@@ -80,6 +80,7 @@ impl Kit {
             let model = w.req_i32("Weapon Model ID")?.try_into()?;
             let category = w.req_i32("Action Category ID")?.try_into()?;
             let actions = row(&actions, category, 55 * 4)?;
+            let weapon_type = w.req_i32("Weapon Type ID")?.try_into()?;
             let mut speeds = [[[1.; 2]; 7]; 3];
             let mut motions = [[0; 7]; 3];
             // The first two banks have ten actions each. Dual attacks
@@ -93,6 +94,18 @@ impl Kit {
             .enumerate()
             {
                 for (slot, i) in indices.into_iter().enumerate() {
+                    // Greatshield light slots point at guards. For explicit attacks
+                    // select the bash chain and the two-hand strike (slot 50),
+                    // keeping each motion paired with its own playback rates.
+                    let i = if (460..=466).contains(&weapon_type) {
+                        match bank {
+                            0 => [2, 3, 2, 3, 2, 2, 2][slot],
+                            1 => [50, 13, 12, 13, 50, 50, 50][slot],
+                            _ => i,
+                        }
+                    } else {
+                        i
+                    };
                     let event = u32::from_le_bytes(actions[4 * i..4 * i + 4].try_into()?);
                     let Ok(data) = row(&motion, event, 16) else {
                         continue;
@@ -101,8 +114,7 @@ impl Kit {
                     speeds[bank][slot] = [number(data, 8)?, number(data, 12)?];
                 }
             }
-            let class =
-                WeaponClass::from_motion(w.req_i32("Weapon Type ID")?.try_into()?, motions[0][0]);
+            let class = WeaponClass::from_motion(weapon_type, motions[0][0]);
             let rid = record.reinforce_id.try_into()?;
             let reinforce = WeaponReinforceRecord::from_param_row(
                 &reinforcements.decode_row(rid, &WeaponReinforceRecord::sotfs_paramdef())?,
@@ -312,7 +324,7 @@ impl Kit {
         }
         let shields = catalog.0[0]
             .iter()
-            .filter(|i| matches!(i.gear,Gear::Hand(w) if w.class==WeaponClass::Shield))
+            .filter(|i| matches!(i.gear,Gear::Hand(w) if w.class.is_shield()))
             .count();
         println!(
             "Inventory: {} weapons, {shields} shields, {} armor, {} rings",
@@ -340,7 +352,7 @@ impl Kit {
             .chain(&self.loadout.left)
             .flatten()
         {
-            let shield = w.class == WeaponClass::Shield;
+            let shield = w.class.is_shield();
             let (dir, prefix) = if shield {
                 ("shield", "sd")
             } else {
@@ -365,9 +377,7 @@ impl Kit {
         Ok(())
     }
     pub(super) fn mesh(&self, w: EquippedWeapon) -> Option<Mesh> {
-        self.items
-            .get(&(w.class == WeaponClass::Shield, w.model))
-            .cloned()
+        self.items.get(&(w.class.is_shield(), w.model)).cloned()
     }
 }
 
@@ -420,7 +430,7 @@ impl LoadedPlayerAssets {
                 let slot = match kind {
                     AttackKind::Light(i) => i,
                     AttackKind::Heavy(i) => 2 + i,
-                    AttackKind::ShieldBash => unreachable!("shield-only action"),
+                    AttackKind::ShieldBash => 2,
                     AttackKind::RunningAttack => 4,
                     AttackKind::RollingAttack => 5,
                     AttackKind::BackstepAttack => 6,
@@ -488,7 +498,7 @@ impl LoadedPlayerAssets {
             && slot < 10
         {
             let (dir, prefix) = match item.gear {
-                Gear::Hand(w) if w.class == WeaponClass::Shield => ("shield", "sd"),
+                Gear::Hand(w) if w.class.is_shield() => ("shield", "sd"),
                 Gear::Hand(_) => ("weapon", "wp"),
                 _ => [("head", "hd"), ("body", "bd"), ("arm", "am"), ("leg", "lg")][slot - 6],
             };
@@ -551,9 +561,7 @@ impl LoadedPlayerAssets {
                     main.1.meshes.extend(extra.meshes);
                     main.1.materials.extend(extra.materials);
                 }
-                self.kit
-                    .items
-                    .insert((w.class == WeaponClass::Shield, w.model), main);
+                self.kit.items.insert((w.class.is_shield(), w.model), main);
             }
             for (stem, dds) in textures {
                 if !self.textures.contains_key(&stem)
@@ -595,7 +603,7 @@ impl LoadedPlayerAssets {
                 .iter()
                 .chain(&next.left)
                 .flatten()
-                .any(|w| (w.class == WeaponClass::Shield, w.model) == *key)
+                .any(|w| (w.class.is_shield(), w.model) == *key)
         });
         self.kit.dynamic_textures.retain(|stem, owners| {
             owners.retain(|id| {
@@ -631,17 +639,24 @@ impl LoadedPlayerAssets {
         } else {
             (l.primary(), self.weapon_grip)
         };
-        if w.is_some_and(|item| item.class == WeaponClass::Shield) {
-            let elbow = if left {
-                self.skeleton
+        if w.is_some_and(|item| item.class.is_shield()) {
+            if !left {
+                let elbow = self
+                    .skeleton
                     .bones
                     .iter()
-                    .position(|b| b.name == "L_Forearm")
+                    .position(|b| b.name == "R_Forearm")
                     .and_then(|i| bones.get(i))
-                    .map(|m| m.w_axis.truncate())
-            } else {
-                None
-            };
+                    .map(|m| m.w_axis.truncate());
+                return right_shield_transform(socket, grip, elbow, l.two_handed());
+            }
+            let elbow = self
+                .skeleton
+                .bones
+                .iter()
+                .position(|b| b.name == "L_Forearm")
+                .and_then(|i| bones.get(i))
+                .map(|m| m.w_axis.truncate());
             shield_transform(socket, grip, elbow, l.two_handed())
         } else {
             socket * grip
@@ -716,6 +731,7 @@ impl LoadedPlayerAssets {
             }
             if i < 4
                 && let Some(w) = l.left_melee()
+                && (w.class != WeaponClass::Greatshield || i >= 2)
                 && let Some(key) = resolve(w.motions[0][i])
             {
                 left.insert(kind, key);
@@ -727,7 +743,11 @@ impl LoadedPlayerAssets {
                 dual.insert(kind, key);
             }
         }
-        if l.two_handed() && primary.class == WeaponClass::Shield {
+        if l.two_handed() && primary.class == WeaponClass::Greatshield {
+            if let Some(name) = resolve(primary.motions[1][2]) {
+                attacks.insert(ShieldBash, name);
+            }
+        } else if l.two_handed() && primary.class == WeaponClass::Shield {
             // Slot 51 uses the fist strike for Small Leather and the shield slam for Drangleic.
             let id = if primary.model == 1010 { 310 } else { 312 };
             if let Some(name) = self.clips_by_id.get(&id) {
@@ -1193,7 +1213,7 @@ fn retail_inventory_swaps() {
             .rev()
             .find(|i| {
                 let compatible = match i.gear {
-                    Gear::Hand(w) => (w.class == WeaponClass::Shield) == (slot == 3),
+                    Gear::Hand(w) => (w.class.is_shield()) == (slot == 3),
                     _ => true,
                 };
                 compatible && !i.name.starts_with("PARAM ")
@@ -1208,4 +1228,148 @@ fn retail_inventory_swaps() {
     assert_eq!(a.parts.len(), a.evaluate_t_pose().1.len());
     a.swap_armor();
     assert_eq!(a.kit.loadout.armor[1].unwrap().0.id, 11160101);
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and DS2_REGULATION_AES_KEY"]
+fn retail_shield_guard_and_bash() {
+    use AttackKind::*;
+    use glam::Vec3;
+    let mut vfs = VirtualFileSystem::new();
+    vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env().unwrap())
+        .unwrap();
+    let mut a = load_player_assets(&vfs).unwrap();
+    for name in [
+        "Small Leather Shield",
+        "Drangleic Shield",
+        "Tower Shield",
+        "Twin Dragon Greatshield",
+        "Havel's Greatshield",
+    ] {
+        let gear = a
+            .kit
+            .catalog
+            .items(0)
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .gear;
+        let Gear::Hand(w) = gear else { panic!() };
+
+        let great = w.class == WeaponClass::Greatshield;
+        assert_eq!(
+            great,
+            !matches!(name, "Small Leather Shield" | "Drangleic Shield")
+        );
+        for slot in [0, 3] {
+            a.change_slot(&vfs, slot, a.kit.loadout.preview(slot, Some(gear)))
+                .unwrap();
+        }
+        for both in [false, true] {
+            if both {
+                a.kit.loadout.toggle(false);
+                a.bind_gear();
+            }
+            let l = &a.kit.loadout;
+            assert_eq!(l.two_handed(), both);
+            if great {
+                let moves = a.moveset(l.stance());
+                let (raise, recoil) = l.guard_clips().unwrap();
+                let guard_id = if both { 46_340_010 } else { 46_320_010 };
+                assert_eq!(a.timelines[&raise].id, guard_id);
+                assert_eq!(a.timelines[&recoil].id, guard_id + 10);
+                let expected = if both {
+                    [
+                        (Light(0), 291),
+                        (Light(1), 152),
+                        (Heavy(0), 311),
+                        (Heavy(1), 152),
+                        (ShieldBash, 311),
+                    ]
+                } else {
+                    [
+                        (Light(0), 391),
+                        (Light(1), 231),
+                        (Heavy(0), 391),
+                        (Heavy(1), 231),
+                        (RunningAttack, 391),
+                    ]
+                };
+                for (kind, id) in expected {
+                    assert_eq!(moves.step(kind).unwrap().clip, Some(id));
+                    let t = &a.timelines[&id];
+                    let motion = match kind {
+                        Light(i) => i,
+                        Heavy(i) => 2 + i,
+                        RunningAttack => 4,
+                        ShieldBash => 2,
+                        _ => unreachable!(),
+                    };
+                    let bank = usize::from(both);
+                    assert_eq!(t.id, w.motions[bank][motion]);
+                    assert!(!t.hits.is_empty() && !t.cancels.is_empty());
+                    for (window, rate) in t.speed_windows.iter().zip(w.speeds[bank][motion]) {
+                        if let Some(interval) = window {
+                            let mid = (interval.start + interval.end) * 0.5;
+                            assert!((moves.step(kind).unwrap().speed(mid) - rate).abs() < 1e-5);
+                        }
+                    }
+                }
+                if !both {
+                    assert_eq!(
+                        a.left_moveset().unwrap().step(Heavy(0)).unwrap().clip,
+                        Some(391)
+                    );
+                }
+                assert!(l.parry_spec().is_none());
+            }
+            let rig = a.rig.as_ref().unwrap();
+            let inv = rig.inverse_bind().unwrap();
+            for gait in [5, 47, 46, 43, 70, 72, 71, 69, 55, 58, 57, 54] {
+                for t in [0., 0.2, 0.4, 0.6] {
+                    let mut pose = a.sample_pose(Some(&a.clips_by_id[&gait]), t, true);
+                    if let Some(id) = l.stance_clip() {
+                        ds2_core::animation::upper_body(
+                            rig,
+                            &mut pose,
+                            a.sample_pose(Some(&a.clips_by_id[&id]), 0.33, false),
+                            1.,
+                        );
+                    }
+                    ds2_core::animation::guard_body(
+                        rig,
+                        &mut pose,
+                        a.sample_pose(a.guard_clip(), 20. / 60., false),
+                        1.,
+                        both,
+                    );
+                    let world = rig.world(&pose).unwrap();
+                    for n in ["Spine1", "Head"] {
+                        let i = rig.bone_names.iter().position(|b| b == n).unwrap();
+                        assert!((world[i] * inv[i]).z_axis.z > 0.99999);
+                    }
+                    let (bones, _, socket) = a.skin_pose(&pose);
+                    let socket = socket.unwrap();
+                    let plate = a.item_transform(socket, false, &bones);
+                    assert!(plate.y_axis.y > 0.999);
+                    assert!(
+                        (plate * a.weapon_grip.inverse())
+                            .w_axis
+                            .abs_diff_eq(socket.w_axis, 1e-5)
+                    );
+                    if both {
+                        assert!(plate.z_axis.z > 0.99);
+                    } else {
+                        let left = a.skeleton.socket_world_matrix(21, &bones).unwrap();
+                        assert!(a.item_transform(left, true, &bones).z_axis.z > 0.85);
+                        assert!(
+                            plate.transform_vector3(Vec3::NEG_Z).x < -0.5,
+                            "{name} gait {gait} {t} {plate:?}"
+                        );
+                    }
+                }
+            }
+        }
+        a.kit.loadout.toggle(false);
+    }
 }

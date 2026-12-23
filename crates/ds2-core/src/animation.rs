@@ -73,3 +73,93 @@ fn guard_rebases_spine_and_keeps_head_and_arm_counter_rotation() {
         );
     }
 }
+
+/// Guard clips contain absolute, turned torso poses. Keep the gait below
+/// Spine, face forward in bind space, and reparent the participating arms
+/// without rotating their authored model-space directions with the chest.
+pub fn guard_body(
+    rig: &MorphemeRig,
+    base: &mut [LocalPose],
+    mut layer: Vec<LocalPose>,
+    weight: f32,
+    both: bool,
+) {
+    let (Some(rest), Some(gait), Some(guard)) = (
+        rig.world(&rig.bind_locals),
+        rig.world(base),
+        rig.world(&layer),
+    ) else {
+        upper_body(rig, base, layer, weight);
+        return;
+    };
+    for (i, name) in rig.bone_names.iter().enumerate() {
+        let Ok(parent) = usize::try_from(rig.parent_indices[i]) else {
+            continue;
+        };
+        let (parent_world, target) = match name.as_str() {
+            "Spine" => (gait[parent], rest[i]),
+            "Spine1" | "Neck" | "Head" => (rest[parent], rest[i]),
+            "R_Clavicle" if !both => (rest[parent], gait[i]),
+            "L_Clavicle" | "R_Clavicle" => (rest[parent], guard[i]),
+            _ => continue,
+        };
+        layer[i].rotation = Quat::from_mat4(&(parent_world.inverse() * target)).normalize();
+        layer[i].translation = base[i].translation;
+    }
+    let right = rig.bone_names.iter().position(|n| n == "R_Clavicle");
+    for (i, local) in base.iter_mut().enumerate() {
+        let mut j = i;
+        while let Ok(parent) = usize::try_from(rig.parent_indices[j]) {
+            if !both && Some(parent) == right {
+                break;
+            }
+            if rig.bone_names[j] == "Spine" {
+                *local = local.blend(layer[i], weight);
+                break;
+            }
+            j = parent;
+        }
+    }
+}
+
+#[test]
+fn guard_faces_forward_over_idle_walk_and_strafe() {
+    use glam::Vec3;
+    let mut rig = MorphemeRig::from_bone_names(
+        [
+            "Pelvis",
+            "Spine",
+            "Spine1",
+            "Neck",
+            "Head",
+            "R_Clavicle",
+            "R_UpperArm",
+            "L_Clavicle",
+            "L_UpperArm",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    rig.parent_indices = vec![-1, 0, 1, 2, 3, 2, 5, 2, 7];
+    rig.bind_locals = vec![LocalPose::at(Vec3::ZERO); 9];
+    rig.bind_locals[1].rotation = Quat::from_rotation_y(std::f32::consts::PI);
+    for yaw in [0., 0.45, -0.7] {
+        for both in [false, true] {
+            let mut base = rig.bind_locals.clone();
+            base[0].rotation = Quat::from_rotation_y(yaw);
+            let gait = rig.world(&base).unwrap();
+            let mut layer = rig.bind_locals.clone();
+            layer[2].rotation = Quat::from_rotation_y(1.74);
+            layer[4].rotation = Quat::from_rotation_x(0.5);
+            let guard = rig.world(&layer).unwrap();
+            guard_body(&rig, &mut base, layer, 1., both);
+            let world = rig.world(&base).unwrap();
+            for i in [2, 4] {
+                let f = (world[i] * rig.inverse_bind().unwrap()[i]).transform_vector3(Vec3::Z);
+                assert!(f.dot(Vec3::Z) > 0.99999);
+            }
+            assert!(world[6].abs_diff_eq(if both { guard[6] } else { gait[6] }, 1e-5));
+            assert!(world[8].abs_diff_eq(guard[8], 1e-5));
+        }
+    }
+}

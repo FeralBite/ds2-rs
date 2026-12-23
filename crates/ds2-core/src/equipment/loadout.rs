@@ -17,6 +17,7 @@ pub enum WeaponClass {
     /// Other retail motion families use generic timing until their clips are fitted.
     Other(u32),
     Shield,
+    Greatshield,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -35,8 +36,12 @@ pub struct EquippedWeapon {
     pub motions: [[u32; 7]; 3],
 }
 impl WeaponClass {
+    pub fn is_shield(self) -> bool {
+        matches!(self, Self::Shield | Self::Greatshield)
+    }
     pub fn from_motion(weapon_type: u32, motion: u32) -> Self {
         match (weapon_type, motion / 1_000_000) {
+            (460..=466, 46) => Self::Greatshield,
             (410..=466 | 580, _) => Self::Shield,
             (_, 21) => Self::Knife,
             (_, 29) => Self::StraightSword,
@@ -62,6 +67,7 @@ impl EquippedWeapon {
             WeaponClass::Other(24 | 25 | 27 | 28 | 30 | 33 | 34 | 35) => 6,
             WeaponClass::StraightSword | WeaponClass::Other(_) => 4,
             WeaponClass::Greatsword => 10,
+            WeaponClass::Greatshield => 10,
             WeaponClass::Shield => 6,
         } + index as u32 * 2;
         let mut moves = MovesetSpec::baseline();
@@ -82,7 +88,7 @@ impl EquippedWeapon {
         {
             tune(step, i);
         }
-        if self.class == WeaponClass::Shield && index == 1 {
+        if self.class.is_shield() && index == 1 {
             moves.shield_bash = Some(moves.r2_chain[0]);
         }
         tune(&mut moves.running_attack, 4);
@@ -189,6 +195,7 @@ impl PlayerLoadout {
             (_, Knife) => 94,
             (_, StraightSword | Other(_)) => 92,
             (_, Greatsword) => 91,
+            (_, Greatshield) => 27,
             (_, Shield) if self.primary()?.model == 1010 => 86,
             (_, Shield) => 85,
         })
@@ -219,7 +226,9 @@ impl PlayerLoadout {
     pub fn guard_clips(&self) -> Option<(i32, i32)> {
         self.guard()?;
         Some(if !self.two_handed() {
-            if self.left[0]?.model == 1010 {
+            if self.left[0]?.class == WeaponClass::Greatshield {
+                (971, 975)
+            } else if self.left[0]?.model == 1010 {
                 (973, 977)
             } else {
                 (972, 976)
@@ -227,6 +236,7 @@ impl PlayerLoadout {
         } else {
             let w = self.primary()?;
             match w.class {
+                WeaponClass::Greatshield => (951, 957),
                 WeaponClass::Shield if w.model == 1010 => (953, 959),
                 WeaponClass::Shield => (952, 958),
                 WeaponClass::Greatsword => (954, 961),
@@ -253,13 +263,13 @@ impl PlayerLoadout {
     pub fn parry_spec(&self) -> Option<ShieldSpec> {
         let guard = self.guard()?;
         if !self.two_handed() {
-            return Some(guard);
+            return (self.left[0]?.class != WeaponClass::Greatshield).then_some(guard);
         }
         let (clip, startup, active, recovery) = match self.primary()?.class {
             WeaponClass::Knife => (508, 12, 8, 42),
             WeaponClass::StraightSword => (505, 18, 6, 35),
             WeaponClass::Greatsword => (347, 30, 10, 39),
-            WeaponClass::Shield | WeaponClass::Other(_) => return None,
+            WeaponClass::Shield | WeaponClass::Greatshield | WeaponClass::Other(_) => return None,
         };
         Some(ShieldSpec {
             weapon_parry_clip: Some(clip),
@@ -276,6 +286,11 @@ impl PlayerLoadout {
         if self.two_handed() {
             if self.parry_spec().is_none() {
                 input.shield_bash_pressed = std::mem::take(&mut input.parry_pressed);
+            }
+        } else if self.left[0].is_some_and(|w| w.class == WeaponClass::Greatshield) {
+            if std::mem::take(&mut input.parry_pressed) {
+                input.left_pressed = true;
+                input.heavy_attack_pressed = true;
             }
         } else if self.guard().is_none() {
             input.dual_pressed =
@@ -298,7 +313,7 @@ impl PlayerLoadout {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
             return false;
         };
-        r.class != WeaponClass::Shield
+        !r.class.is_shield()
             && r.class == l.class
             && (!matches!(r.class, WeaponClass::Other(_))
                 || (r.motions[2][0] != 0 && l.motions[2][0] != 0))
@@ -377,7 +392,7 @@ impl PlayerLoadout {
             self.primary().map(|w| w.guard)
         } else {
             self.left[0]
-                .filter(|w| w.class == WeaponClass::Shield)
+                .filter(|w| w.class.is_shield())
                 .map(|w| w.guard)
         }
     }
@@ -398,6 +413,27 @@ impl PlayerLoadout {
         let rings: Vec<_> = self.rings.iter().flatten().map(|(a, r)| (a, r)).collect();
         aggregate_armor_and_rings(&self.effective_attrs(), weight, &armor, &rings)
     }
+}
+
+/// Dummy 20's +Z points inward in the right-hand gait. Keep the plate
+/// vertical on the outer (-X) side, rotating it clear of the forearm.
+/// Two-hand poses already use the frontal basis shared by both hands.
+pub fn right_shield_transform(
+    socket: glam::Mat4,
+    inverse_handle: glam::Mat4,
+    elbow: Option<glam::Vec3>,
+    both: bool,
+) -> glam::Mat4 {
+    use glam::Vec3;
+    if both {
+        return shield_transform(socket, inverse_handle, None, true);
+    }
+    let mut frame = socket;
+    // Wrist roll during lock-on can point the palm almost straight back.
+    // Start from the lateral normal and use the elbow for clearance.
+    frame.z_axis = Vec3::NEG_X.extend(0.);
+    let horizontal = elbow.map(|e| e.with_y(socket.w_axis.y));
+    shield_transform(frame, inverse_handle, horizontal, false)
 }
 
 /// Both shield meshes have a -Z face and a +Y crest. Dummy 1's axes
@@ -815,6 +851,57 @@ mod tests {
         );
         l.cycle_test_vitality();
         assert_eq!(l.attrs.vitality, 22);
+    }
+
+    #[test]
+    fn greatshield_guards_and_bashes_from_either_hand() {
+        use crate::AttackKind;
+        for ty in [460, 461, 465, 466] {
+            let class = WeaponClass::from_motion(ty, 46_320_010);
+            assert_eq!(class, WeaponClass::Greatshield);
+            let mut l = PlayerLoadout::default();
+            l.left[0] = Some(weapon(class, 10.));
+            l.right[0] = Some(weapon(class, 10.));
+            assert!(!l.eligible());
+            assert_eq!(l.guard_clips(), Some((971, 975)));
+            assert!(l.parry_spec().is_none());
+            let p = trigger(&l, true);
+            assert!(p.left_attack);
+            assert_eq!(p.attack_kind, AttackKind::Heavy(0));
+            for hold in [false, true] {
+                l.toggle(hold);
+                assert_eq!(l.stance_clip(), Some(27));
+                assert_eq!(l.guard_clips(), Some((951, 957)));
+                assert!(l.parry_spec().is_none());
+                assert_eq!(trigger(&l, true).attack_kind, AttackKind::ShieldBash);
+                l.toggle(false);
+            }
+        }
+    }
+
+    #[test]
+    fn right_plate_faces_out_and_keeps_crest_upright() {
+        use glam::{Mat4, Vec3};
+        let socket = Mat4::from_translation(Vec3::NEG_X * 0.3)
+            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)
+            * Mat4::from_rotation_z(1.1);
+        for (ty, motion, sign) in [
+            (410, 44_320_010, -1.),
+            (430, 45_320_010, -1.),
+            (460, 46_320_010, 1.),
+        ] {
+            assert!(WeaponClass::from_motion(ty, motion).is_shield());
+            let handle = Mat4::from_translation(Vec3::Y * 0.03)
+                * Mat4::from_rotation_x(0.17)
+                * Mat4::from_rotation_z(sign * std::f32::consts::FRAC_PI_2);
+            for both in [false, true] {
+                let plate = right_shield_transform(socket, handle.inverse(), Some(Vec3::Y), both);
+                assert!((plate * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
+                assert!(plate.y_axis.truncate().abs_diff_eq(Vec3::Y, 1e-5));
+                let face = if both { Vec3::NEG_Z } else { Vec3::NEG_X };
+                assert!(plate.transform_vector3(Vec3::NEG_Z).abs_diff_eq(face, 1e-5));
+            }
+        }
     }
 
     #[test]

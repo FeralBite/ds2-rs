@@ -704,6 +704,7 @@ impl ViewerApp {
                     }
                     self.blender.guard_layer(
                         self.encounter.blocking,
+                        loadout.two_handed(),
                         free && loadout.guard().is_some(),
                         rig,
                         &mut target,

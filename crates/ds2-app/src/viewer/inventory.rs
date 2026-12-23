@@ -394,7 +394,7 @@ impl Canvas<'_> {
         let (e, b) = after.defense_and_load();
         let (str_req, dex) = gear.requirements();
         let cat = match gear {
-            Gear::Hand(w) if w.class == ds2_core::equipment::WeaponClass::Shield => "Shield",
+            Gear::Hand(w) if w.class.is_shield() => "Shield",
             Gear::Hand(_) => "Weapon",
             Gear::Armor(_) => LABELS[m.slot],
             Gear::Ring(_) => "Ring",
