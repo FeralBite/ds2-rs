@@ -74,6 +74,7 @@ impl PoseBlender {
     pub(crate) fn guard_layer(
         &mut self,
         held: bool,
+        both: bool,
         locomotion: bool,
         rig: &ds2_formats::MorphemeRig,
         base: &mut [LocalPose],
@@ -90,7 +91,7 @@ impl PoseBlender {
         }
         self.guard_frame = Some(frame);
         let weight = (frame as f32 / 5.).min(1.);
-        ds2_core::animation::upper_body(rig, base, sample(frame as f32 / 60.), weight);
+        ds2_core::animation::guard_body(rig, base, sample(frame as f32 / 60.), weight, both);
     }
 
     /// A one-shot can restart during its cancel window with the same clip key.
@@ -246,7 +247,7 @@ fn guard_reverses_without_replacing_gait() {
     rig.parent_indices = vec![-1, 0, -1, 0];
     for tick in 0..=42 {
         let mut pose = [LocalPose::at(Vec3::ZERO); 4];
-        b.guard_layer(tick < 22, true, &rig, &mut pose, |t| {
+        b.guard_layer(tick < 22, false, true, &rig, &mut pose, |t| {
             vec![LocalPose::at(Vec3::X * t); 4]
         });
         assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));
@@ -275,7 +276,7 @@ fn two_hand_stance_and_guard_preserve_the_gait() {
     for tick in 0..44 {
         let mut pose = [LocalPose::at(Vec3::ZERO); 4];
         ds2_core::animation::upper_body(&rig, &mut pose, vec![LocalPose::at(Vec3::X); 4], 1.);
-        blender.guard_layer(tick < 22, true, &rig, &mut pose, |_| {
+        blender.guard_layer(tick < 22, false, true, &rig, &mut pose, |_| {
             vec![LocalPose::at(Vec3::Y); 4]
         });
         assert_eq!(pose[0], pose[1]);

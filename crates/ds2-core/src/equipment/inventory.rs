@@ -282,7 +282,7 @@ impl PauseMenuState {
         c.0.iter()
             .flatten()
             .filter(|i| match i.gear {
-                Gear::Hand(w) => self.category == usize::from(w.class == WeaponClass::Shield),
+                Gear::Hand(w) => self.category == usize::from(w.class.is_shield()),
                 Gear::Armor(_) => self.category == 2,
                 Gear::Ring(_) => self.category == 3,
             })
