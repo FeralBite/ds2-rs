@@ -493,11 +493,11 @@ impl Encounter {
         self.packets = [
             w.map_or_else(
                 || ds2_core::DamagePacket::simple_physical(0., 0.),
-                |w| w.packet(l.attrs, l.two_handed()),
+                |w| l.packet(w, l.two_handed()),
             ),
             l.left[0].map_or_else(
                 || ds2_core::DamagePacket::simple_physical(0., 0.),
-                |w| w.packet(l.attrs, false),
+                |w| l.packet(w, false),
             ),
         ];
         self.blade = assets
@@ -510,9 +510,9 @@ impl Encounter {
         println!(
             "Gear {:?} | {stance:?} | AR {} | poise {:.1} | VIT {} | Powerstance eligible={} STR/DEX shortfall {:?}",
             [l.right[0], l.left[0]].map(|v| v.map(|w| w.id)),
-            w.map_or(0, |w| w.rating(l.attrs, l.two_handed()).total_display()),
+            w.map_or(0, |w| l.rating(w, l.two_handed()).total_display()),
             def.max_poise,
-            l.attrs.vitality,
+            l.effective_attrs().vitality,
             l.eligible(),
             l.powerstance_shortfall()
         );

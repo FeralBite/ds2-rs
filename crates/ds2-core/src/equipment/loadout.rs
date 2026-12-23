@@ -34,6 +34,17 @@ pub struct EquippedWeapon {
     /// Motion codes for the two light, two heavy, running, rolling and backstep attacks.
     pub motions: [[u32; 7]; 3],
 }
+impl WeaponClass {
+    pub fn from_motion(weapon_type: u32, motion: u32) -> Self {
+        match (weapon_type, motion / 1_000_000) {
+            (410..=466 | 580, _) => Self::Shield,
+            (_, 21) => Self::Knife,
+            (_, 29) => Self::StraightSword,
+            (_, 31) => Self::Greatsword,
+            (_, family) => Self::Other(family),
+        }
+    }
+}
 impl EquippedWeapon {
     pub fn moveset(self, stance: WeaponStance) -> MovesetSpec {
         let index = match stance {
@@ -46,6 +57,9 @@ impl EquippedWeapon {
         // Action categories identify attacks, but do not contain frame events.
         let delay = match self.class {
             WeaponClass::Knife => 0,
+            WeaponClass::Other(22 | 23) => 2,
+            WeaponClass::Other(26 | 32 | 36 | 37) => 10,
+            WeaponClass::Other(24 | 25 | 27 | 28 | 30 | 33 | 34 | 35) => 6,
             WeaponClass::StraightSword | WeaponClass::Other(_) => 4,
             WeaponClass::Greatsword => 10,
             WeaponClass::Shield => 6,
@@ -228,8 +242,8 @@ impl PlayerLoadout {
             required.1 = required.1.max(w.spec.req_dex.saturating_mul(3) / 2);
         }
         (
-            required.0.saturating_sub(self.attrs.strength),
-            required.1.saturating_sub(self.attrs.dexterity),
+            required.0.saturating_sub(self.effective_attrs().strength),
+            required.1.saturating_sub(self.effective_attrs().dexterity),
         )
     }
 
@@ -382,7 +396,7 @@ impl PlayerLoadout {
             .map(|(a, r)| (a, r, 0))
             .collect();
         let rings: Vec<_> = self.rings.iter().flatten().map(|(a, r)| (a, r)).collect();
-        aggregate_armor_and_rings(&self.attrs, weight, &armor, &rings)
+        aggregate_armor_and_rings(&self.effective_attrs(), weight, &armor, &rings)
     }
 }
 
@@ -470,6 +484,9 @@ mod tests {
                 }),
                 6..10 => Gear::Armor((
                     ArmorParamRecord {
+                        effect: Default::default(),
+                        hide_face: false,
+                        hide_hair: false,
                         id,
                         armor_id: id,
                         slot_category: (slot - 5) as u8,
@@ -534,6 +551,7 @@ mod tests {
         });
         assert!(!menu.captures());
         menu.input(MenuInput::Toggle, &c, &l);
+        menu.input(MenuInput::Confirm, &c, &l);
         assert!(menu.captures());
         let mut input = crate::LocomotionInput {
             attack_pressed: true,
@@ -568,6 +586,7 @@ mod tests {
         let changed = menu.input(MenuInput::Confirm, &c, &l).unwrap();
         assert_eq!(menu.mode, MenuMode::SlotSelect);
         assert!(changed.primary().is_some());
+        menu.input(MenuInput::Back, &c, &changed);
         menu.input(MenuInput::Back, &c, &changed);
         assert!(!menu.captures());
     }
@@ -922,6 +941,9 @@ mod tests {
         l.right[2] = Some(weapon(WeaponClass::Knife, 14.));
         l.armor[1] = Some((
             ArmorParamRecord {
+                effect: Default::default(),
+                hide_face: false,
+                hide_hair: false,
                 id: 1,
                 armor_id: 1,
                 slot_category: 2,
@@ -959,8 +981,99 @@ mod tests {
         let (_, boost) = l.defense_and_load();
         assert_eq!(boost.max_equip_load, empty.max_equip_load * 1.1);
         assert!(boost.load_percent < load.load_percent);
+        l.cycle(false);
+        let mut boosted = l.armor[1].unwrap();
+        boosted.0.effect = RingEffectModifiers {
+            hp_bonus_ratio: 0.1,
+            stamina_bonus_ratio: 0.2,
+            hp_per_second: -2.,
+            bonus_poise: 5.,
+            stamina_regen_bonus_ratio: 0.2,
+            attack: [10., 0., 0., 0., 0.],
+            ..Default::default()
+        };
+        boosted.0.effect.attributes[4] = 3;
+        let preview = l.preview(7, Some(Gear::Armor(boosted)));
+        assert_eq!(preview.effects().hp_per_second, -2.);
+        assert_eq!(preview.effective_attrs().strength, l.attrs.strength + 3);
+        assert!(preview.maxima(750, 100.).0 > 750);
+        assert!(preview.maxima(750, 100.).1 > 100.);
+        assert!(preview.hand_ar(false) > l.hand_ar(false));
+        let (buffed, cap) = preview.defense_and_load();
+        assert_eq!(cap.max_equip_load, boost.max_equip_load);
+        assert!(cap.stamina_regen_per_sec > boost.stamina_regen_per_sec);
+        assert_eq!(buffed.max_poise, d.max_poise + 5.);
         l.armor[1] = None;
         assert_eq!(l.defense_and_load().0.max_poise, base.max_poise);
+    }
+    #[test]
+    fn unmeasured_category_clips_allow_followups() {
+        for family in 21..=37 {
+            let class = WeaponClass::from_motion(140, family * 1_000_000);
+            for id in [987, 654] {
+                let mut w = weapon(class, 12.);
+                w.id = id;
+                for stance in [OneHanded, TwoHandedRight, TwoHandedLeft] {
+                    let mut moves = w.moveset(stance);
+                    for kind in [crate::AttackKind::Light(0), crate::AttackKind::Heavy(0)] {
+                        moves.fit_clip(kind, 100, 36);
+                        moves.bind_handoffs(kind, -1, 100);
+                        moves.apply_playback(kind, [0.9, 1.1]);
+                        let s = moves.step(kind).unwrap();
+                        assert!(
+                            s.attack_handoffs
+                                .unwrap()
+                                .iter()
+                                .all(|&t| t >= s.startup + s.active && t < s.duration_frames)
+                        );
+                    }
+                    assert!(moves.r1_chain.len() > 1 && moves.r2_chain.len() > 1);
+                }
+            }
+        }
+    }
+    #[test]
+    fn bare_parts_and_catalog() {
+        assert_eq!(PlayerLoadout::default().bare_parts(), [true; 6]);
+        for model in [1001, 1002] {
+            assert!(!InventoryCatalog::player_armor(
+                model,
+                Some("internal"),
+                false
+            ));
+        }
+        assert!(!InventoryCatalog::player_armor(55, None, true));
+        assert!(InventoryCatalog::player_armor(55, Some("test"), true));
+    }
+    #[test]
+    fn pause_hierarchy() {
+        let c = InventoryCatalog::default();
+        let l = PlayerLoadout::default();
+        for (i, mode) in [
+            MenuMode::SlotSelect,
+            MenuMode::Inventory,
+            MenuMode::PlayerStatus,
+            MenuMode::Messages,
+            MenuMode::Options,
+            MenuMode::System,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut m = PauseMenuState::default();
+            m.input(MenuInput::Toggle, &c, &l);
+            assert_eq!(m.mode, MenuMode::TopBar);
+            for _ in 0..i {
+                m.input(MenuInput::Move(1), &c, &l);
+            }
+            m.input(MenuInput::Confirm, &c, &l);
+            assert_eq!(m.mode, mode);
+            assert!(m.captures());
+            m.input(MenuInput::Back, &c, &l);
+            assert_eq!(m.mode, MenuMode::TopBar);
+            m.input(MenuInput::Back, &c, &l);
+            assert!(!m.captures());
+        }
     }
     #[test]
     fn category_and_stance_select_costs_and_windows() {

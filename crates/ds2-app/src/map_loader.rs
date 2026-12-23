@@ -55,7 +55,14 @@ const IMPORTED_SET_PARTS: &[(&str, u32, &str)] = &[
         "model/parts/leg/lg_1100_m.bnd",
     ),
 ];
-const BASE_FACE_PART: (&str, u32, &str) = ("Base Face", 1001, "model/parts/face/fg_1001_m.bnd");
+const BASE_PARTS: [(&str, u32, &str); 6] = [
+    ("Face", 1001, "model/parts/face/fg_1001_m.bnd"),
+    ("Scalp", 1002, "model/parts/face/fg_2001_m.bnd"),
+    ("Hair", 1003, "model/parts/face/fg_7001_m.bnd"),
+    ("Torso", 1004, "model/parts/body/bd_1001_m.bnd"),
+    ("Arms", 1005, "model/parts/arm/am_1001_m.bnd"),
+    ("Legs", 1006, "model/parts/leg/lg_1001_m.bnd"),
+];
 
 /// Resolved clip keys for player locomotion and dodge actions.
 #[derive(Debug, Clone, Default)]
@@ -632,10 +639,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         loaded_part_ids.push(("Base Rig Mesh".to_owned(), 1));
     }
 
-    for &(label, part_id, part_path) in IMPORTED_SET_PARTS
-        .iter()
-        .chain(std::iter::once(&BASE_FACE_PART))
-    {
+    for &(label, part_id, part_path) in IMPORTED_SET_PARTS.iter().chain(&BASE_PARTS) {
         if let Ok(vp) = VfsPath::parse(part_path)
             && let Ok(bytes) = vfs.read_decompressed(&vp)
             && let Ok(bnd) = Bnd4Archive::parse(&bytes)
@@ -651,8 +655,10 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     if let Ok(raw) = bnd.entry_bytes(entry.index)
                         && let Ok(mut flver) = Flver2::parse(&raw)
                     {
-                        skinning::bind_imported_cape(&mut flver);
-                        skinning::weld_manchette_weights(&mut flver);
+                        if part_id >= 20_000_000 {
+                            skinning::bind_imported_cape(&mut flver);
+                            skinning::weld_manchette_weights(&mut flver);
+                        }
                         info!(
                             set = "Imported Set",
                             part_id,
@@ -850,6 +856,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         rig_inverse_bind,
     };
 
+    assets.sync_body();
     let log_clip = |role: &str, found: Option<&str>| {
         if let Some(name) = found
             && let Some(clip) = assets.clips.get(name)

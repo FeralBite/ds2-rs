@@ -25,10 +25,23 @@ fn tpf(b: &[u8]) -> Option<DdsImage> {
     TpfPackage::parse(b).ok()?.entries.first()?.parse_dds().ok()
 }
 fn texture(v: &VirtualFileSystem, id: u32) -> Option<DdsImage> {
-    if id <= 3 {
-        let name = ["", "fe_hpgage_01.tpf", "l_keymenu.tpf", "soul_gauge.tpf"][id as usize];
+    if id <= 4 {
+        let name = [
+            "",
+            "fe_hpgage_01.tpf",
+            "l_keymenu.tpf",
+            "soul_gauge.tpf",
+            "in-game_01.tpf",
+        ][id as usize];
         let data = v
-            .read_decompressed(&VfsPath::parse("menu/01.febnd.dcx").ok()?)
+            .read_decompressed(
+                &VfsPath::parse(if id == 4 {
+                    "menu/40.febnd.dcx"
+                } else {
+                    "menu/01.febnd.dcx"
+                })
+                .ok()?,
+            )
             .ok()?;
         return tpf(&Bnd4Archive::parse(&data)
             .ok()?
@@ -57,38 +70,29 @@ impl Canvas<'_> {
             c,
         );
     }
-    fn image(&mut self, id: u32, xywh: [f32; 4], uv: [f32; 4]) {
+    fn sprite(&mut self, id: u32, [x, y, w, h]: [f32; 4], src: [f32; 4]) {
+        let dims = match id {
+            1 | 2 => [256., 128.],
+            3 => [64., 64.],
+            _ => [1024., 1024.],
+        };
         if self
             .gpu
             .cache_hud_image(self.renderer, id, || texture(self.vfs, id))
         {
-            let [x, y, w, h] = xywh;
-            self.hud.image(id, self.layout.rect(x, y, w, h), uv);
+            self.hud.sprite(id, self.layout.rect(x, y, w, h), dims, src);
         }
     }
     fn cell(&mut self, x: f32, y: f32, size: f32, id: Option<u32>, selected: bool) {
-        self.rect(
-            x,
-            y,
-            size,
-            size,
-            if selected {
-                GOLD
-            } else {
-                [0.23, 0.18, 0.11, 0.94]
-            },
-        );
-        self.rect(
-            x + 2.,
-            y + 2.,
-            size - 4.,
-            size - 4.,
-            if selected {
-                [0.20, 0.085, 0.02, 1.]
-            } else {
-                INK
-            },
-        );
+        self.sprite(2, [x, y, size, size], [81., 4., 75., 94.]);
+        self.sprite(2, [x, y, size, size], [1., 0., 79., 104.]);
+        if selected {
+            self.sprite(
+                2,
+                [x - 5., y - 5., size + 10., size + 10.],
+                [159., 4., 95., 120.],
+            );
+        }
         if let Some(id) = id {
             if self
                 .gpu
@@ -121,13 +125,217 @@ impl Canvas<'_> {
             },
         );
     }
-    fn menu(&mut self, m: &EquipmentMenuState, l: &PlayerLoadout, c: &InventoryCatalog) {
+    fn menu(
+        &mut self,
+        m: &EquipmentMenuState,
+        l: &PlayerLoadout,
+        c: &InventoryCatalog,
+        current_hp: i32,
+        current_stamina: f32,
+    ) {
         let x = (self.layout.width - 1216.) / 2.;
         let y = (self.layout.height - 642.) / 2.;
-        self.rect(x, y, 1216., 642., INK);
-        self.rect(x, y, 1216., 2., GOLD);
-        self.text(x + 24., y + 22., 3., "Equipment", GOLD);
-        self.rect(x + 702., y + 18., 1., 585., GOLD);
+        if m.mode == MenuMode::TopBar {
+            let start = x + 304.;
+            self.sprite(4, [start - 36., y, 680., 40.], [4., 585., 806., 36.]);
+            for (i, src) in [
+                [9., 631., 70., 67.],
+                [99., 629., 55., 70.],
+                [169., 643., 70., 49.],
+                [248., 634., 59., 65.],
+                [318., 638., 63., 61.],
+                [390., 637., 70., 58.],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let u = start + i as f32 * 102.;
+                self.sprite(4, [u, y + 12., 88., 88.], [469., 643., 48., 48.]);
+                if i == m.tab {
+                    self.sprite(4, [u - 6., y + 6., 100., 100.], [483., 780., 62., 62.]);
+                }
+                self.sprite(
+                    4,
+                    [u + 44. - src[2] / 2., y + 56. - src[3] / 2., src[2], src[3]],
+                    src,
+                );
+            }
+            self.sprite(
+                4,
+                [start + 172., y + 106., 262., 36.],
+                [795., 686., 222., 33.],
+            );
+            let label = EquipmentMenuState::TABS[m.tab];
+            self.text(
+                start + 303. - label.len() as f32 * 6.,
+                y + 116.,
+                2.,
+                label,
+                PAPER,
+            );
+            return;
+        }
+        self.sprite(4, [x, y, 1216., 642.], [15., 6., 879., 543.]);
+        self.text(x + 30., y + 22., 3., EquipmentMenuState::TABS[m.tab], GOLD);
+        if m.mode == MenuMode::Inventory {
+            let items = m.browser(c);
+            self.text(
+                x + 285.,
+                y + 29.,
+                2.,
+                &format!(
+                    "< {} >   {} / {}",
+                    EquipmentMenuState::GROUPS[m.category],
+                    (m.cursor + 1).min(items.len()),
+                    items.len()
+                ),
+                PAPER,
+            );
+            let start = m.cursor / PAGE * PAGE;
+            for (i, item) in items.iter().skip(start).take(PAGE).enumerate() {
+                self.cell(
+                    x + 35. + (i % 6) as f32 * 106.,
+                    y + 100. + (i / 6) as f32 * 116.,
+                    94.,
+                    Some(item.gear.id()),
+                    start + i == m.cursor,
+                );
+            }
+            if let Some(item) = items.get(m.cursor) {
+                self.text(
+                    x + 700.,
+                    y + 103.,
+                    2.,
+                    &item.name.chars().take(38).collect::<String>(),
+                    GOLD,
+                );
+                self.description(x + 700., y + 150., y + 560., &item.description);
+            }
+            self.text(
+                x + 34.,
+                y + 590.,
+                2.,
+                "Left/right category   Up/down item   Q/E page   Esc/B back",
+                GOLD,
+            );
+            return;
+        }
+        if m.mode == MenuMode::PlayerStatus {
+            let a = l.effective_attrs();
+            let e = l.effects();
+            let (d, b) = l.defense_and_load();
+            let (hp, st) = l.maxima(encounter::PLAYER_HP, 100.);
+            for (i, (label, v)) in [
+                "VGR", "END", "VIT", "ATN", "STR", "DEX", "ADP", "INT", "FTH",
+            ]
+            .into_iter()
+            .zip([
+                a.vigor,
+                a.endurance,
+                a.vitality,
+                a.attunement,
+                a.strength,
+                a.dexterity,
+                a.adaptability,
+                a.intelligence,
+                a.faith,
+            ])
+            .enumerate()
+            {
+                self.text(
+                    x + 45.,
+                    y + 93. + i as f32 * 42.,
+                    2.,
+                    &format!("{label}   {v:3}  ({:+})", e.attributes[i]),
+                    PAPER,
+                );
+            }
+            for (i, line) in [
+                format!("HP {current_hp}/{hp}   Stamina {current_stamina:.1}/{st:.1}"),
+                format!(
+                    "Load {:.1} / {:.1}   {:.1}%",
+                    b.equipped_weight, b.max_equip_load, b.load_percent
+                ),
+                format!("{:?}   Poise {:.1}", b.roll_tier, d.max_poise),
+                format!("Physical DEF {:.1}", d.physical_def),
+                format!(
+                    "Slash / Strike / Thrust {:.0} / {:.0} / {:.0}",
+                    d.slash_def.unwrap_or_default(),
+                    d.strike_def.unwrap_or_default(),
+                    d.thrust_def.unwrap_or_default()
+                ),
+                format!("Element DEF {:.0?}", d.elemental_def),
+                format!("HP/s {:+.2}   Poise {:+.1}", e.hp_per_second, e.bonus_poise),
+                format!(
+                    "HP {:+.1}%   Stamina {:+.1}%",
+                    100. * e.hp_bonus_ratio,
+                    100. * e.stamina_bonus_ratio
+                ),
+                format!(
+                    "Capacity {:+.1}%  Recovery {:+.1}%",
+                    100. * e.equip_load_bonus_ratio,
+                    100. * e.stamina_regen_bonus_ratio
+                ),
+                format!("AR bonuses {:.0?}", e.attack),
+                format!(
+                    "DEF {:+.0}  Element {:.0?}",
+                    e.physical_def, e.bonus_elemental_def
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                self.text(
+                    x + 327.,
+                    y + 93. + i as f32 * 41.,
+                    2.,
+                    line,
+                    if i >= 6 { BLUE } else { PAPER },
+                );
+            }
+            for (i, label) in LABELS[..6].iter().enumerate() {
+                let ar = if let Some(Gear::Hand(w)) = l.equipped(i) {
+                    l.rating(
+                        w,
+                        l.two_handed()
+                            && i % 3 == l.active_slot(i >= 3)
+                            && (i >= 3)
+                                == (l.stance() == ds2_core::equipment::WeaponStance::TwoHandedLeft),
+                    )
+                    .total_display()
+                } else {
+                    0
+                };
+                self.text(
+                    x + 919.,
+                    y + 93. + i as f32 * 42.,
+                    2.,
+                    &format!("{label}  AR {ar}"),
+                    PAPER,
+                );
+            }
+            self.text(x+45.,y+570.,1.8,"Element order   Magic / Fire / Lightning / Dark     Blue values include equipped passives",GOLD);
+            return;
+        }
+        if matches!(
+            m.mode,
+            MenuMode::Messages | MenuMode::Options | MenuMode::System
+        ) {
+            self.text(
+                x + 42.,
+                y + 109.,
+                2.,
+                match m.mode {
+                    MenuMode::Messages => "No messages.   Esc / B returns to the menu.",
+                    MenuMode::Options => {
+                        "F4 debug HUD    F2 collision view    C camera    T bind pose"
+                    }
+                    _ => "Tab / Start close menu    F10 release cursor or exit viewer",
+                },
+                PAPER,
+            );
+            return;
+        }
         for (i, label) in LABELS.iter().enumerate() {
             let u = x + 24. + (i % 7) as f32 * 94.;
             let v = y + 62. + (i / 7) as f32 * 104.;
@@ -204,7 +412,7 @@ impl Canvas<'_> {
             y + 58.,
             2.,
             &format!("STR {str_req}  DEX {dex}"),
-            if str_req > l.attrs.strength || dex > l.attrs.dexterity {
+            if str_req > l.effective_attrs().strength || dex > l.effective_attrs().dexterity {
                 RED
             } else {
                 BLUE
@@ -264,15 +472,52 @@ impl Canvas<'_> {
                 RED
             },
         );
-        self.rect(u, y + 388., 453., 1., GOLD);
+        self.sprite(4, [u, y + 388., 453., 3.], [5., 573., 710., 4.]);
+        let old = l.effects();
+        let new = after.effects();
+        for (i, (title, before, next)) in [
+            ("Physical DEF", d.physical_def, e.physical_def),
+            (
+                "Element DEF",
+                d.elemental_def.iter().sum(),
+                e.elemental_def.iter().sum(),
+            ),
+            ("HP/s", old.hp_per_second, new.hp_per_second),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.field(u, y + 398. + i as f32 * 21., title, before, next, false);
+        }
+        let mut pos = x + 25.;
+        for (i, label) in [
+            "VGR", "END", "VIT", "ATN", "STR", "DEX", "ADP", "INT", "FTH",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let delta = new.attributes[i] - old.attributes[i];
+            if delta != 0 {
+                self.text(
+                    pos,
+                    y + 594.,
+                    1.4,
+                    &format!("{label}{delta:+}"),
+                    if delta > 0 { BLUE } else { RED },
+                );
+                pos += 72.;
+            }
+        }
+        self.description(u, y + 465., y + 590., &item.description);
+    }
+    fn description(&mut self, u: f32, mut top: f32, bottom: f32, description: &str) {
         let mut line = String::new();
-        let mut top = y + 404.;
-        for word in item.description.split_whitespace() {
+        for word in description.split_whitespace() {
             if line.chars().count() + word.chars().count() > 45 {
                 self.text(u, top, 1.65, &line, PAPER);
                 line.clear();
                 top += 17.;
-                if top > y + 586. {
+                if top > bottom {
                     return;
                 }
             }
@@ -307,32 +552,22 @@ pub(super) fn draw(
     let l = &assets.kit.loadout;
     let catalog = &assets.kit.catalog;
     if m.captures() {
-        ui.menu(m, l, catalog);
+        ui.menu(m, l, catalog, enc.player.hp, p.stamina);
         return;
     }
     let (w, h) = (layout.width, layout.height);
-    ui.rect(62., 34., 344., 36., INK);
-    ui.rect(
-        65.,
-        37.,
-        338. * (enc.player.hp as f32 / enc.max_hp as f32).clamp(0., 1.),
-        14.,
-        [0.51, 0.022, 0.018, 1.],
-    );
-    ui.rect(
-        65.,
-        55.,
-        338. * (p.stamina.abs() / p.max_stamina.max(1.)).min(1.),
-        10.,
-        if p.stamina < 0. {
-            RED
-        } else if p.exhausted || p.stamina_delay_frames > 0 {
-            GOLD
-        } else {
-            [0.11, 0.46, 0.13, 1.]
-        },
-    );
-    ui.image(1, [14., 17., 82., 68.], [0., 0., 120. / 256., 88. / 128.]);
+    ui.sprite(1, [14., 17., 118., 84.], [1., 2., 118., 84.]);
+    for (y, ratio, src) in [
+        (
+            40.,
+            enc.player.hp as f32 / enc.max_hp as f32,
+            [35., 95., 61., 10.],
+        ),
+        (58., p.stamina / p.max_stamina.max(1.), [35., 112., 61., 6.]),
+    ] {
+        ui.sprite(1, [92., y - 4., 326., src[3] + 8.], [156., 15., 95., 8.]);
+        ui.sprite(1, [96., y, 318. * ratio.clamp(0., 1.), src[3]], src);
+    }
     for (dx, dy, id) in [
         (0., -1., l.spell),
         (-1., 0., l.left[0].map(|w| w.id)),
@@ -341,22 +576,20 @@ pub(super) fn draw(
     ] {
         let x = 99. + dx * 72.;
         let y = h - 183. + dy * 72.;
-        ui.image(
-            2,
-            [x - 4., y - 5., 76., 78.],
-            [0., 0., 80. / 256., 104. / 128.],
-        );
         ui.cell(x, y, 68., id, false);
     }
     if let Some(item) = l.primary().and_then(|v| catalog.get(Gear::Hand(v))) {
         ui.text(30., h - 32., 2., &item.name, GOLD);
     }
-    ui.rect(w - 250., h - 72., 217., 42., INK);
-    ui.image(
-        3,
-        [w - 246., h - 69., 32., 36.],
-        [0., 0., 26. / 64., 36. / 64.],
-    );
+    // Keep the end caps at native aspect while stretching the center.
+    for (x, width, u, span) in [
+        (251., 15., 3., 12.),
+        (236., 188., 15., 3.),
+        (48., 15., 18., 12.),
+    ] {
+        ui.sprite(3, [w - x, h - 72., width, 42.], [u, 1., span, 35.]);
+    }
+    ui.sprite(3, [w - 242., h - 66., 30., 30.], [0., 38., 26., 26.]);
     ui.text(w - 198., h - 58., 2., "Souls       0", PAPER);
     if debug {
         ui.rect(
@@ -448,11 +681,21 @@ fn retail_hud_and_picker_render_offscreen() {
     let p =
         PlayerCharacterController::new(Vec3::ZERO, 100., assets.kit.loadout.defense_and_load().1);
     let enc = Encounter::default();
-    for id in [1, 2, 3, 1000000, 21100100, 40030000] {
+    for id in [1, 2, 3, 4, 1000000, 21100100, 40030000] {
         assert!(gpu.cache_hud_image(&renderer, id, || texture(&vfs, id)));
         assert!(gpu.cache_hud_image(&renderer, id, || panic!("cached icon decoded twice")));
     }
-    for mode in [MenuMode::Closed, MenuMode::SlotSelect, MenuMode::ItemPicker] {
+    for mode in [
+        MenuMode::Closed,
+        MenuMode::TopBar,
+        MenuMode::Inventory,
+        MenuMode::PlayerStatus,
+        MenuMode::Messages,
+        MenuMode::Options,
+        MenuMode::System,
+        MenuMode::SlotSelect,
+        MenuMode::ItemPicker,
+    ] {
         let mut hud = Hud::default();
         draw(
             &renderer,

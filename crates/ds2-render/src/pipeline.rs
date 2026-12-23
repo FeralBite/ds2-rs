@@ -92,6 +92,18 @@ fn hud_binding(
         })
 }
 impl Hud {
+    /// Convert a pixel-space atlas slice to normalized UV origin and extent.
+    pub fn sprite(
+        &mut self,
+        id: u32,
+        rect: [f32; 4],
+        [width, height]: [f32; 2],
+        [x, y, w, h]: [f32; 4],
+    ) {
+        if w > 0. && h > 0. && x >= 0. && y >= 0. && x + w <= width && y + h <= height {
+            self.image(id, rect, [x / width, y / height, w / width, h / height]);
+        }
+    }
     pub fn image(&mut self, id: u32, rect: [f32; 4], [u, v, w, h]: [f32; 4]) {
         let start = self.0.len();
         self.bar(rect, 1., [0.; 4]);

@@ -182,6 +182,7 @@ struct ViewerApp {
     space_held: bool,
     gamepad_east_held: bool,
     t_pose_enabled: bool,
+    passive_hp: f32,
     show_hud: bool,
     collision_debug_enabled: bool,
     input: CameraInputState,
@@ -254,7 +255,8 @@ impl ViewerApp {
             space_held: false,
             gamepad_east_held: false,
             t_pose_enabled,
-            show_hud: true,
+            passive_hp: 0.,
+            show_hud: false,
             collision_debug_enabled: false,
             input: CameraInputState::default(),
             cursor_grabbed: false,
@@ -792,6 +794,19 @@ impl ViewerApp {
         self.update_player_pose(Vec2::ZERO);
     }
     fn tick(&mut self, move_vec: Vec2) {
+        if let Some(a) = &self.scene.player_assets
+            && self.encounter.player.hp > 0
+        {
+            let rate = a.kit.loadout.effects().hp_per_second;
+            if rate == 0. || rate.signum() != self.passive_hp.signum() {
+                self.passive_hp = 0.;
+            }
+            self.passive_hp += rate / 60.;
+            let delta = self.passive_hp.trunc() as i32;
+            self.passive_hp -= delta as f32;
+            self.encounter.player.hp =
+                (self.encounter.player.hp + delta).clamp(1, self.encounter.max_hp);
+        }
         if self.encounter.hitstop > 0 {
             self.encounter.hitstop -= 1;
             return;
@@ -1165,7 +1180,7 @@ impl ApplicationHandler for ViewerApp {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (on), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
+            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (off), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
         );
 
         self.window = Some(window);

@@ -671,6 +671,12 @@ fn missing_ratio(have: u32, req: u32) -> f32 {
 /// Typed `ARMOR_PARAM` row record.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ArmorParamRecord {
+    #[serde(default)]
+    pub effect: RingEffectModifiers,
+    #[serde(default)]
+    pub hide_face: bool,
+    #[serde(default)]
+    pub hide_hair: bool,
     pub id: u32,
     pub armor_id: u32,
     pub slot_category: u8,
@@ -734,6 +740,9 @@ impl ArmorParamRecord {
     pub fn from_param_row(row: &DecodedParamRow) -> Result<Self, CoreParamError> {
         Ok(Self {
             id: row.id,
+            effect: Default::default(),
+            hide_face: false,
+            hide_hair: false,
             armor_id: row.req_u32("Armor ID")?,
             slot_category: row.req_u8("Slot Category")?,
             reinforce_id: row.req_u32("Armor Reinforce ID")?,
@@ -897,7 +906,14 @@ impl RingParamRecord {
 
 /// Stat modifiers contributed by an equipped ring (equip-load multiplier, stamina regen, poise, elemental DEF).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RingEffectModifiers {
+    pub attributes: [i32; 9],
+    pub attack: [f32; 5],
+    pub attack_ratio: [f32; 5],
+    pub physical_def: f32,
+    pub recovery_flat: f32,
+    pub hp_per_second: f32,
     #[serde(default)]
     pub hp_bonus_ratio: f32,
     #[serde(default)]
@@ -1012,8 +1028,19 @@ pub fn aggregate_armor_and_rings(
 
     let mut load_mults = Vec::with_capacity(rings.len());
     let mut stam_bonus = 0.0f32;
-    for (ring, mods) in rings {
+    let mut recovery_flat = 0.;
+    for (ring, _) in rings {
         weight += ring.weight;
+    }
+    for mods in rings
+        .iter()
+        .map(|(_, m)| *m)
+        .chain(armors.iter().map(|(a, _, _)| &a.effect))
+    {
+        for v in &mut phys {
+            *v += mods.physical_def;
+        }
+        recovery_flat += mods.recovery_flat;
         poise += mods.bonus_poise;
         stam_bonus += mods.stamina_regen_bonus_ratio;
         if mods.equip_load_bonus_ratio != 0.0 {
@@ -1033,7 +1060,11 @@ pub fn aggregate_armor_and_rings(
         innate_elemental_def: PLAYER_INNATE_ELEMENTAL_DEF,
         max_poise: poise,
     };
-    let equip_load = compute_equip_load_state(attrs.vitality, weight, &load_mults, stam_bonus);
+    let mut equip_load = compute_equip_load_state(attrs.vitality, weight, &load_mults, stam_bonus);
+    equip_load.stamina_regen_per_sec = (equip_load.stamina_regen_per_sec
+        + recovery_flat * crate::stats::BASE_STAMINA_REGEN_PER_SEC
+            / crate::physics::PLAYER_REGEN_BASE)
+        .max(0.);
 
     (defense, equip_load)
 }
