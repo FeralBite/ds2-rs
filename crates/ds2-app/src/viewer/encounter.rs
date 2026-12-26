@@ -363,6 +363,7 @@ pub(super) struct Encounter {
     pub lock: LockOn,
     hits: [SwingHits; 2],
     packets: [DamagePacket; 2],
+    fists: [bool; 2],
     offhand: Option<[Vec3; 2]>,
     second: Option<Sweep>,
     pub hitstop: u8,
@@ -387,6 +388,7 @@ impl Default for Encounter {
             enemies: vec![],
             lock: Default::default(),
             hits: Default::default(),
+            fists: [false; 2],
             packets: [DamagePacket::simple_physical(100., 23.); 2],
             offhand: None,
             second: None,
@@ -479,7 +481,7 @@ impl Encounter {
         // The controller owns player recovery. This combat snapshot only ticks poise.
         self.player.stamina_regen_per_sec = 0.;
         player.equip_load = load;
-        let w = l.primary();
+        let w = l.combat_primary();
         let stance = l.stance();
         player.moveset = assets.moveset(if l.two_handed() {
             stance
@@ -496,7 +498,23 @@ impl Encounter {
                 505
             };
         player.parry_spec = l.parry_spec();
-        if let Some(id) = assets.graph_parry
+        if let Some(code) = l.unarmed_parry_motion() {
+            // A one-hand parry uses the mirrored shield path. Two-hand
+            // parries use the primary hand, as with equipped weapons.
+            let clip = assets
+                .graph_parry
+                .or_else(|| {
+                    let key = assets.motion_clip(code)?;
+                    assets.clips[&key].clip_id
+                })
+                .unwrap_or(player.shield_clip);
+            player.shield_clip = clip;
+            if l.two_handed()
+                && let Some(spec) = &mut player.parry_spec
+            {
+                spec.weapon_parry_clip = Some(clip);
+            }
+        } else if let Some(id) = assets.graph_parry
             && let Some(guard) = l.guard()
         {
             let spec = player.parry_spec.get_or_insert(guard);
@@ -505,15 +523,10 @@ impl Encounter {
             player.parry_spec = None;
         }
         self.shield = l.guard().unwrap_or_default();
+        self.fists = l.fist_sockets().map(|d| d.is_some());
         self.packets = [
-            w.map_or_else(
-                || ds2_core::DamagePacket::simple_physical(0., 0.),
-                |w| l.packet(w, l.two_handed()),
-            ),
-            l.left[0].map_or_else(
-                || ds2_core::DamagePacket::simple_physical(0., 0.),
-                |w| l.packet(w, false),
-            ),
+            l.packet(w, l.two_handed()),
+            l.packet(l.combat_left(), false),
         ];
         self.blade = assets
             .right_weapon
@@ -525,7 +538,7 @@ impl Encounter {
         println!(
             "Gear {:?} | {stance:?} | AR {} | poise {:.1} | VIT {} | Powerstance eligible={} STR/DEX shortfall {:?}",
             [l.right[0], l.left[0]].map(|v| v.map(|w| w.id)),
-            w.map_or(0, |w| l.rating(w, l.two_handed()).total_display()),
+            l.rating(w, l.two_handed()).total_display(),
             def.max_poise,
             l.effective_attrs().vitality,
             l.eligible(),
@@ -749,8 +762,22 @@ impl Encounter {
             end: points.map(|p| b.transform_point3(p)),
             radius: BLADE_RADIUS,
         };
-        self.active = weapons[0].zip(self.blade).map(sweep);
-        self.second = weapons[1].zip(self.offhand).map(sweep);
+        let volume = |i: usize, points| {
+            if self.fists[i] {
+                weapons[i].map(Sweep::fist)
+            } else {
+                weapons[i].zip(points).map(sweep)
+            }
+        };
+        // A paired heavy can strike twice with the same fist in distinct
+        // TimeAct windows. Keep one hit per target within each window.
+        for (hand, previous) in [self.active, self.second].iter().enumerate() {
+            if self.fists[hand] && previous.is_none() && weapons[hand].is_some() {
+                self.hits[hand] = SwingHits::default();
+            }
+        }
+        self.active = volume(0, self.blade);
+        self.second = volume(1, self.offhand);
         self.player.tick_frame();
         self.player.fsm = player.combat_snapshot();
         self.player.timeact_poise = player
@@ -947,7 +974,9 @@ impl Encounter {
                 packet.poise_damage *= 2.;
             }
             packet.motion_multiplier = if player.heavy_attack { 1.55 } else { 1. };
-            packet.sweet_spot = hit.zone();
+            if !self.fists[hand] {
+                packet.sweet_spot = hit.zone();
+            }
             if let Some(HitOutcome::Hit {
                 hp_damage,
                 poise_broken,
@@ -1823,4 +1852,162 @@ fn moving_blocking_r1_prioritizes_riposte_and_rechecks_grab() {
         );
         assert!(victim.fighter.hp < 220);
     }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation key"]
+fn retail_unarmed_majula() -> anyhow::Result<()> {
+    let vfs = ds2_vfs::VirtualFileSystem::from_env(None)?;
+    let mut scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let assets = scene.player_assets.as_mut().unwrap();
+    assets.kit.loadout.right[1..].fill(None);
+    assets.kit.loadout.left[1..].fill(None);
+    let mut app = ViewerApp::with_gamepad(scene, false, None);
+    app.camera_mode = CameraMode::ThirdPerson;
+    for e in &mut app.encounter.enemies {
+        e.ai.spec.aggro = 0.;
+    }
+    for _ in 0..30 {
+        app.tick(Vec2::ZERO);
+    }
+    for key in [KeyCode::Digit1, KeyCode::Digit2] {
+        app.gear(key, false);
+        for _ in 0..32 {
+            app.tick(Vec2::Y);
+        }
+    }
+    assert!(app.weapon.is_none() && app.shield.is_none());
+    app.third_person_camera.update_from_player(
+        app.player.foot_position(),
+        &app.collision_world,
+        (0., 0.),
+        Vec2::ZERO,
+        FIXED_DT_60HZ,
+    );
+    app.select(0);
+    let i = app.encounter.lock.0.unwrap() - 1;
+    for _ in 0..110 {
+        app.tick(Vec2::Y);
+    }
+    for action in 0..3 {
+        let hp = app.encounter.enemies[i].fighter.hp;
+        let stamina = app.player.stamina;
+        app.queued.attack_pressed = action == 0;
+        app.key_block = action == 1;
+        app.queued.parry_pressed = action == 2;
+        let mut active = false;
+        for frame in 0..145 {
+            app.tick(Vec2::ZERO);
+            app.key_block = false;
+            if frame == 0 {
+                assert!(app.player.stamina < stamina);
+            }
+            let state = app.player.playback_state;
+            if matches!(
+                state,
+                ActionState::Attack { .. } | ActionState::Parry { .. }
+            ) {
+                let sample = app.player.timeact_sample(state).unwrap();
+                let graph = app
+                    .scene
+                    .player_assets
+                    .as_ref()
+                    .unwrap()
+                    .graph
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(
+                    graph.playback.as_ref().unwrap().selection.clip as i32,
+                    app.player.action_clip(state).unwrap()
+                );
+                if action == 2 {
+                    assert_eq!(sample.parry, app.encounter.reach.unwrap().active);
+                    active |= sample.parry;
+                } else {
+                    let sweeps = [app.encounter.active, app.encounter.second];
+                    assert_eq!(sweeps[action].is_some(), sample.hits().next().is_some());
+                    assert!(sweeps[1 - action].is_none());
+                    active |= sweeps[action].is_some();
+                }
+            }
+        }
+        assert!(active);
+        if action != 2 {
+            let enemy = &app.encounter.enemies[i].fighter;
+            assert!(
+                enemy.hp < hp && enemy.poise < enemy.defense.max_poise,
+                "action {action}"
+            );
+        }
+    }
+    app.gear(KeyCode::KeyX, true);
+    for _ in 0..42 {
+        app.tick(Vec2::ZERO);
+    }
+    for heavy in [false, true] {
+        app.key_block = !heavy;
+        app.queued.parry_pressed = heavy;
+        let mut seen = [false; 2];
+        for _ in 0..200 {
+            app.tick(Vec2::ZERO);
+            app.key_block = false;
+            if matches!(app.player.playback_state, ActionState::Attack { .. }) {
+                assert!(app.player.dual_attack);
+                seen[0] |= app.encounter.active.is_some();
+                seen[1] |= app.encounter.second.is_some();
+            }
+        }
+        assert_eq!(seen, [true, true]);
+    }
+
+    // Exit Powerstance, draw and sheathe both items while moving.
+    app.respawn();
+    app.gear(KeyCode::KeyX, false);
+    for _ in 0..30 {
+        app.tick(Vec2::ZERO);
+    }
+    for armed in [true, false] {
+        for key in [KeyCode::Digit1, KeyCode::Digit2] {
+            app.gear(key, false);
+            for _ in 0..32 {
+                app.tick(Vec2::Y);
+            }
+        }
+        assert_eq!([app.weapon.is_some(), app.shield.is_some()], [armed; 2]);
+    }
+
+    // Intercept a real swing and reserve the existing contextual riposte.
+    app.respawn();
+    for _ in 0..40 {
+        app.tick(Vec2::ZERO);
+    }
+    let e = &mut app.encounter.enemies[0];
+    e.foot = app.player.foot_position() + Vec3::Z * 1.25;
+    e.yaw = std::f32::consts::PI;
+    e.ai.state = AiState::CombatSpacing;
+    app.collision_world.place_opponent(e.body, e.foot);
+    app.player.facing_yaw = 0.;
+    for _ in 0..180 {
+        let e = &app.encounter.enemies[0];
+        if e.ai.state == AiState::Parried {
+            break;
+        }
+        app.queued.parry_pressed = e.ai.state == AiState::Windup && e.ai.frame == 42;
+        app.tick(Vec2::ZERO);
+    }
+    assert_eq!(app.encounter.enemies[0].ai.state, AiState::Parried);
+    app.queued.attack_pressed = true;
+    for _ in 0..90 {
+        app.tick(Vec2::ZERO);
+        if matches!(
+            app.player.playback_state,
+            ActionState::Critical {
+                kind: CriticalKind::Riposte,
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+    }
+    panic!("bare parry did not hand off to riposte")
 }
