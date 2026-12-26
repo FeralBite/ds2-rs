@@ -169,9 +169,25 @@ impl LoadedMapScene {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GraphPose {
+    pub clip: i32,
+    pub switch: u16,
+    pub node: u16,
+    pub category: u32,
+    pub mirror: bool,
+}
+
 /// Loaded player master skeleton, armor parts, right-hand weapon, Morpheme rig, and `.nsa` clips.
 #[derive(Debug, Clone)]
 pub struct LoadedPlayerAssets {
+    pub(crate) graph: Option<ds2_core::morpheme_runtime::MorphemeRuntime>,
+    pub(crate) use_graph: bool,
+    pub(crate) graph_routes: HashMap<i32, ds2_core::morpheme_runtime::AttackRoute>,
+    pub(crate) graph_guard: Option<[GraphPose; 2]>,
+    pub(crate) graph_parry: Option<i32>,
+    pub(crate) graph_pose: Option<GraphPose>,
+    pub(crate) graph_arms: [Option<GraphPose>; 2],
     pub timelines: ds2_core::timeact::Timelines,
     pub(crate) kit: gear::Kit,
     pub skeleton: Flver2,
@@ -796,6 +812,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let mut anim_to_rig = None;
     let mut clips = HashMap::new();
     let mut timelines = Default::default();
+    let mut graph = None;
     let mut clips_by_id = HashMap::new();
     if let Ok(vp) = VfsPath::parse(PLAYER_ANIBND)
         && let Ok(bytes) = vfs.read_decompressed(&vp)
@@ -813,6 +830,28 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
                 && let Ok(bundle) = MorphemeBundle::parse_simple_bundle(&raw)
             {
+                match ds2_formats::morpheme_network::MorphemeNetwork::parse(&bundle, &raw) {
+                    Ok(net) => {
+                        use ds2_formats::morpheme_network::Kind;
+                        info!(
+                            nodes = net.nodes.len(),
+                            machines = net
+                                .nodes
+                                .iter()
+                                .filter(|n| matches!(n.kind, Kind::Machine(_)))
+                                .count(),
+                            controls = net
+                                .nodes
+                                .iter()
+                                .filter(|n| matches!(n.kind, Kind::Control(_)))
+                                .count(),
+                            messages = net.messages.len(),
+                            "loaded player NetworkDef"
+                        );
+                        graph = Some(ds2_core::morpheme_runtime::MorphemeRuntime::new(net));
+                    }
+                    Err(error) => warn!(%error,"player graph unavailable, using legacy movesets"),
+                }
                 timelines = load_timelines(vfs, "timeact/chr/c000100_pl.tae", &bundle, &raw, &bnd);
                 if let Some(first_rig) = bundle.rigs.first() {
                     info!(
@@ -867,6 +906,13 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         })
         .collect();
     let mut assets = LoadedPlayerAssets {
+        graph,
+        use_graph: true,
+        graph_routes: HashMap::new(),
+        graph_guard: None,
+        graph_parry: None,
+        graph_pose: None,
+        graph_arms: [None; 2],
         timelines,
         skeleton_slots,
         part_skins,

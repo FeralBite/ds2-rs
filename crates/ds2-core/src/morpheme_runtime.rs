@@ -1,0 +1,704 @@
+//! Deterministic, single-leaf subset of the Morpheme network.
+use crate::equipment::{Gear, InventoryCatalog, PlayerLoadout, WeaponStance};
+use ds2_formats::morpheme_network::*;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub path: Vec<u16>,
+    pub clip: u32,
+    pub seconds: f32,
+    pub looping: bool,
+}
+#[derive(Clone, Debug)]
+pub struct AttackRoute {
+    pub machine: u16,
+    pub source: u16,
+    pub transition: u16,
+    pub state: u16,
+    pub motion: u32,
+    pub selection: Selection,
+}
+#[derive(Clone, Debug)]
+pub struct Playback {
+    pub selection: Selection,
+    pub elapsed: f32,
+    pub normalized: f32,
+    pub complete: bool,
+    pub blend: f32,
+    pub speed: f32,
+}
+#[derive(Clone, Debug)]
+pub struct MorphemeRuntime {
+    pub network: Arc<MorphemeNetwork>,
+    controls: BTreeMap<u16, Value>,
+    messages: BTreeSet<u32>,
+    states: BTreeMap<u16, u16>,
+    timers: BTreeMap<u16, (f32, f32)>,
+    pub playback: Option<Playback>,
+    /// Machine and destination node for the last accepted hand request.
+    pub attack_entry: Option<(u16, u16)>,
+    attack_machines: Arc<[u16]>,
+}
+fn number(v: Value) -> Option<f64> {
+    Some(match v {
+        Value::Int(i) => i as f64,
+        Value::Float(x) => x as f64,
+        Value::Bool(b) => u8::from(b) as f64,
+        _ => return None,
+    })
+}
+impl MorphemeRuntime {
+    pub fn new(network: MorphemeNetwork) -> Self {
+        let controls = network
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                if let Kind::Control(v) = n.kind {
+                    Some((n.id, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let attack_machines = network
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let Kind::Machine(m) = &n.kind else {
+                    return None;
+                };
+                m.conditions
+                    .iter()
+                    .any(|c| matches!(c.test, Test::Control(29, Compare::Eq, _)))
+                    .then_some(n.id)
+            })
+            .collect();
+        Self {
+            attack_entry: None,
+            attack_machines,
+            network: Arc::new(network),
+            controls,
+            messages: BTreeSet::new(),
+            states: BTreeMap::new(),
+            timers: BTreeMap::new(),
+            playback: None,
+        }
+    }
+    pub fn set(&mut self, id: u16, value: Value) {
+        self.controls.insert(id, value);
+    }
+    pub fn request(&mut self, message: u32) {
+        self.messages.insert(message);
+    }
+    fn matches(&self, c: &Condition, events: &[u32]) -> bool {
+        let yes = match c.test {
+            Test::Unknown => return false,
+            Test::Message(id) => self.messages.contains(&id),
+            Test::Event(id) => events.contains(&id),
+            Test::EventRange(a, b) => events.iter().any(|x| (a..=b).contains(x)),
+            Test::AtEnd => self.playback.as_ref().is_some_and(|p| p.complete),
+            Test::Progress(x) => self.playback.as_ref().is_some_and(|p| p.normalized >= x),
+            Test::Control(id, op, v) => {
+                let (Some(x), Some(y)) =
+                    (self.controls.get(&id).copied().and_then(number), number(v))
+                else {
+                    return false;
+                };
+                match op {
+                    Compare::Eq => x == y,
+                    Compare::Ne => x != y,
+                    Compare::Lt => x < y,
+                    Compare::Le => x <= y,
+                    Compare::Gt => x > y,
+                    Compare::Ge => x >= y,
+                }
+            }
+        };
+        yes != c.invert
+    }
+    fn node(&self, id: u16) -> Option<&NodeDef> {
+        self.network.nodes.get(id as usize)
+    }
+    fn select(&self, mut id: u16, mut path: Vec<u16>, pose: bool) -> Option<Selection> {
+        while path.len() < 64 && !path.contains(&id) {
+            let n = self.node(id)?;
+            path.push(id);
+            id = match &n.kind {
+                Kind::Leaf {
+                    clip,
+                    seconds,
+                    looping,
+                } if seconds.is_finite() && *seconds > 0. => {
+                    return Some(Selection {
+                        path,
+                        clip: *clip,
+                        seconds: *seconds,
+                        looping: *looping,
+                    });
+                }
+                Kind::Machine(m) => {
+                    m.states
+                        .get(*self.states.get(&id).unwrap_or(&m.initial) as usize)?
+                        .node
+                }
+                Kind::Switch(values) => {
+                    let x = number(*self.controls.get(&n.inputs.first()?.0)?)? as f32;
+                    let index = values
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| (**a - x).abs().total_cmp(&(**b - x).abs()))?
+                        .0;
+                    *n.children
+                        .get(if index == n.children.len() { 0 } else { index })?
+                }
+                Kind::Network => *n.children.first()?,
+                // For the attack branch the first input is the action. Stance
+                // filters instead overlay their second input over shared locomotion.
+                Kind::Opaque(_) if n.type_id == 114 && pose => *n.children.get(1)?,
+                Kind::Opaque(_) if matches!(n.type_id, 107 | 114 | 125 | 135) => {
+                    *n.children.first()?
+                }
+                _ => return None,
+            };
+        }
+        None
+    }
+    fn next(
+        &self,
+        m: &StateMachineDef,
+        current: u16,
+        events: &[u32],
+        required_message: Option<u32>,
+    ) -> Option<(u16, f32)> {
+        let state = m.states.get(current as usize)?;
+        state.exits.iter().chain(&m.global.exits).find_map(|&k| {
+            let edge = m.states.get(k as usize)?;
+            if let Some(message) = required_message
+                && !edge.requires.iter().any(|&k| {
+                    m.conditions
+                        .get(k as usize)
+                        .is_some_and(|c| matches!(c.test,Test::Message(x) if x==message))
+                })
+            {
+                return None;
+            }
+            if !edge.requires.iter().all(|&j| {
+                m.conditions
+                    .get(j as usize)
+                    .is_some_and(|c| self.matches(c, events))
+            }) {
+                return None;
+            }
+            let n = self.node(edge.node)?;
+            let Kind::Transition { duration, .. } = n.kind else {
+                return None;
+            };
+            let target = *n.children.get(1)?;
+            Some((
+                m.states.iter().position(|s| s.node == target)? as u16,
+                duration,
+            ))
+        })
+    }
+    // The same hand request occurs at multiple levels. Use the nearest
+    // ancestor accepting it from its entry state, leaving locomotion and
+    // the shared reference/blend nodes to the viewer.
+    fn dispatch_hand(&mut self, machine: u16, left: bool) -> Option<(u16, u16)> {
+        let name = if left { "Attack_L" } else { "Attack_R" };
+        let (&message, _) = self
+            .network
+            .messages
+            .iter()
+            .find(|(_, n)| n.as_str() == name)?;
+        self.request(message);
+        let mut id = machine;
+        let mut result = None;
+        for _ in 0..64 {
+            let Some(node) = self.node(id) else { break };
+            if let Kind::Machine(m) = &node.kind
+                && let Some((to, duration)) = self.next(m, m.initial, &[], Some(message))
+                && let Some(state) = m.states.get(to as usize)
+            {
+                result = Some((id, state.node));
+                self.states.insert(id, to);
+                self.timers.insert(id, (0., duration));
+                break;
+            }
+            id = node.parent;
+        }
+        self.messages.remove(&message);
+        result
+    }
+    /// Step a machine in exit priority order. Event IDs are supplied by the
+    /// caller for the current frame only, including TimeAct handoff windows.
+    pub fn step(&mut self, root: u16, dt: f32, speed: f32, events: &[u32]) -> Option<&Playback> {
+        if !dt.is_finite() || !speed.is_finite() || dt < 0. || speed < 0. {
+            return None;
+        }
+        for (elapsed, _) in self.timers.values_mut() {
+            *elapsed += dt
+        }
+        if let Some(p) = &mut self.playback {
+            p.elapsed += dt * speed;
+            if p.selection.looping {
+                p.elapsed = p.elapsed.rem_euclid(p.selection.seconds)
+            }
+            p.normalized = (p.elapsed / p.selection.seconds).min(1.);
+            p.complete = !p.selection.looping && p.normalized >= 1.;
+        }
+        let mut changed = false;
+        let route = self.select(root, vec![], false);
+        let machines = route.map_or_else(|| vec![root], |s| s.path);
+        for id in machines {
+            let Some(NodeDef {
+                kind: Kind::Machine(m),
+                ..
+            }) = self.network.nodes.get(id as usize)
+            else {
+                continue;
+            };
+            let current = *self.states.get(&id).unwrap_or(&m.initial);
+            let next = self.next(m, current, events, None);
+            if let Some((to, duration)) = next {
+                self.states.insert(id, to);
+                self.timers.insert(id, (0., duration));
+                changed = true;
+                break;
+            }
+        }
+        self.messages.clear();
+        let Some(selection) = self.select(root, vec![], false) else {
+            self.playback = None;
+            return None;
+        };
+        let blend = selection
+            .path
+            .iter()
+            .filter_map(|i| self.timers.get(i))
+            .filter(|(_, d)| *d > 0.)
+            .map(|(t, d)| t / d)
+            .fold(1., f32::min);
+        if changed
+            || self
+                .playback
+                .as_ref()
+                .is_none_or(|p| p.selection.path != selection.path)
+        {
+            self.playback = Some(Playback {
+                selection,
+                elapsed: 0.,
+                normalized: 0.,
+                complete: false,
+                speed,
+                blend,
+            })
+        }
+        let p = self.playback.as_mut()?;
+        p.speed = speed;
+        p.blend = blend;
+        Some(p)
+    }
+    /// Compile a moveset slot from a retail number condition and its category
+    /// switches. Phase 7 still owns when this slot can be entered.
+    pub fn attack(&mut self, code: u32) -> Option<AttackRoute> {
+        if code == 0 {
+            return None;
+        }
+        let category = code / 1_000_000;
+        let number = code % 1_000_000;
+        self.set(28, Value::Float(category as f32));
+        self.set(29, Value::Float(number as f32));
+        let prefix = format!(
+            "a{category:02}_{:02}_{:04}_",
+            number / 10000,
+            number % 10000
+        );
+        for &id in self.attack_machines.iter() {
+            let n = self.node(id)?;
+            let Kind::Machine(m) = &n.kind else { continue };
+            for (source, state) in m.states.iter().enumerate() {
+                for &index in &state.exits {
+                    let edge = m.states.get(index as usize)?;
+                    let Some((&one, [])) = edge.requires.split_first() else {
+                        continue;
+                    };
+                    let c = m.conditions.get(one as usize)?;
+                    if !matches!(c.test, Test::Control(29, Compare::Eq, _))
+                        || c.invert
+                        || !self.matches(c, &[])
+                    {
+                        continue;
+                    }
+                    let trans = self.node(edge.node)?;
+                    if !matches!(trans.kind, Kind::Transition { .. }) {
+                        continue;
+                    }
+                    let target = *trans.children.get(1)?;
+                    if let Some(s) = self.select(target, vec![], false)
+                        && self.network.clips.get(&s.clip)?.starts_with(&prefix)
+                    {
+                        return Some(AttackRoute {
+                            machine: n.id,
+                            source: source as u16,
+                            transition: edge.node,
+                            state: target,
+                            motion: code,
+                            selection: s,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+    /// Enter a prevalidated attack only once Phase 7 accepts it. Use the
+    /// existing action clock so rate changes cannot drift from hit detection.
+    pub fn play_attack(
+        &mut self,
+        route: &AttackRoute,
+        left: bool,
+        frame: u32,
+        seconds: f32,
+        speed: f32,
+    ) -> Option<&Playback> {
+        let entering = frame == 0
+            || self
+                .playback
+                .as_ref()
+                .is_none_or(|p| p.selection.clip != route.selection.clip);
+        if entering {
+            self.playback = None;
+            self.attack_entry = self.dispatch_hand(route.machine, left);
+            self.attack_entry?;
+            self.set(28, Value::Float((route.motion / 1_000_000) as f32));
+            self.set(29, Value::Float((route.motion % 1_000_000) as f32));
+            self.states.insert(route.machine, route.source);
+        }
+        let p = self.step(
+            route.machine,
+            if entering { 0. } else { 1. / 60. },
+            speed,
+            &[],
+        )?;
+        if p.selection.clip != route.selection.clip {
+            self.playback = None;
+            return None;
+        }
+        let p = self.playback.as_mut()?;
+        p.elapsed = seconds;
+        p.normalized = (seconds / p.selection.seconds).clamp(0., 1.);
+        p.complete = !p.selection.looping && p.normalized >= 1.;
+        Some(p)
+    }
+    pub fn control(&self, id: u16) -> Option<Value> {
+        self.controls.get(&id).copied()
+    }
+    pub fn guard(&self, recoil: bool) -> Option<Selection> {
+        let cat = number(self.control(61)?)? as u32;
+        let code = number(self.control(62)?)? as u32;
+        let code = code.checked_add(if recoil { 10 } else { 0 })?;
+        self.switch_clip(
+            61,
+            &format!("a{cat:02}_{:02}_{:04}_", code / 10000, code % 10000),
+        )
+    }
+    pub fn stance(&self, control: u16) -> Option<Selection> {
+        let pose = number(*self.controls.get(&control)?)? as u32;
+        let prefix = format!(
+            "a{:02}_{:02}_{:04}_",
+            pose / 10000,
+            if control == 57 { 45 } else { pose / 100 % 100 },
+            pose % 100
+        );
+        self.switch_clip(control, &prefix).or_else(|| {
+            (control == 56)
+                .then(|| {
+                    self.switch_clip(
+                        control,
+                        &format!("a{:02}_42_{:04}_", pose / 10000, pose % 100),
+                    )
+                })
+                .flatten()
+        })
+    }
+    fn switch_clip(&self, control: u16, prefix: &str) -> Option<Selection> {
+        self.network.nodes.iter().find_map(|n| {
+            if !matches!(n.kind, Kind::Switch(_)) || n.inputs.first()?.0 != control {
+                return None;
+            }
+            let s = self.select(n.id, vec![], true)?;
+            self.network
+                .clips
+                .get(&s.clip)?
+                .starts_with(prefix)
+                .then_some(s)
+        })
+    }
+}
+pub struct WeaponGraphControlBridge;
+impl WeaponGraphControlBridge {
+    /// SotFS has paired rows with the same model and opener but different
+    /// heavy attacks. Infer the off-hand variant only for an unambiguous
+    /// pair. Do not replace the equipped item, its stats, or its costs.
+    pub fn apply_left_variant(l: &mut PlayerLoadout, catalog: &InventoryCatalog) {
+        let Some(w) = l.left[0].as_mut() else { return };
+        if w.class.is_shield() || w.model != w.graph.category {
+            return;
+        }
+        let mut variants = catalog.items(0).iter().filter_map(|item| {
+            let Gear::Hand(v) = item.gear else {
+                return None;
+            };
+            (v.model == w.model
+                && v.class == w.class
+                && v.graph.category.checked_sub(1) == Some(w.graph.category)
+                && v.graph.weapon_type != w.graph.weapon_type
+                && v.motions[0][..2] == w.motions[0][..2]
+                && v.motions[0][2..4] != w.motions[0][2..4]
+                && v.motions[1][..2] == w.motions[1][..2])
+                .then_some(v)
+        });
+        if let (Some(v), None) = (variants.next(), variants.next()) {
+            w.graph = v.graph;
+            w.motions = v.motions;
+            w.speeds = v.speeds;
+            w.defense_motions = v.defense_motions;
+            w.secondary_rates = v.secondary_rates;
+        }
+    }
+
+    pub fn apply(r: &mut MorphemeRuntime, l: &PlayerLoadout) {
+        let right = l.right[0].map(|w| w.graph.poses).unwrap_or_default();
+        let left = l.left[0].map(|w| w.graph.poses).unwrap_or_default();
+        let two = if l.stance() == WeaponStance::TwoHandedLeft {
+            left[3]
+        } else {
+            right[2]
+        };
+        for (id, x) in [
+            (55, right[0]),
+            (56, left[1]),
+            (57, right[6]),
+            (58, left[7]),
+            (59, two),
+            (60, u32::from(l.two_handed())),
+            (172, u32::from(l.stance() == WeaponStance::Powerstance)),
+        ] {
+            r.set(id, Value::Float(x as f32));
+        }
+        let guard = if l.two_handed() {
+            l.primary().map(|w| w.defense_motions[1])
+        } else {
+            l.left[0]
+                .filter(|w| w.class.is_shield())
+                .map(|w| w.defense_motions[0])
+        }
+        .unwrap_or_default();
+        r.set(61, Value::Float((guard / 1_000_000) as f32));
+        r.set(62, Value::Float((guard % 1_000_000) as f32));
+        let load = l.defense_and_load().1;
+        r.set(41, Value::Float(load.equipped_weight));
+        r.set(69, Value::Float(load.roll_distance_multiplier));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires DS2_GAME_DIR"]
+    fn retail_network() {
+        let v = ds2_vfs::VirtualFileSystem::from_env(None).unwrap();
+        for name in ["c1000", "c0001"] {
+            let bytes = v
+                .read_decompressed(
+                    &ds2_vfs::VfsPath::parse(&format!("morpheme4/chr/{name}.anibnd.dcx")).unwrap(),
+                )
+                .unwrap();
+            let binder = ds2_formats::Bnd4Archive::parse(&bytes).unwrap();
+            let raw = binder.entry_bytes_by_path(&format!("{name}.nmb")).unwrap();
+            let g = MorphemeNetwork::parse(
+                &ds2_formats::MorphemeBundle::parse_simple_bundle(&raw).unwrap(),
+                &raw,
+            )
+            .unwrap();
+            let count = |f: fn(&Kind) -> bool| g.nodes.iter().filter(|n| f(&n.kind)).count();
+            let machines = count(|k| matches!(k, Kind::Machine(_)));
+            let controls = count(|k| matches!(k, Kind::Control(_)));
+            println!(
+                "{name} root {} nodes {} machines {machines} controls {controls} messages {} opaque {}",
+                g.root,
+                g.nodes.len(),
+                g.messages.len(),
+                count(|k| matches!(k, Kind::Opaque(_)))
+            );
+            assert!(machines > 0 && controls > 0);
+        }
+    }
+    fn synthetic() -> MorphemeRuntime {
+        let machine = StateMachineDef {
+            initial: 0,
+            global: State::default(),
+            states: vec![
+                State {
+                    node: 1,
+                    exits: vec![3],
+                    ..Default::default()
+                },
+                State {
+                    node: 2,
+                    exits: vec![4, 5],
+                    ..Default::default()
+                },
+                State {
+                    node: 3,
+                    exits: vec![6],
+                    ..Default::default()
+                },
+                State {
+                    node: 4,
+                    requires: vec![0],
+                    ..Default::default()
+                },
+                State {
+                    node: 5,
+                    requires: vec![0, 1],
+                    ..Default::default()
+                },
+                State {
+                    node: 6,
+                    requires: vec![2],
+                    ..Default::default()
+                },
+                State {
+                    node: 7,
+                    requires: vec![2],
+                    ..Default::default()
+                },
+            ],
+            conditions: [Test::Message(9), Test::EventRange(10, 12), Test::AtEnd]
+                .map(|test| Condition {
+                    type_id: 0,
+                    invert: false,
+                    test,
+                })
+                .into(),
+        };
+        let leaf = |clip| Kind::Leaf {
+            clip,
+            seconds: 1.,
+            looping: clip == 0,
+        };
+        let edge = || Kind::Transition {
+            duration: 0.2,
+            sync: false,
+        };
+        let kinds = [
+            Kind::Machine(machine),
+            leaf(0),
+            Kind::Switch(vec![2., 3.]),
+            leaf(3),
+            edge(),
+            edge(),
+            edge(),
+            edge(),
+            leaf(1),
+            leaf(2),
+        ];
+        let nodes = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| NodeDef {
+                id: i as u16,
+                kind,
+                name: String::new(),
+                type_id: 0,
+                flags: 0,
+                parent: 0,
+                inputs: vec![(28, 0)],
+                children: match i {
+                    2 => vec![8, 9],
+                    4 => vec![1, 2],
+                    5 => vec![2, 3],
+                    6 => vec![2, 1],
+                    7 => vec![3, 1],
+                    _ => vec![],
+                },
+            })
+            .collect();
+        MorphemeRuntime::new(MorphemeNetwork {
+            root: 0,
+            nodes,
+            messages: Default::default(),
+            clips: Default::default(),
+        })
+    }
+    #[test]
+    fn controls_progress_and_unsupported_conditions() {
+        let mut r = synthetic();
+        r.set(28, Value::Float(2.));
+        r.set(5, Value::Int(-1));
+        r.set(6, Value::Bool(true));
+        let check = |r: &MorphemeRuntime, test, invert| {
+            r.matches(
+                &Condition {
+                    type_id: 0,
+                    test,
+                    invert,
+                },
+                &[],
+            )
+        };
+        for (op, expected) in [
+            (Compare::Eq, false),
+            (Compare::Ne, true),
+            (Compare::Lt, true),
+            (Compare::Le, true),
+            (Compare::Gt, false),
+            (Compare::Ge, false),
+        ] {
+            assert_eq!(
+                check(&r, Test::Control(5, op, Value::Int(0)), false),
+                expected
+            );
+        }
+        assert!(check(
+            &r,
+            Test::Control(6, Compare::Eq, Value::Bool(false)),
+            true
+        ));
+        assert!(!check(&r, Test::Unknown, true));
+        r.request(9);
+        r.step(0, 0., 1., &[]).unwrap();
+        r.step(0, 0.25, 1., &[]).unwrap();
+        assert!(check(&r, Test::Progress(0.25), false));
+        assert!(!check(&r, Test::AtEnd, false));
+        let n = Arc::make_mut(&mut r.network);
+        n.nodes[2].children = vec![2, 2];
+        assert!(r.step(0, 0., 1., &[]).is_none());
+    }
+    #[test]
+    fn message_switch_cancel_and_return() {
+        for category in [2, 3] {
+            let mut r = synthetic();
+            r.set(28, Value::Float(category as f32));
+            assert_eq!(r.step(0, 2., 1., &[]).unwrap().selection.clip, 0);
+            r.request(9);
+            assert_eq!(r.step(0, 0., 1., &[]).unwrap().selection.clip, category - 1);
+            r.request(9);
+            let p = r.step(0, 0.1, 2., &[]).unwrap();
+            assert_eq!((p.normalized, p.blend), (0.2, 0.5));
+            assert_eq!(
+                r.step(0, 0., 1., &[11]).unwrap().selection.clip,
+                category - 1
+            );
+            r.request(9);
+            assert_eq!(r.step(0, 0., 1., &[11]).unwrap().selection.clip, 3);
+            assert_eq!(r.step(0, 1., 1., &[]).unwrap().selection.clip, 0);
+        }
+    }
+}

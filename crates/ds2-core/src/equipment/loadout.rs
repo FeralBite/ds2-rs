@@ -22,6 +22,10 @@ pub enum WeaponClass {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EquippedWeapon {
+    /// 1H guard, 2H guard, 2H secondary action (category slots 0/10/50/51).
+    pub defense_motions: [u32; 3],
+    pub secondary_rates: [f32; 2],
+    pub graph: ds2_formats::morpheme_network::WeaponGraphParams,
     pub id: u32,
     pub name: &'static str,
     pub model: u32,
@@ -478,6 +482,9 @@ mod tests {
     use WeaponStance::*;
     fn weapon(class: WeaponClass, stamina: f32) -> EquippedWeapon {
         EquippedWeapon {
+            defense_motions: [0; 3],
+            secondary_rates: [1.; 2],
+            graph: Default::default(),
             id: 1,
             name: "test",
             model: 1,
@@ -505,6 +512,83 @@ mod tests {
                 counter_strength: 120,
                 weight: 3.,
             },
+        }
+    }
+
+    #[test]
+    fn graph_controls_follow_synthetic_params_and_hands() {
+        use crate::morpheme_runtime::{MorphemeRuntime, WeaponGraphControlBridge};
+        use ds2_formats::{ParamFile, morpheme_network::*, param::encode_param_table};
+        let table = |name: &str, id, words: &[u32]| {
+            let data: Vec<_> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+            ParamFile::parse(&encode_param_table(
+                name,
+                1,
+                true,
+                false,
+                &[(id, None, &data)],
+            ))
+            .unwrap()
+        };
+        let make = |base| {
+            let weapons = table("WEAPON_PARAM", base, &[0, 0, 0, base + 1, base + 2]);
+            let types = table(
+                "WEAPON_TYPE_PARAM",
+                base + 2,
+                &[
+                    0,
+                    base,
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    0,
+                    0,
+                    base + 6,
+                    base + 7,
+                ],
+            );
+            let mut w = weapon(WeaponClass::Knife, 1.);
+            w.graph = WeaponGraphParams::read(&weapons, &types, base).unwrap();
+            let mut slots = [0; 64];
+            slots[0] = base + 10;
+            slots[10] = base + 11;
+            let actions = table("WEAPON_ACTION_CATEGORY_PARAM", base + 1, &slots);
+            let category = WeaponActionCategoryParam::read(&actions, w.graph.category).unwrap();
+            for (i, slot) in [0, 10].into_iter().enumerate() {
+                let code = base * 1000000 + slot as u32;
+                let motions = table(
+                    "WEAPON_ATTACK_MOTION_PARAM",
+                    base + 10 + i as u32,
+                    &[code, 0, 1f32.to_bits(), 1f32.to_bits()],
+                );
+                w.motions[i][0] = category.motion(&motions, slot).unwrap().0;
+            }
+            w
+        };
+        let mut l = PlayerLoadout::default();
+        l.right[0] = Some(make(3));
+        l.left[0] = Some(make(8));
+        let mut r = MorphemeRuntime::new(MorphemeNetwork {
+            root: 0,
+            nodes: vec![],
+            messages: Default::default(),
+            clips: Default::default(),
+        });
+        for (stance, pose, code) in [
+            (WeaponStance::OneHanded, 5., 3000000),
+            (WeaponStance::TwoHandedRight, 5., 3000010),
+            (WeaponStance::TwoHandedLeft, 11., 8000010),
+        ] {
+            l.stance = stance;
+            WeaponGraphControlBridge::apply(&mut r, &l);
+            for (id, x) in [(55, 3.), (56, 9.), (57, 9.), (58, 15.), (59, pose)] {
+                assert_eq!(r.control(id), Some(Value::Float(x)));
+            }
+            let motion = l.primary().unwrap().motions[usize::from(l.two_handed())][0];
+            assert_eq!(motion, code);
+            assert!(r.attack(motion).is_none());
+            assert_eq!(r.control(28), Some(Value::Float((code / 1000000) as f32)));
+            assert_eq!(r.control(29), Some(Value::Float((code % 1000000) as f32)));
         }
     }
 

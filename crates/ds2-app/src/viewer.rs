@@ -309,6 +309,11 @@ impl ViewerApp {
             KeyCode::F6 => a.swap_armor(),
             KeyCode::F7 => a.toggle_ring(),
             KeyCode::F8 => a.kit.loadout.cycle_test_vitality(),
+            KeyCode::F9 => {
+                a.use_graph = !a.use_graph;
+                a.bind_gear();
+                info!(nmb = a.use_graph, "moveset mode");
+            }
             _ => {
                 let change = match key {
                     KeyCode::Digit1 | KeyCode::Digit2 => GearChange::Cycle {
@@ -537,7 +542,35 @@ impl ViewerApp {
 
     fn update_player_pose(&mut self, stick: Vec2) {
         let dt = FIXED_DT_60HZ;
-        if let Some(assets) = &self.scene.player_assets {
+        if let Some(assets) = &mut self.scene.player_assets {
+            let state = self.player.playback_state;
+            let live = if let Some(r) = assets.graph.as_mut() {
+                if let ActionState::Attack { frame, .. } = state
+                    && let Some(sample) = self.player.bound_sample(state)
+                    && let Some(route) = self
+                        .player
+                        .action_clip(state)
+                        .and_then(|id| assets.graph_routes.get(&id))
+                {
+                    r.play_attack(
+                        route,
+                        self.player.left_attack
+                            || self.player.dual_attack
+                            || assets.kit.loadout.stance()
+                                == ds2_core::equipment::WeaponStance::TwoHandedLeft,
+                        frame,
+                        self.player.attack_seconds(frame + 1),
+                        sample.speed,
+                    )
+                    .map(|p| (p.selection.clip as i32, p.elapsed, p.selection.looping))
+                } else {
+                    r.playback = None;
+                    r.attack_entry = None;
+                    None
+                }
+            } else {
+                None
+            };
             let (wb, palettes, right_sock) = if self.t_pose_enabled {
                 assets.evaluate_t_pose()
             } else {
@@ -555,10 +588,9 @@ impl ViewerApp {
                         let clip = weapon_clip.unwrap_or(self.player.shield_clip);
                         action(clip, ds2_core::timeact::parry_seconds(clip, frame))
                     }
-                    ActionState::GuardRecoil { frame } => action(
-                        assets.kit.loadout.guard_clips().map_or(976, |c| c.1),
-                        frame as f32 * dt,
-                    ),
+                    ActionState::GuardRecoil { frame } => {
+                        action(assets.guard_ids().map_or(976, |c| c.1), frame as f32 * dt)
+                    }
                     ActionState::GuardBroken { frame } => action(658, frame as f32 * dt),
                     ActionState::BackstabAttempt { frame, .. } => action(365, frame as f32 * dt),
                     ActionState::Critical { frame, kind, .. } => {
@@ -587,19 +619,23 @@ impl ViewerApp {
                     | ActionState::Backstep { .. }
                     | ActionState::Attack { .. }) => {
                         self.active_loop_clip = None;
-                        action_sample(&assets.resolved_clips, &self.player, state)
-                            .map(|(key, t, end)| {
-                                (
-                                    Some(key),
-                                    if matches!(state, ActionState::Attack { .. }) {
-                                        end
-                                    } else {
-                                        t
-                                    },
-                                    false,
-                                )
-                            })
-                            .unwrap_or((assets.resolved_clips.idle.as_deref(), 0., false))
+                        if let Some((id, t, looping)) = live {
+                            (assets.clips_by_id.get(&id).map(String::as_str), t, looping)
+                        } else {
+                            action_sample(&assets.resolved_clips, &self.player, state)
+                                .map(|(key, t, end)| {
+                                    (
+                                        Some(key),
+                                        if matches!(state, ActionState::Attack { .. }) {
+                                            end
+                                        } else {
+                                            t
+                                        },
+                                        false,
+                                    )
+                                })
+                                .unwrap_or((assets.resolved_clips.idle.as_deref(), 0., false))
+                        }
                     }
                     ActionState::Jump { .. } => {
                         self.active_loop_clip = None;
@@ -676,9 +712,29 @@ impl ViewerApp {
                 if let Some(rig) = &assets.rig {
                     let loadout = &assets.kit.loadout;
                     let free = ds2_core::defense::free(self.player.playback_state);
+                    if free {
+                        for (side, pose) in assets.graph_arms.iter().enumerate() {
+                            if let Some(pose) = pose
+                                && let Some(key) = assets.clips_by_id.get(&pose.clip)
+                            {
+                                let mut layer = assets.sample_pose(
+                                    Some(key),
+                                    assets.clips[key].duration,
+                                    false,
+                                );
+                                if pose.mirror {
+                                    assets.mirror_parry(&mut layer);
+                                }
+                                ds2_core::animation::arm_stance(rig, &mut target, layer, side == 1);
+                            }
+                        }
+                    }
                     if (free
                         || matches!(self.player.playback_state, ActionState::StanceSwitch { .. }))
-                        && let Some(id) = loadout.stance_clip()
+                        && let Some(id) = assets
+                            .graph_pose
+                            .map(|p| p.clip)
+                            .or_else(|| loadout.stance_clip())
                         && let Some(key) = assets.clips_by_id.get(&id)
                     {
                         // _43_ is a static two-hand pose. _45_ includes the
@@ -838,7 +894,13 @@ impl ViewerApp {
         let rising = input.block && !self.last_block;
         self.last_block = input.block;
         if let Some(a) = &self.scene.player_assets {
-            a.kit.loadout.route_left(&mut input, rising);
+            if a.kit.loadout.two_handed() && a.use_graph && a.graph.is_some() {
+                if self.player.parry_spec.is_none() {
+                    input.shield_bash_pressed |= std::mem::take(&mut input.parry_pressed);
+                }
+            } else {
+                a.kit.loadout.route_left(&mut input, rising);
+            }
         }
         self.encounter.prepare(&mut self.player, &mut input);
         let previous_left = self.shield;
@@ -1162,7 +1224,7 @@ impl ApplicationHandler for ViewerApp {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (off), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
+            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (off), F9=NMB/LEGACY movesets, F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
         );
 
         self.window = Some(window);
@@ -1235,6 +1297,7 @@ impl ApplicationHandler for ViewerApp {
                         | KeyCode::F6
                         | KeyCode::F7
                         | KeyCode::F8
+                        | KeyCode::F9
                             if pressed && !event.repeat =>
                         {
                             self.gear(code, self.input.sprint)

@@ -20,6 +20,7 @@ pub mod flver;
 pub mod fmg;
 pub mod hkx;
 pub mod morpheme;
+pub mod morpheme_network;
 pub mod msb;
 pub mod ngp;
 pub mod param;

@@ -5,34 +5,71 @@ use glam::Quat;
 /// Keep the gait's hips and spine attachment point. Rebase the spine after
 /// any mirroring, then keep the entire authored subtree together. In particular
 /// the head and weapon arm counter-rotate relative to the chest in 1H guard.
-pub fn upper_body(
+pub fn upper_body(rig: &MorphemeRig, base: &mut [LocalPose], overlay: Vec<LocalPose>, weight: f32) {
+    overlay_subtree(rig, base, overlay, weight, "Spine")
+}
+
+/// Preserve the gait and the other hand while applying a single stance.
+pub fn arm_stance(rig: &MorphemeRig, base: &mut [LocalPose], overlay: Vec<LocalPose>, left: bool) {
+    overlay_subtree(
+        rig,
+        base,
+        overlay,
+        1.,
+        if left { "L_Clavicle" } else { "R_Clavicle" },
+    )
+}
+
+fn overlay_subtree(
     rig: &MorphemeRig,
     base: &mut [LocalPose],
     mut overlay: Vec<LocalPose>,
     weight: f32,
+    root: &str,
 ) {
-    let Some(spine) = rig.bone_names.iter().position(|n| n == "Spine") else {
+    let Some(anchor) = rig.bone_names.iter().position(|n| n == root) else {
         return;
     };
     let (Some(gait), Some(layer)) = (rig.world(base), rig.world(&overlay)) else {
         return;
     };
-    if let Ok(parent) = usize::try_from(rig.parent_indices[spine]) {
-        overlay[spine].rotation =
-            Quat::from_mat4(&(gait[parent].inverse() * layer[spine])).normalize();
-        overlay[spine].translation = base[spine].translation;
+    if let Ok(parent) = usize::try_from(rig.parent_indices[anchor]) {
+        overlay[anchor].rotation =
+            Quat::from_mat4(&(gait[parent].inverse() * layer[anchor])).normalize();
+        overlay[anchor].translation = base[anchor].translation;
     }
     for (index, (local, raised)) in base.iter_mut().zip(overlay).enumerate() {
         let mut bone = index;
-        while bone != spine {
+        while bone != anchor {
             let Ok(parent) = usize::try_from(rig.parent_indices[bone]) else {
                 break;
             };
             bone = parent;
         }
-        if bone == spine {
+        if bone == anchor {
             *local = local.blend(raised, weight);
         }
+    }
+}
+
+#[test]
+fn stance_preserves_other_hand_and_spine() {
+    let mut rig = MorphemeRig::from_bone_names(
+        ["Spine", "L_Clavicle", "L_Hand", "R_Clavicle", "R_Hand"]
+            .map(String::from)
+            .to_vec(),
+    );
+    rig.parent_indices = vec![-1, 0, 1, 0, 3];
+    let mut base = vec![LocalPose::at(glam::Vec3::ZERO); 5];
+    let mut overlay = base.clone();
+    overlay[0].rotation = Quat::from_rotation_y(0.7);
+    overlay[4].rotation = Quat::from_rotation_z(0.4);
+    let expected = rig.world(&overlay).unwrap();
+    arm_stance(&rig, &mut base, overlay, false);
+    let result = rig.world(&base).unwrap();
+    assert!(result[4].abs_diff_eq(expected[4], 1e-5));
+    for m in &result[..3] {
+        assert!(m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5));
     }
 }
 

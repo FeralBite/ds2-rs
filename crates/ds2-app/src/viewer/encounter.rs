@@ -496,6 +496,14 @@ impl Encounter {
                 505
             };
         player.parry_spec = l.parry_spec();
+        if let Some(id) = assets.graph_parry
+            && let Some(guard) = l.guard()
+        {
+            let spec = player.parry_spec.get_or_insert(guard);
+            spec.weapon_parry_clip = Some(id);
+        } else if l.two_handed() && player.moveset.shield_bash.is_some() {
+            player.parry_spec = None;
+        }
         self.shield = l.guard().unwrap_or_default();
         self.packets = [
             w.map_or_else(
