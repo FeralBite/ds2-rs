@@ -667,6 +667,47 @@ pub(super) fn draw(
                 state.current_frame(),
             )
         };
+        let route = if !assets.use_graph {
+            "LEGACY".into()
+        } else if assets.graph.is_none() {
+            "LEGACY (NO NMB)".into()
+        } else if let Some(live) = assets.graph.as_ref().and_then(|r| r.playback.as_ref())
+            && let Some(route) = clip.and_then(|id| assets.graph_routes.get(&id))
+        {
+            format!(
+                "NMB S{} N{} C{}",
+                route.state,
+                live.selection.path.last().unwrap(),
+                route.motion / 1_000_000
+            )
+        } else if let Some([pose, _]) = assets.graph_guard
+            && guard.is_some()
+            && clip == guard
+        {
+            format!("NMB S{} N{} C{}", pose.switch, pose.node, pose.category)
+        } else if let Some(id) = assets.graph_parry
+            && clip == Some(id)
+            && let Some(route) = assets.graph_routes.get(&id)
+        {
+            format!(
+                "NMB S{} N{} C{}",
+                route.state,
+                route.selection.path.last().unwrap(),
+                route.motion / 1_000_000
+            )
+        } else if clip.is_none()
+            && ds2_core::defense::free(state)
+            && let Some(pose) = assets
+                .graph_pose
+                .or(assets.graph_arms[0])
+                .or(assets.graph_arms[1])
+        {
+            format!("NMB S{} N{} C{}", pose.switch, pose.node, pose.category)
+        } else if clip.is_some() || !ds2_core::defense::free(state) {
+            "NMB > LEGACY".into()
+        } else {
+            "NMB READY".into()
+        };
         let id = clip.map_or_else(|| "-".into(), |id| id.to_string());
         ui.text(
             34.,
@@ -680,7 +721,7 @@ pub(super) fn draw(
             94.,
             1.7,
             &format!(
-                "Regen {:.2}/s   Load {:.1}%",
+                "Regen {:.2}/s   Load {:.1}%   {route}",
                 p.recovery_rate(enc.blocking),
                 p.equip_load.load_percent
             ),

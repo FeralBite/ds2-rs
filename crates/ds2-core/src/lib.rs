@@ -7,6 +7,7 @@ pub mod combat;
 pub mod defense;
 pub mod equipment;
 pub mod melee;
+pub mod morpheme_runtime;
 pub mod moveset;
 pub mod navmesh;
 pub use moveset::{AttackKind, AttackStepSpec, MovesetSpec};

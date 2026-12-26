@@ -65,6 +65,7 @@ impl Kit {
         let weapons = table("Weapon")?;
         let reinforcements = table("WeaponReinforce")?;
         let scaling = table("WeaponStatsAffect")?;
+        let types = table("WeaponType")?;
         let actions = table("WeaponActionCategory")?;
         let motion = table("WeaponAttackMotion")?;
         let stamina = table("WeaponStaminaCost")?;
@@ -78,9 +79,13 @@ impl Kit {
             let w = weapons.decode_row(id, &WeaponParamRecord::sotfs_paramdef())?;
             let record = WeaponParamRecord::from_param_row(&w)?;
             let model = w.req_i32("Weapon Model ID")?.try_into()?;
-            let category = w.req_i32("Action Category ID")?.try_into()?;
-            let actions = row(&actions, category, 55 * 4)?;
-            let weapon_type = w.req_i32("Weapon Type ID")?.try_into()?;
+            let graph =
+                ds2_formats::morpheme_network::WeaponGraphParams::read(&weapons, &types, id)?;
+            let actions = ds2_formats::morpheme_network::WeaponActionCategoryParam::read(
+                &actions,
+                graph.category,
+            )?;
+            let weapon_type = graph.weapon_type;
             let mut speeds = [[[1.; 2]; 7]; 3];
             let mut motions = [[0; 7]; 3];
             // The first two banks have ten actions each. Dual attacks
@@ -106,15 +111,15 @@ impl Kit {
                     } else {
                         i
                     };
-                    let event = u32::from_le_bytes(actions[4 * i..4 * i + 4].try_into()?);
-                    let Ok(data) = row(&motion, event, 16) else {
-                        continue;
-                    };
-                    motions[bank][slot] = u32::from_le_bytes(data[..4].try_into()?);
-                    speeds[bank][slot] = [number(data, 8)?, number(data, 12)?];
+                    if let Ok((code, rates)) = actions.motion(&motion, i) {
+                        motions[bank][slot] = code;
+                        speeds[bank][slot] = rates;
+                    }
                 }
             }
             let class = WeaponClass::from_motion(weapon_type, motions[0][0]);
+            let defense_motions = [0, if class.is_shield() { 10 } else { 50 }, 51]
+                .map(|slot| actions.motion(&motion, slot).map_or(0, |v| v.0));
             let rid = record.reinforce_id.try_into()?;
             let reinforce = WeaponReinforceRecord::from_param_row(
                 &reinforcements.decode_row(rid, &WeaponReinforceRecord::sotfs_paramdef())?,
@@ -164,6 +169,9 @@ impl Kit {
                 "invalid weapon {id}"
             );
             Ok(EquippedWeapon {
+                defense_motions,
+                secondary_rates: actions.motion(&motion, 51).map_or([1.; 2], |v| v.1),
+                graph,
                 id,
                 name,
                 model,
@@ -382,8 +390,18 @@ impl Kit {
 }
 
 impl LoadedPlayerAssets {
+    fn motion_loadout(&self) -> PlayerLoadout {
+        let mut l = self.kit.loadout.clone();
+        if self.use_graph && self.graph.is_some() {
+            ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply_left_variant(
+                &mut l,
+                &self.kit.catalog,
+            );
+        }
+        l
+    }
     pub(crate) fn moveset(&self, stance: WeaponStance) -> ds2_core::MovesetSpec {
-        let Some(w) = self.kit.loadout.primary() else {
+        let Some(w) = self.motion_loadout().primary() else {
             return ds2_core::MovesetSpec::default();
         };
         let clips = if stance == WeaponStance::Powerstance {
@@ -395,7 +413,7 @@ impl LoadedPlayerAssets {
     }
     pub(crate) fn left_moveset(&self) -> Option<ds2_core::MovesetSpec> {
         Some(self.fit_moveset(
-            self.kit.loadout.left_melee()?,
+            self.motion_loadout().left_melee()?,
             WeaponStance::OneHanded,
             &self.resolved_clips.left,
         ))
@@ -407,6 +425,9 @@ impl LoadedPlayerAssets {
         clips: &HashMap<AttackKind, String>,
     ) -> ds2_core::MovesetSpec {
         let mut result = w.moveset(stance);
+        if clips.contains_key(&AttackKind::ShieldBash) && result.shield_bash.is_none() {
+            result.shield_bash = result.r2_chain.first().copied();
+        }
         for (&kind, name) in clips {
             // Preserve the measured dagger contacts, including its opener.
             if !(w.class == WeaponClass::Knife
@@ -435,7 +456,12 @@ impl LoadedPlayerAssets {
                     AttackKind::RollingAttack => 5,
                     AttackKind::BackstepAttack => 6,
                 };
-                result.apply_motion(kind, w.speeds[bank][slot], self.timelines.get(&id));
+                let rates = if kind == AttackKind::ShieldBash && !w.class.is_shield() {
+                    w.secondary_rates
+                } else {
+                    w.speeds[bank][slot]
+                };
+                result.apply_motion(kind, rates, self.timelines.get(&id));
             }
         }
         result
@@ -626,9 +652,13 @@ impl LoadedPlayerAssets {
     }
     /// Keep the two-handed grip facing the authored direction even when
     /// the pelvis twists underneath it during the dash and strafe cycles.
+    pub(crate) fn guard_ids(&self) -> Option<(i32, i32)> {
+        self.graph_guard
+            .map(|[a, b]| (a.clip, b.clip))
+            .or_else(|| self.kit.loadout.guard_clips())
+    }
     pub(crate) fn guard_clip(&self) -> Option<&str> {
-        let l = &self.kit.loadout;
-        let (id, _) = l.guard_clips()?;
+        let (id, _) = self.guard_ids()?;
         self.clips_by_id.get(&id).map(String::as_str)
     }
 
@@ -680,7 +710,74 @@ impl LoadedPlayerAssets {
             .cloned()
     }
     pub(crate) fn bind_gear(&mut self) {
-        let l = &self.kit.loadout;
+        let l = &self.motion_loadout();
+        self.graph_routes.clear();
+        self.graph_pose = None;
+        self.graph_arms = [None; 2];
+        self.graph_guard = None;
+        self.graph_parry = None;
+        let mut routes = HashMap::new();
+        let mut secondary = None;
+        let mut graph = self.graph.as_ref().filter(|_| self.use_graph).cloned();
+        if let Some(r) = &mut graph {
+            ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply(r, l);
+            let bind = |s: ds2_core::morpheme_runtime::Selection| {
+                let id = i32::try_from(s.clip).ok()?;
+                let key = self.clips_by_id.get(&id)?;
+                let name = r.network.clips.get(&s.clip)?.strip_suffix(".nsa")?;
+                if !key.eq_ignore_ascii_case(name) {
+                    return None;
+                }
+                Some(GraphPose {
+                    clip: id,
+                    switch: *s.path.first()?,
+                    node: *s.path.last()?,
+                    category: name.get(1..3)?.parse().ok()?,
+                    mirror: s
+                        .path
+                        .iter()
+                        .any(|&id| r.network.nodes[id as usize].type_id == 135),
+                })
+            };
+            if l.two_handed() || l.stance() == WeaponStance::Powerstance {
+                self.graph_pose = r
+                    .stance(if l.two_handed() { 59 } else { 57 })
+                    .and_then(bind);
+            } else {
+                self.graph_arms = [
+                    l.right[0].and_then(|_| r.stance(55)).and_then(bind),
+                    l.left[0].and_then(|_| r.stance(56)).and_then(bind),
+                ];
+            }
+            if l.guard().is_some()
+                && let Some(raise) = r.guard(false).and_then(bind)
+                && let Some(recoil) = r.guard(true).and_then(bind)
+                && self.timelines.contains_key(&raise.clip)
+                && self.timelines.contains_key(&recoil.clip)
+            {
+                self.graph_guard = Some([raise, recoil]);
+            }
+            // Slot 51 can request a parry, a strike, or another guard.
+            // Only override the verified handler when the bound TAE
+            // actually has the corresponding window.
+            if l.two_handed()
+                && let Some(w) = l.primary()
+                && !w.class.is_shield()
+                && let Some(route) = r.attack(w.defense_motions[2])
+                && let Ok(id) = i32::try_from(route.selection.clip)
+                && let Some(key) = self.clips_by_id.get(&id)
+                && let Some(t) = self.timelines.get(&id)
+                && t.id == route.motion
+            {
+                if !t.parries.is_empty() {
+                    routes.insert(id, route);
+                    self.graph_parry = Some(id);
+                } else if !t.hits.is_empty() {
+                    secondary = Some(key.clone());
+                    routes.insert(id, route);
+                }
+            }
+        }
         self.right_weapon = l.primary().and_then(|w| self.kit.mesh(w));
         self.shield = l.left[0]
             .filter(|_| !l.two_handed())
@@ -700,7 +797,22 @@ impl LoadedPlayerAssets {
             return;
         };
         use AttackKind::*;
-        let resolve = |code| self.motion_clip(code);
+        let enabled = graph.is_some();
+        let mut resolve = |code| {
+            if let Some(r) = &mut graph
+                && let Some(s) = r.attack(code)
+                && let Ok(id) = i32::try_from(s.selection.clip)
+                && let Some(key) = self.clips_by_id.get(&id)
+                && r.network.clips[&s.selection.clip]
+                    .strip_suffix(".nsa")
+                    .is_some_and(|name| key.eq_ignore_ascii_case(name))
+                && self.timelines.contains_key(&id)
+            {
+                routes.insert(id, s);
+                return Some(key.to_owned());
+            }
+            self.motion_clip(code)
+        };
         let mut attacks = HashMap::new();
         let mut dual = HashMap::new();
         let mut left = HashMap::new();
@@ -750,9 +862,21 @@ impl LoadedPlayerAssets {
         } else if l.two_handed() && primary.class == WeaponClass::Shield {
             // Slot 51 uses the fist strike for Small Leather and the shield slam for Drangleic.
             let id = if primary.model == 1010 { 310 } else { 312 };
-            if let Some(name) = self.clips_by_id.get(&id) {
-                attacks.insert(ShieldBash, name.clone());
+            if let Some(name) = enabled
+                .then(|| resolve(primary.defense_motions[2]))
+                .flatten()
+                .or_else(|| self.clips_by_id.get(&id).cloned())
+            {
+                attacks.insert(ShieldBash, name);
             }
+        }
+        if let Some(name) = secondary {
+            attacks.insert(ShieldBash, name);
+        }
+        self.graph_routes = routes;
+        if let Some(mut r) = graph {
+            r.playback = None;
+            self.graph = Some(r);
         }
         // Sample every other tick through the first swing. Cache by model
         // as well as clip because several weapons share animations.
@@ -1371,5 +1495,199 @@ fn retail_shield_guard_and_bash() {
             }
         }
         a.kit.loadout.toggle(false);
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation key"]
+fn retail_graph_routes() {
+    let v = VirtualFileSystem::from_env(None).unwrap();
+    let mut a = load_player_assets(&v).unwrap();
+    let mut chains = std::collections::HashSet::new();
+    let mut codes = std::collections::BTreeSet::new();
+    for item in a.kit.catalog.items(0) {
+        let Gear::Hand(w) = item.gear else { continue };
+        if (20..=37).contains(&(w.motions[0][0] / 1_000_000)) {
+            codes.extend(w.motions.into_iter().flatten().filter(|&x| x != 0));
+        }
+    }
+    let r = a.graph.as_mut().unwrap();
+    let missing = codes
+        .iter()
+        .copied()
+        .filter(|&code| r.attack(code).is_none())
+        .collect::<Vec<_>>();
+    println!("coverage {} unique codes, missing {missing:?}", codes.len());
+    let mut variants = 0;
+    for item in a.kit.catalog.items(0) {
+        let Gear::Hand(w) = item.gear else { continue };
+        let mut l = a.kit.loadout.clone();
+        l.left[0] = Some(w);
+        ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply_left_variant(
+            &mut l,
+            &a.kit.catalog,
+        );
+        if l.left[0].unwrap().graph.category != w.graph.category {
+            variants += 1;
+            assert_eq!(item.name, "Majestic Greatsword");
+        }
+    }
+    assert_eq!(variants, 1);
+    for name in [
+        "Dagger",
+        "Longsword",
+        "Uchigatana",
+        "Twinblade",
+        "Spear",
+        "Halberd",
+        "Whip",
+        "Havel's Greatshield",
+        "Santier's Spear",
+        "Majestic Greatsword",
+        "Bone Fist",
+    ] {
+        let items: Vec<_> = a
+            .kit
+            .catalog
+            .items(0)
+            .iter()
+            .filter(|i| i.name == name)
+            .map(|i| i.gear)
+            .collect();
+        assert!(!items.is_empty(), "{name}");
+        for item in items {
+            let Gear::Hand(w) = item else { panic!() };
+            a.kit.loadout.right[0] = Some(w);
+            for bank in 0..2 {
+                a.bind_gear();
+                if bank == 1 {
+                    assert!(a.graph_pose.is_some(), "{name} stance");
+                    assert!(a.graph_guard.is_some(), "{name} guard");
+                } else {
+                    assert!(a.graph_arms[0].is_some(), "{name} arm");
+                }
+                let mut chain = vec![];
+                for kind in [
+                    AttackKind::Light(0),
+                    AttackKind::Light(1),
+                    AttackKind::Heavy(0),
+                ] {
+                    let key = &a.resolved_clips.attacks[&kind];
+                    let id = a.clips[key].clip_id.unwrap();
+                    let route = a
+                        .graph_routes
+                        .get(&id)
+                        .unwrap_or_else(|| panic!("{name} {bank} {kind:?} {id}"));
+                    let r = a.graph.as_mut().unwrap();
+                    let live = r.play_attack(route, false, 0, 0., 1.).unwrap();
+                    assert_eq!(live.selection.clip, id as u32);
+                    assert_eq!(a.timelines[&id].id, route.motion);
+                    let live = r.play_attack(route, false, 1, 1. / 60., 1.).unwrap();
+                    assert!(live.normalized > 0.);
+                    chain.push((
+                        id,
+                        a.timelines[&id].id,
+                        route.state,
+                        *live.selection.path.last().unwrap(),
+                    ));
+                }
+                println!(
+                    "{name} {} cat {} bank {bank} {chain:?} pose {:?}",
+                    w.id, w.graph.category, a.graph_pose
+                );
+                chains.insert(chain);
+                let mut nmb = a.resolved_clips.attacks.clone();
+                // The legacy melee bank has no separate secondary strike.
+                if !w.class.is_shield()
+                    && let Some(key) = nmb.remove(&AttackKind::ShieldBash)
+                {
+                    assert_eq!(bank, 1);
+                    let id = a.clips[&key].clip_id.unwrap();
+                    assert_eq!(a.timelines[&id].id, w.defense_motions[2]);
+                    assert!(!a.timelines[&id].hits.is_empty());
+                }
+                a.use_graph = false;
+                a.bind_gear();
+                assert!(a.graph_routes.is_empty() && a.graph_pose.is_none());
+                assert_eq!(a.resolved_clips.attacks, nmb);
+                a.use_graph = true;
+                a.kit.loadout.toggle(false);
+            }
+        }
+    }
+    assert!(chains.len() >= 6);
+    let mut paired = a.kit.catalog.items(0).iter().filter_map(|item| {
+        let Gear::Hand(w) = item.gear else {
+            return None;
+        };
+        (item.name == "Majestic Greatsword").then_some(w)
+    });
+    let base = paired.next().unwrap();
+    let alt = paired.next().unwrap();
+    a.kit.loadout.left[0] = Some(base);
+    a.bind_gear();
+    let heavy = AttackKind::Heavy(0);
+    let id = a.left_moveset().unwrap().step(heavy).unwrap().clip.unwrap();
+    assert_eq!(a.graph_routes[&id].motion, alt.motions[0][2]);
+    assert_eq!(a.timelines[&id].id, alt.motions[0][2]);
+    assert_eq!(a.kit.loadout.left[0].unwrap().id, base.id);
+    a.use_graph = false;
+    a.bind_gear();
+    let legacy = a.left_moveset().unwrap().step(heavy).unwrap().clip.unwrap();
+    assert_eq!(a.timelines[&legacy].id, base.motions[0][2]);
+    a.use_graph = true;
+    a.kit.loadout.toggle(true);
+    a.bind_gear();
+    assert_eq!(a.kit.loadout.stance(), WeaponStance::TwoHandedLeft);
+    let special = a
+        .moveset(a.kit.loadout.stance())
+        .step(AttackKind::ShieldBash)
+        .unwrap()
+        .clip
+        .unwrap();
+    assert_eq!(a.timelines[&special].id, alt.defense_motions[2]);
+    println!(
+        "left variant heavy {id}/{} secondary {special}/{}",
+        a.timelines[&id].id, a.timelines[&special].id
+    );
+    assert!(a.graph_parry.is_none());
+    a.kit.loadout.toggle(false);
+    let w = a.kit.loadout.right[0].take().unwrap();
+    a.kit.loadout.left[0] = Some(w);
+    a.bind_gear();
+    let id = a.clips[&a.resolved_clips.left[&AttackKind::Light(0)]]
+        .clip_id
+        .unwrap();
+    let route = &a.graph_routes[&id];
+    let r = a.graph.as_mut().unwrap();
+    assert!(r.play_attack(route, true, 0, 0., 1.).is_some());
+    assert!(r.attack_entry.is_some());
+    a.kit.loadout.toggle(true);
+    a.bind_gear();
+    assert_eq!(a.kit.loadout.stance(), WeaponStance::TwoHandedLeft);
+    assert!(a.graph_pose.is_some());
+    a.kit.loadout.toggle(false);
+    a.kit.loadout.right[0] = Some(w);
+    a.kit.loadout.attrs.strength = 99;
+    a.kit.loadout.attrs.dexterity = 99;
+    a.kit.loadout.toggle(true);
+    a.bind_gear();
+    assert_eq!(a.kit.loadout.stance(), WeaponStance::Powerstance);
+    for kind in [
+        AttackKind::Light(0),
+        AttackKind::Light(1),
+        AttackKind::Heavy(0),
+    ] {
+        let key = &a.resolved_clips.dual[&kind];
+        let id = a.clips[key].clip_id.unwrap();
+        let route = &a.graph_routes[&id];
+        assert_eq!(a.timelines[&id].id, route.motion);
+        assert!(
+            a.graph
+                .as_mut()
+                .unwrap()
+                .play_attack(route, true, 0, 0., 1.)
+                .is_some()
+        );
     }
 }
