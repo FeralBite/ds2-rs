@@ -32,6 +32,16 @@ impl Contact {
 }
 
 impl Sweep {
+    /// Short capsule centered on the palm. The radius approximates a closed fist.
+    pub fn fist([from, to]: [glam::Mat4; 2]) -> Self {
+        let palm = |m: glam::Mat4| [-0.02, 0.02].map(|y| m.transform_point3(Vec3::Y * y));
+        Self {
+            start: palm(from),
+            end: palm(to),
+            radius: 0.09,
+        }
+    }
+
     fn at(self, t: f32) -> Segment {
         let point = |i: usize| Vector::from_array(self.start[i].lerp(self.end[i], t).to_array());
         Segment::new(point(0), point(1))

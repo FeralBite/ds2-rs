@@ -321,6 +321,11 @@ impl ViewerApp {
                     },
                     _ => GearChange::Toggle { hold },
                 };
+                if let GearChange::Cycle { left } = change
+                    && !a.kit.loadout.can_cycle(left)
+                {
+                    return;
+                }
                 let action = a.kit.loadout.switch_action(change);
                 let _ = self.player.state_machine.transition(action);
                 return;
@@ -545,21 +550,30 @@ impl ViewerApp {
         if let Some(assets) = &mut self.scene.player_assets {
             let state = self.player.playback_state;
             let live = if let Some(r) = assets.graph.as_mut() {
-                if let ActionState::Attack { frame, .. } = state
+                if let ActionState::Attack { frame, .. } | ActionState::Parry { frame, .. } = state
                     && let Some(sample) = self.player.bound_sample(state)
                     && let Some(route) = self
                         .player
                         .action_clip(state)
                         .and_then(|id| assets.graph_routes.get(&id))
                 {
+                    let parry = matches!(state, ActionState::Parry { .. });
+                    let left = assets.kit.loadout.stance()
+                        == ds2_core::equipment::WeaponStance::TwoHandedLeft
+                        || if parry {
+                            !assets.kit.loadout.two_handed()
+                        } else {
+                            self.player.left_attack || self.player.dual_attack
+                        };
                     r.play_attack(
                         route,
-                        self.player.left_attack
-                            || self.player.dual_attack
-                            || assets.kit.loadout.stance()
-                                == ds2_core::equipment::WeaponStance::TwoHandedLeft,
+                        left,
                         frame,
-                        self.player.attack_seconds(frame + 1),
+                        if parry {
+                            sample.now
+                        } else {
+                            self.player.attack_seconds(frame + 1)
+                        },
                         sample.speed,
                     )
                     .map(|p| (p.selection.clip as i32, p.elapsed, p.selection.looping))
@@ -706,6 +720,12 @@ impl ViewerApp {
                     }
                 ) || (matches!(self.player.playback_state, ActionState::Attack { .. })
                     && self.player.left_attack)
+                    || (matches!(
+                        state,
+                        ActionState::Attack { .. } | ActionState::Parry { .. }
+                    ) && assets.kit.loadout.stance()
+                        == ds2_core::equipment::WeaponStance::TwoHandedLeft
+                        && assets.kit.loadout.primary().is_none())
                 {
                     assets.mirror_parry(&mut target);
                 }
@@ -803,6 +823,22 @@ impl ViewerApp {
                         assets.item_transform(socket, false, &wb),
                     )
                 });
+            // Mesh transforms stay in GPU attachment order. Combat also needs
+            // animated sockets for empty hands, which have no GPU attachment.
+            self.encounter.attachments = [self.weapon, self.shield];
+            for (item, dummy) in self
+                .encounter
+                .attachments
+                .iter_mut()
+                .zip(assets.kit.loadout.fist_sockets())
+            {
+                if let Some(id) = dummy {
+                    *item = assets
+                        .skeleton
+                        .socket_world_matrix(id, &wb)
+                        .map(|m| self.player.world_matrix() * m);
+                }
+            }
         }
     }
 
@@ -903,8 +939,7 @@ impl ViewerApp {
             }
         }
         self.encounter.prepare(&mut self.player, &mut input);
-        let previous_left = self.shield;
-        let previous = self.weapon;
+        let [previous, previous_left] = self.encounter.attachments;
         self.player
             .step_with_motion(&self.collision_world, &input, |player| {
                 action_motion(self.scene.player_assets.as_ref()?, player)
@@ -930,7 +965,7 @@ impl ViewerApp {
             }
         }
         self.update_player_pose(move_vec);
-        self.encounter.attachments = [self.weapon, self.shield];
+        let [primary, secondary] = self.encounter.attachments;
         self.encounter.guard_item = if (self.encounter.blocking
             && ds2_core::defense::free(self.player.playback_state))
             || matches!(self.player.playback_state, ActionState::Parry { .. })
@@ -941,9 +976,9 @@ impl ViewerApp {
                 .as_ref()
                 .is_some_and(|a| a.kit.loadout.two_handed())
             {
-                self.weapon
+                primary
             } else {
-                self.shield
+                secondary
             }
         } else {
             None
@@ -957,8 +992,8 @@ impl ViewerApp {
                     .map(|(a, b)| [a, b])
             };
             let sweeps = [
-                sweep(right, previous, self.weapon),
-                sweep(left, previous_left, self.shield),
+                sweep(right, previous, primary),
+                sweep(left, previous_left, secondary),
             ];
             self.encounter.tick(
                 &mut self.collision_world,

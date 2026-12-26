@@ -22,7 +22,7 @@ pub enum WeaponClass {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EquippedWeapon {
-    /// 1H guard, 2H guard, 2H secondary action (category slots 0/10/50/51).
+    /// 1H defense (guard or bare parry), 2H guard and 2H secondary action.
     pub defense_motions: [u32; 3],
     pub secondary_rates: [f32; 2],
     pub graph: ds2_formats::morpheme_network::WeaponGraphParams,
@@ -122,6 +122,7 @@ pub struct PlayerLoadout {
     /// Head, chest, hands and legs, in retail slot order.
     pub armor: [Option<ArmorPiece>; 4],
     pub rings: [Option<EquippedRing>; 4],
+    unarmed: Option<EquippedWeapon>,
     stance: WeaponStance,
     active: [usize; 2],
     pub spell: Option<u32>,
@@ -150,6 +151,83 @@ pub fn strafe_clip(stick: glam::Vec2) -> i32 {
 }
 
 impl PlayerLoadout {
+    /// Keep the combat profile separate from inventory, meshes and equip load.
+    pub fn set_unarmed(&mut self, weapon: EquippedWeapon) {
+        self.unarmed = Some(weapon);
+    }
+
+    pub fn unarmed(&self) -> EquippedWeapon {
+        self.unarmed.unwrap_or_else(|| EquippedWeapon {
+            id: 0,
+            model: 0,
+            name: "Unarmed",
+            class: WeaponClass::Other(0),
+            graph: Default::default(),
+            guard: Default::default(),
+            defense_motions: [1_010_003, 0, 1_010_003],
+            secondary_rates: [1.; 2],
+            stamina: 12.,
+            costs: [[1.; 10]; 3],
+            speeds: [[[1.; 2]; 7]; 3],
+            // Synthetic motion identifiers for simulations without regulation.
+            motions: [[
+                1_010_001, 1_010_002, 1_010_004, 1_010_005, 1_010_001, 1_010_001, 1_010_001,
+            ]; 3],
+            spec: WeaponSpec {
+                req_str: 0,
+                req_dex: 0,
+                req_int: 0,
+                req_fth: 0,
+                base_damage: ElementalSplit {
+                    physical: 12.,
+                    ..Default::default()
+                },
+                scaling: Default::default(),
+                physical_type: PhysicalDamageType::Strike,
+                poise_damage: 5.,
+                counter_strength: 100,
+                weight: 0.,
+            },
+        })
+    }
+
+    pub fn combat_primary(&self) -> EquippedWeapon {
+        self.primary().unwrap_or_else(|| self.unarmed())
+    }
+
+    pub fn combat_left(&self) -> EquippedWeapon {
+        self.left[0].unwrap_or_else(|| self.unarmed())
+    }
+
+    /// c0001 palm dummies in AttackCtrl channel order. In the paired
+    /// fist clips selector 5 extends the right hand and 0 extends the left.
+    pub fn fist_sockets(&self) -> [Option<i16>; 2] {
+        use WeaponStance::*;
+        match self.stance() {
+            Powerstance if self.primary().is_none() => [Some(2), Some(1)],
+            TwoHandedLeft => [self.left[0].is_none().then_some(2), None],
+            TwoHandedRight => [self.right[0].is_none().then_some(1), None],
+            _ => [
+                self.right[0].is_none().then_some(1),
+                self.left[0].is_none().then_some(2),
+            ],
+        }
+    }
+
+    pub fn unarmed_parry_motion(&self) -> Option<u32> {
+        match self.stance() {
+            WeaponStance::OneHanded if self.left[0].is_none() => {
+                Some(self.unarmed().defense_motions[0])
+            }
+            WeaponStance::TwoHandedLeft | WeaponStance::TwoHandedRight
+                if self.primary().is_none() =>
+            {
+                Some(self.unarmed().defense_motions[2])
+            }
+            _ => None,
+        }
+    }
+
     pub fn apply_change(&mut self, change: GearChange) {
         match change {
             GearChange::Cycle { left } => self.cycle(left),
@@ -192,7 +270,7 @@ impl PlayerLoadout {
     /// c0001 uses shared gait cycles with a separate upper-body stance track.
     pub fn stance_clip(&self) -> Option<i32> {
         use WeaponClass::*;
-        Some(match (self.stance(), self.primary()?.class) {
+        Some(match (self.stance(), self.combat_primary().class) {
             (WeaponStance::OneHanded, _) => return None,
             (WeaponStance::Powerstance, Greatsword) => 99,
             (WeaponStance::Powerstance, _) => 101,
@@ -238,7 +316,7 @@ impl PlayerLoadout {
                 (972, 976)
             }
         } else {
-            let w = self.primary()?;
+            let w = self.combat_primary();
             match w.class {
                 WeaponClass::Greatshield => (951, 957),
                 WeaponClass::Shield if w.model == 1010 => (953, 959),
@@ -265,11 +343,18 @@ impl PlayerLoadout {
     /// Standing startup, active and recovery at 60 Hz (SotFS Parry frame
     /// table, darksouls2.wiki.gg/wiki/Parry). NSA tails extend past recovery.
     pub fn parry_spec(&self) -> Option<ShieldSpec> {
+        if self.unarmed_parry_motion().is_some() {
+            let fist = self.unarmed();
+            return Some(ShieldSpec {
+                stamina_cost: fist.stamina,
+                ..fist.guard
+            });
+        }
         let guard = self.guard()?;
         if !self.two_handed() {
             return (self.left[0]?.class != WeaponClass::Greatshield).then_some(guard);
         }
-        let (clip, startup, active, recovery) = match self.primary()?.class {
+        let (clip, startup, active, recovery) = match self.combat_primary().class {
             WeaponClass::Knife => (508, 12, 8, 42),
             WeaponClass::StraightSword => (505, 18, 6, 35),
             WeaponClass::Greatsword => (347, 30, 10, 39),
@@ -291,6 +376,12 @@ impl PlayerLoadout {
             if self.parry_spec().is_none() {
                 input.shield_bash_pressed = std::mem::take(&mut input.parry_pressed);
             }
+        } else if self.unarmed_parry_motion().is_some() {
+            input.block = false;
+            if rising && !input.parry_pressed {
+                input.left_pressed = true;
+                input.attack_pressed = true;
+            }
         } else if self.left[0].is_some_and(|w| w.class == WeaponClass::Greatshield) {
             if std::mem::take(&mut input.parry_pressed) {
                 input.left_pressed = true;
@@ -310,12 +401,12 @@ impl PlayerLoadout {
     }
 
     pub fn left_melee(&self) -> Option<EquippedWeapon> {
-        self.left[0]
+        Some(self.combat_left())
             .filter(|w| self.stance() == WeaponStance::OneHanded && w.class != WeaponClass::Shield)
     }
     pub fn eligible(&self) -> bool {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
-            return false;
+            return self.right[0].is_none() && self.left[0].is_none();
         };
         !r.class.is_shield()
             && r.class == l.class
@@ -326,8 +417,6 @@ impl PlayerLoadout {
     pub fn stance(&self) -> WeaponStance {
         match self.stance {
             WeaponStance::Powerstance if !self.eligible() => WeaponStance::OneHanded,
-            WeaponStance::TwoHandedLeft if self.left[0].is_none() => WeaponStance::OneHanded,
-            WeaponStance::TwoHandedRight if self.right[0].is_none() => WeaponStance::OneHanded,
             s => s,
         }
     }
@@ -362,6 +451,11 @@ impl PlayerLoadout {
     pub(super) fn settle_stance(&mut self) {
         self.stance = self.stance();
     }
+    pub fn can_cycle(&self, left: bool) -> bool {
+        let slots = if left { &self.left } else { &self.right };
+        slots.iter().any(Option::is_some)
+    }
+
     pub fn cycle(&mut self, left: bool) {
         let slots = if left {
             &mut self.left
@@ -369,13 +463,14 @@ impl PlayerLoadout {
             &mut self.right
         };
         let index = &mut self.active[usize::from(left)];
-        for _ in 0..3 {
-            slots.rotate_left(1);
-            *index = (*index + 1) % 3;
-            if slots[0].is_some() {
-                break;
-            }
-        }
+        // From a weapon take the next slot. From bare hands skip redundant empties.
+        let steps = if slots[0].is_some() {
+            1
+        } else {
+            slots.iter().position(Option::is_some).unwrap_or(0)
+        };
+        slots.rotate_left(steps);
+        *index = (*index + steps) % 3;
         self.stance = self.stance();
     }
     pub fn primary(&self) -> Option<EquippedWeapon> {
@@ -393,7 +488,7 @@ impl PlayerLoadout {
     }
     pub fn guard(&self) -> Option<ShieldSpec> {
         if self.two_handed() {
-            self.primary().map(|w| w.guard)
+            Some(self.combat_primary().guard)
         } else {
             self.left[0]
                 .filter(|w| w.class.is_shield())
@@ -593,6 +688,35 @@ mod tests {
     }
 
     #[test]
+    fn cycle_includes_exactly_one_empty_slot_per_hand() {
+        let w = Some(weapon(WeaponClass::Knife, 12.));
+        for left in [false, true] {
+            for (slots, expected) in [
+                ([w, None, None], &[1, 0][..]),
+                ([w, w, None], &[1, 2, 0]),
+                ([w, None, w], &[1, 2, 0]),
+                ([w, w, w], &[1, 2, 0]),
+                ([None; 3], &[0]),
+            ] {
+                let mut l = PlayerLoadout::default();
+                if left {
+                    l.left = slots;
+                } else {
+                    l.right = slots;
+                }
+                assert_eq!(l.can_cycle(left), slots[0].is_some());
+                for &index in expected.iter().cycle().take(expected.len() * 2) {
+                    l.cycle(left);
+                    assert_eq!(l.active_slot(left), index);
+                    assert_eq!(l.active_slot(!left), 0);
+                    let active = if left { l.left[0] } else { l.right[0] };
+                    assert_eq!(active.is_some(), slots[index].is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn all_slots_have_stable_indices_and_empty_hands_are_safe() {
         let mut l = PlayerLoadout::default();
         for slot in 0..14 {
@@ -641,6 +765,8 @@ mod tests {
         for left in [false, true] {
             let i = if left { 3 } else { 0 };
             l = l.preview(i + 1, None);
+            l.cycle(left);
+            assert_eq!(l.active_slot(left), 1);
             l.cycle(left);
             assert_eq!(l.active_slot(left), 2);
             assert_eq!(l.equipped(i).unwrap().id(), i as u32 + 1);

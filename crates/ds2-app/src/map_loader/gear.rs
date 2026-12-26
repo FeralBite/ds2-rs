@@ -3,6 +3,8 @@ use anyhow::{Result, ensure};
 use ds2_core::{defense::ShieldSpec, equipment::*};
 use ds2_formats::{ParamFile, RegulationKeyConfig, unwrap_regulation_ctr};
 
+const UNARMED: u32 = 3_400_000;
+
 type Mesh = (String, Flver2);
 #[derive(Clone, Debug)]
 pub(crate) struct Kit {
@@ -118,8 +120,12 @@ impl Kit {
                 }
             }
             let class = WeaponClass::from_motion(weapon_type, motions[0][0]);
-            let defense_motions = [0, if class.is_shield() { 10 } else { 50 }, 51]
-                .map(|slot| actions.motion(&motion, slot).map_or(0, |v| v.0));
+            let defense_motions = [
+                if id == UNARMED { 42 } else { 0 },
+                if class.is_shield() { 10 } else { 50 },
+                51,
+            ]
+            .map(|slot| actions.motion(&motion, slot).map_or(0, |v| v.0));
             let rid = record.reinforce_id.try_into()?;
             let reinforce = WeaponReinforceRecord::from_param_row(
                 &reinforcements.decode_row(rid, &WeaponReinforceRecord::sotfs_paramdef())?,
@@ -132,7 +138,7 @@ impl Kit {
             // The other reinforcement channels are potential infusion bases.
             // Preserve the verified uninfused physical kit. For other families
             // retain the split and scaling decoded from the reinforcement row.
-            if !matches!(class, WeaponClass::Other(_)) {
+            if id == UNARMED || !matches!(class, WeaponClass::Other(_)) {
                 spec.base_damage = ElementalSplit {
                     physical: spec.base_damage.physical,
                     ..Default::default()
@@ -248,6 +254,7 @@ impl Kit {
         )?;
         let effects = archive.entry_bytes_by_path("SpEffectRing.emevd")?;
         let mut loadout = PlayerLoadout::default();
+        loadout.set_unarmed(weapon(UNARMED, "Unarmed")?);
         loadout.attrs.strength = 20;
         loadout.attrs.dexterity = 15;
         loadout.attrs.vitality = 22;
@@ -288,7 +295,9 @@ impl Kit {
             });
         };
         for r in &weapons.table().rows {
+            // Internal bare-hand variants have no inventory item or equipment mesh.
             if r.id >= 1_000_000
+                && !(UNARMED..=3_408_000).contains(&r.id)
                 && let Ok(w) = weapon(r.id, "Weapon")
             {
                 add(Gear::Hand(w), w.model, r.id);
@@ -401,9 +410,7 @@ impl LoadedPlayerAssets {
         l
     }
     pub(crate) fn moveset(&self, stance: WeaponStance) -> ds2_core::MovesetSpec {
-        let Some(w) = self.motion_loadout().primary() else {
-            return ds2_core::MovesetSpec::default();
-        };
+        let w = self.motion_loadout().combat_primary();
         let clips = if stance == WeaponStance::Powerstance {
             &self.resolved_clips.dual
         } else {
@@ -693,7 +700,7 @@ impl LoadedPlayerAssets {
         }
     }
 
-    fn motion_clip(&self, code: u32) -> Option<String> {
+    pub(crate) fn motion_clip(&self, code: u32) -> Option<String> {
         if code == 0 {
             return None;
         }
@@ -744,10 +751,7 @@ impl LoadedPlayerAssets {
                     .stance(if l.two_handed() { 59 } else { 57 })
                     .and_then(bind);
             } else {
-                self.graph_arms = [
-                    l.right[0].and_then(|_| r.stance(55)).and_then(bind),
-                    l.left[0].and_then(|_| r.stance(56)).and_then(bind),
-                ];
+                self.graph_arms = [r.stance(55).and_then(bind), r.stance(56).and_then(bind)];
             }
             if l.guard().is_some()
                 && let Some(raise) = r.guard(false).and_then(bind)
@@ -760,10 +764,13 @@ impl LoadedPlayerAssets {
             // Slot 51 can request a parry, a strike, or another guard.
             // Only override the verified handler when the bound TAE
             // actually has the corresponding window.
-            if l.two_handed()
-                && let Some(w) = l.primary()
-                && !w.class.is_shield()
-                && let Some(route) = r.attack(w.defense_motions[2])
+            let w = l.combat_primary();
+            let secondary_motion = if l.two_handed() && !w.class.is_shield() {
+                Some(w.defense_motions[2])
+            } else {
+                l.unarmed_parry_motion()
+            };
+            if let Some(route) = secondary_motion.and_then(|code| r.attack(code))
                 && let Ok(id) = i32::try_from(route.selection.clip)
                 && let Some(key) = self.clips_by_id.get(&id)
                 && let Some(t) = self.timelines.get(&id)
@@ -790,12 +797,7 @@ impl LoadedPlayerAssets {
         };
         self.weapon_grip = grip(&self.right_weapon);
         self.shield_grip = grip(&self.shield);
-        let Some(primary) = l.primary().or_else(|| l.left_melee()) else {
-            self.resolved_clips.attacks.clear();
-            self.resolved_clips.dual.clear();
-            self.resolved_clips.left.clear();
-            return;
-        };
+        let primary = l.combat_primary();
         use AttackKind::*;
         let enabled = graph.is_some();
         let mut resolve = |code| {
@@ -918,9 +920,6 @@ impl LoadedPlayerAssets {
             }
         }
         self.resolved_clips.left = left;
-        if l.primary().is_none() {
-            attacks.clear();
-        }
         self.resolved_clips.attacks = attacks;
         self.resolved_clips.dual = dual;
     }
@@ -1689,5 +1688,85 @@ fn retail_graph_routes() {
                 .play_attack(route, true, 0, 0., 1.)
                 .is_some()
         );
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation key"]
+fn retail_unarmed() {
+    use AttackKind::*;
+    use WeaponStance::*;
+    let v = VirtualFileSystem::from_env(None).unwrap();
+    let mut a = load_player_assets(&v).unwrap();
+    assert!(
+        a.kit
+            .catalog
+            .items(0)
+            .iter()
+            .all(|i| !(UNARMED..=3_408_000).contains(&i.gear.id()))
+    );
+    a.kit.loadout.right[0] = None;
+    a.kit.loadout.left[0] = None;
+    for stance in [OneHanded, TwoHandedRight, Powerstance, TwoHandedLeft] {
+        if stance == TwoHandedLeft {
+            a.kit.loadout.right[0] = a.kit.loadout.right[1];
+        }
+        if stance != OneHanded {
+            a.kit.loadout.toggle(stance != TwoHandedRight);
+        }
+        assert_eq!(a.kit.loadout.stance(), stance);
+        a.bind_gear();
+        assert!(a.right_weapon.is_none() && a.shield.is_none());
+        if stance != Powerstance {
+            assert!(a.graph_parry.is_some());
+            assert!(!a.timelines[&a.graph_parry.unwrap()].parries.is_empty());
+        }
+        if a.kit.loadout.two_handed() {
+            assert!(a.graph_guard.is_some());
+        }
+        for (left, moves) in [(false, Some(a.moveset(stance))), (true, a.left_moveset())] {
+            let Some(moves) = moves else { continue };
+            for kind in [Light(0), Light(1), Heavy(0), Heavy(1)] {
+                if left && matches!(kind, Heavy(_)) {
+                    continue;
+                }
+                let step = moves.step(kind).unwrap();
+                let id = step.clip.unwrap();
+                let route = &a.graph_routes[&id];
+                let timeline = &a.timelines[&id];
+                assert_eq!(route.motion, timeline.id);
+                assert!(step.duration_frames > 0 && !timeline.hits.is_empty());
+                let mut runtime = a.graph.clone().unwrap();
+                assert!(
+                    runtime
+                        .play_attack(
+                            route,
+                            left || matches!(stance, TwoHandedLeft | Powerstance),
+                            0,
+                            0.,
+                            1.
+                        )
+                        .is_some()
+                );
+                for h in &timeline.hits {
+                    let mut pose = a.sample_pose(
+                        Some(&a.clips_by_id[&id]),
+                        (h.time.start + h.time.end) * 0.5,
+                        false,
+                    );
+                    if left || stance == TwoHandedLeft {
+                        a.mirror_parry(&mut pose);
+                    }
+                    let (bones, _, _) = a.skin_pose(&pose);
+                    let (channel, _) = h.hand_slot(left, stance == Powerstance);
+                    let dummy = a.kit.loadout.fist_sockets()[channel].unwrap();
+                    let palm = a.skeleton.socket_world_matrix(dummy, &bones).unwrap();
+                    assert!(palm.is_finite());
+                    if matches!(kind, Light(_)) {
+                        assert!(palm.w_axis.z < -0.45, "wrong fist for {stance:?} {kind:?}");
+                    }
+                }
+            }
+        }
     }
 }

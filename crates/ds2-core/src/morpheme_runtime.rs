@@ -472,8 +472,8 @@ impl WeaponGraphControlBridge {
     }
 
     pub fn apply(r: &mut MorphemeRuntime, l: &PlayerLoadout) {
-        let right = l.right[0].map(|w| w.graph.poses).unwrap_or_default();
-        let left = l.left[0].map(|w| w.graph.poses).unwrap_or_default();
+        let right = l.right[0].unwrap_or_else(|| l.unarmed()).graph.poses;
+        let left = l.combat_left().graph.poses;
         let two = if l.stance() == WeaponStance::TwoHandedLeft {
             left[3]
         } else {
@@ -491,7 +491,7 @@ impl WeaponGraphControlBridge {
             r.set(id, Value::Float(x as f32));
         }
         let guard = if l.two_handed() {
-            l.primary().map(|w| w.defense_motions[1])
+            Some(l.combat_primary().defense_motions[1])
         } else {
             l.left[0]
                 .filter(|w| w.class.is_shield())
@@ -637,6 +637,111 @@ mod tests {
             clips: Default::default(),
         })
     }
+    #[test]
+    fn empty_hands_dispatch_attacks_and_parry_on_the_authored_clock() {
+        use crate::{
+            ActionState, CollisionWorld, LocomotionInput, PlayerCharacterController,
+            melee::Sweep,
+            timeact::{ActionTimeline, HitboxWindow, Window},
+        };
+        use glam::{Mat4, Vec3};
+        let l = PlayerLoadout::default();
+        for (left, parry) in [(false, false), (true, false), (true, true)] {
+            let fist = if left {
+                l.left_melee().unwrap()
+            } else {
+                l.combat_primary()
+            };
+            let code = if parry {
+                l.unarmed_parry_motion().unwrap()
+            } else {
+                fist.motions[0][0]
+            };
+            let mut net = (*synthetic().network).clone();
+            // Entry accepts either hand. Control 29 selects the motion after dispatch.
+            let Kind::Machine(m) = &mut net.nodes[0].kind else {
+                unreachable!()
+            };
+            m.states[0].exits = vec![3, 4, 5];
+            m.states[4].requires = vec![1];
+            m.conditions[0].test =
+                Test::Control(29, Compare::Eq, Value::Float((code % 1_000_000) as f32));
+            m.conditions[1].test = Test::Message(7);
+            m.conditions[2].test = Test::Message(8);
+            net.messages = [(7, "Attack_R".into()), (8, "Attack_L".into())].into();
+            net.clips
+                .insert(1, format!("a01_01_{:04}_test.nsa", code % 10000));
+            let mut r = MorphemeRuntime::new(net);
+            WeaponGraphControlBridge::apply(&mut r, &l);
+            let route = r.attack(code).unwrap();
+            let clip = route.selection.clip as i32;
+            assert!(route.selection.seconds > 0.);
+            let window = Window {
+                start: 2. / 60.,
+                end: 4. / 60.,
+            };
+            let mut timeline = ActionTimeline {
+                id: code,
+                duration: route.selection.seconds,
+                ..Default::default()
+            };
+            if parry {
+                timeline.parries.push(window);
+            } else {
+                timeline.hits.push(HitboxWindow {
+                    time: window,
+                    selector: 0,
+                });
+            }
+            let mut p = PlayerCharacterController::new(Vec3::Y, 100., l.defense_and_load().1);
+            p.grounded = true;
+            p.timelines = Arc::new([(clip, timeline)].into());
+            p.parry_spec = l.parry_spec();
+            p.shield_clip = clip;
+            p.moveset = fist.moveset(WeaponStance::OneHanded);
+            p.moveset.r1_chain[0].clip = Some(clip);
+            p.left_moveset = Some(p.moveset.clone());
+            let mut input = LocomotionInput {
+                attack_pressed: !left,
+                parry_pressed: parry,
+                block: left,
+                ..Default::default()
+            };
+            l.route_left(&mut input, left && !parry);
+            let world = CollisionWorld::new();
+            for frame in 0..5 {
+                p.step_frame(&world, &input);
+                input = Default::default();
+                let state = p.playback_state;
+                assert_eq!(p.action_clip(state), Some(clip));
+                let sample = p.timeact_sample(state).unwrap();
+                assert!(
+                    r.play_attack(&route, left, frame, sample.now, sample.speed)
+                        .is_some()
+                );
+                let active = (2..4).contains(&frame);
+                if parry {
+                    assert!(matches!(state, ActionState::Parry { .. }));
+                    assert_eq!(state.is_parry_active(), active);
+                    assert_eq!(sample.parry, active);
+                } else {
+                    assert_eq!(p.active_hands(), [active && !left, active && left]);
+                    if active {
+                        let socket = l.fist_sockets()[usize::from(left)].unwrap();
+                        assert_eq!(socket, if left { 2 } else { 1 });
+                        let sweep = Sweep::fist([Mat4::IDENTITY, Mat4::from_translation(Vec3::Z)]);
+                        assert!(
+                            sweep
+                                .contact(Sweep::fist([Mat4::from_translation(Vec3::Z * 0.5); 2]))
+                                .is_some()
+                        );
+                    }
+                }
+            }
+            assert!(p.stamina < 100.);
+        }
+    }
+
     #[test]
     fn controls_progress_and_unsupported_conditions() {
         let mut r = synthetic();
