@@ -1,6 +1,17 @@
 # ds2-rs Project State
 
-**Next milestone — Phase 8A (Morpheme 4.1 player movesets)**
+**Active Next — Phase 8B (Blending, Powerstance and enemy networks)**
+
+## Phase 8A — Morpheme 4.1 `.nmb` Network Graph Parser, `WeaponActionCategoryParam` Bridge & Core `MorphemeRuntime`
+
+**Complete & Verified in Majula** · PRs #48–#49
+
+- **Network and weapon data.** `ds2-formats` parses Morpheme 4.1 `NetworkDef` graphs with bounds checks and loads `WeaponActionCategoryParam` from `enc_regulation.bnd.dcx`.
+- **Live movesets.** In `ds2-core`, `WeaponGraphControlBridge` maps weapon categories to graph controls. The clean-room `MorphemeRuntime` selects retail movesets for standard and unique weapon classes directly from `c0001.nmb`. Phase 7 `TimeAct` controls combat windows and playback speed. The `F4` HUD shows live `NMB` state, node and category alongside `TAE` and `SPD`.
+- **Barehanded combat.** Internal barehanded `WeaponParam` rows route attacks through `NMB` and `TimeAct`, including left-hand `L1` and `L2` attacks. Hitboxes follow the fist sockets.
+- **Three-slot cycling.** Each hand cycles through all occupied slots. If any slot is empty, the cycle includes exactly one barehanded stop.
+
+**Known limitation for Phase 8B.** The upper torso and arms look stiffer during locomotion and rolls in `NMB` than in `LEGACY`.
 
 ## Phase 7 — Data-Driven `TimeAct` Event Engine
 
@@ -22,7 +33,7 @@
 - **Weapon combos.** Category-based combo mapping enables multi-hit follow-up attacks across the retail weapon catalog.
 - **HUD and Start Menu.** The renderer slices HUD elements and frames from retail `menu` `TPF` atlases. The six-icon top-bar Start Menu shell includes Equipment, Inventory, Player Status, Messages, Options and System.
 
-### Deferred Polish Backlog (Post-Core Mechanics)
+### Deferred UI/Material Polish Backlog (Post-Core Mechanics)
 
 These items do not block Phases 7–8.
 
@@ -46,20 +57,16 @@ These items do not block Phases 7–8.
 | --- | --- |
 | **6B (Complete)** | Verified the retail HUD, live equipment and inventory UI, and `SpEffectParam` passives in Majula. |
 | **7 (Complete & Verified in Majula)** | Retail `TimeAct` timelines drive combat timing for the player and Majula enemies. |
-| **8A (Next) — Clean-Room Morpheme 4.1 `.nmb` Graph Runtime** | Parse networks and run player weapon and unique movesets alongside `TimeAct`, with `F4` telemetry and a toggleable fallback. |
-| **8B — Full blending and enemy networks** | Execute blend trees, upper-body bone filters, cross-class Powerstance subgraphs and enemy state machines. Retire legacy clip tables after parity checks. |
+| **8A (Complete & Verified in Majula)** | The Morpheme graph drives standard, unique and barehanded player movesets alongside `TimeAct`. |
+| **8B (Active Next)** | Evaluate blend trees, bone filters, additive layers, cross-class Powerstance subgraphs and enemy networks. |
 | **9 — World scripting and enemy AI** | Run `EMEVD` and `ESD` scripts and drive enemy behavior from game data. |
 | **10 — World, audio, saves and modding** | Stream all 28 maps, integrate `FMOD`/`kira` audio, support `.sl2` saves and stabilize the `ds2-mod` override and scripting SDK. |
 
-### Phase 8A — Player movesets and fallback
+### Phase 8B — Blending, Powerstance and enemies (Active Next)
 
-- Parse Morpheme 4.1 `.nmb` network nodes, state machines, transitions, condition sets, control parameters, message requests, clip leaves and blend/filter metadata.
-- Map `WeaponActionCategoryParam` values to graph control parameters. Add a clean-room `MorphemeRuntime` to select clips for player weapon classes and unique movesets. Keep `TimeAct` in charge of combat windows and playback speed.
-- Show graph state and clip selection alongside the live `TAE` telemetry on `F4`. Keep a toggle to switch back to the existing clip tables so both paths can be compared in Majula.
-
-### Phase 8B — Blending, Powerstance and enemies
-
-Implement full blend trees, upper-body bone-filter nodes and cross-class Powerstance subgraphs. Run enemy `.nmb` state machines. Verify combat timing, shield poses and action handoffs against Phase 7 in Majula before retiring the hardcoded clip tables in `moveset.rs`.
+- Resolve the upper-body stiffness by evaluating full Morpheme blend trees natively, including `FeatherBlend` bone-filter weights and additive layers. Compare locomotion and rolls against `LEGACY` in Majula.
+- Execute cross-class Powerstance subgraphs and enemy `.nmb` state machines.
+- Verify combat timing, shield poses and action handoffs against Phase 7 in Majula before retiring the hardcoded clip tables in `moveset.rs`.
 
 ## Implementation guide
 
@@ -68,8 +75,8 @@ Phases 0–5 established the six-crate workspace, asset pipeline, RPG math, rend
 | Crate | Current capabilities and limits |
 | --- | --- |
 | `ds2-vfs` | Mod overrides take priority over `DS2_GAME_DIR`. Supports packed archives and unpacked directories. |
-| `ds2-formats` | Archive, equipment, text, texture, mesh, collision, navigation and `TimeAct` parsers. Morpheme support covers bundle scanning, clip sampling and root motion. |
-| `ds2-core` | [RPG math](docs/specs/rpg_math.md), loadouts, stance-specific `MovesetSpec`, 60 Hz [locomotion](docs/specs/locomotion_and_anim.md), [combat and AI](docs/specs/combat_and_ai.md). Opt-in `TimeAct` playback drives action windows. AI still uses engine specifications. |
+| `ds2-formats` | Archive, equipment, text, texture, mesh, collision, navigation and `TimeAct` parsers. Morpheme support covers bundle scanning, `NetworkDef` parsing, clip sampling and root motion. |
+| `ds2-core` | [RPG math](docs/specs/rpg_math.md), loadouts, stance-specific `MovesetSpec`, 60 Hz [locomotion](docs/specs/locomotion_and_anim.md), [combat and AI](docs/specs/combat_and_ai.md). `MorphemeRuntime` selects player clips and `TimeAct` drives action windows. AI still uses engine specifications. |
 | `ds2-render` | [Rendering](docs/specs/rendering.md), multi-actor skinning, rigid attachments and debug overlays. Normal, specular and GI lightmap sampling and shadows remain open. |
 | `ds2-app` | Majula viewer and headless validation. Start with `map_loader/gear.rs` for gear, `pose.rs` for blending and `viewer/encounter.rs` for combat. `F4` toggles the debug HUD and `F5` respawns enemies. |
 | `ds2-mod` | [Lua and WASM SDK](docs/MODDING.md) with in-memory overrides. Live frame-loop integration remains open. |
