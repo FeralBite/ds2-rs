@@ -3,3 +3,17 @@
 .DS_Store
 .env
 /mods/
+*.bdt
+*.bhd
+*.dcx
+*.bnd
+*.flver
+*.tpf
+*.nmb
+*.msb
+*.esd
+*.fmg
+*.ngp
+*.sl2
+.env
+*.fish
