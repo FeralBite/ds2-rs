@@ -736,6 +736,7 @@ pub struct PlayerCharacterController {
     pub attack_kind: AttackKind,
     pub(crate) attack_step: AttackStepSpec,
     pub timelines: crate::timeact::Timelines,
+    pub unmapped_attack: Option<AttackKind>,
     pub shield_clip: i32,
     pub jump_phase: JumpPhase,
     pub phase_frame: u32,
@@ -761,6 +762,7 @@ impl PlayerCharacterController {
             tuning: LocomotionTuning::default(),
             attack_instance_id: 0,
             timelines: Default::default(),
+            unmapped_attack: None,
             shield_clip: 505,
             attack_kind: AttackKind::Light(0),
             attack_step: moveset.r1_chain[0],
@@ -1069,15 +1071,29 @@ impl PlayerCharacterController {
             _ if !dual && !left && self.gait == LocomotionGait::Sprint => RunningAttack,
             _ => Light(0),
         };
-        let mut step = moveset
+        let step = moveset
             .step(kind)
             .ok_or(StateTransitionError::ActionLocked)?;
-        // Explicit legacy duration overrides retain full playback locks.
-        if let Some(total) = if heavy {
-            self.clip_frames.heavy_attack
-        } else {
-            self.clip_frames.attack
-        } {
+        // An unbound step must never gain synthetic hit windows in live combat.
+        if !self.timelines.is_empty()
+            && step
+                .clip
+                .and_then(|id| self.timelines.get(&id))
+                .is_none_or(|a| a.hits.is_empty())
+        {
+            self.unmapped_attack = Some(kind);
+            return Err(StateTransitionError::ActionLocked);
+        }
+        #[cfg(test)]
+        let mut step = step;
+        #[cfg(test)]
+        if self.timelines.is_empty()
+            && let Some(total) = if heavy {
+                self.clip_frames.heavy_attack
+            } else {
+                self.clip_frames.attack
+            }
+        {
             step.clip = None;
             step.duration_frames = total;
             step.attack_handoffs = None;
@@ -2748,6 +2764,19 @@ mod tests {
     }
 
     #[test]
+    fn live_attack_requires_a_bound_hit_window() {
+        let (_, mut p) = grounded_player();
+        p.timelines = std::sync::Arc::new([(7, crate::timeact::ActionTimeline::default())].into());
+        for clip in [None, Some(7), Some(8)] {
+            p.moveset.r1_chain[0].clip = clip;
+            let stamina = p.stamina;
+            assert!(p.start_attack(Command::Light).is_err());
+            assert_eq!(p.stamina, stamina);
+            assert_eq!(p.unmapped_attack.take(), Some(AttackKind::Light(0)));
+        }
+    }
+
+    #[test]
     fn buffered_followup_waits_for_scaled_source_release() {
         use crate::timeact::*;
         for (heavy, left) in [(false, false), (true, false), (false, true)] {
@@ -2784,6 +2813,12 @@ mod tests {
                 ..Default::default()
             };
             p.moveset.apply_motion(kind, [0.5, 1.], Some(&action));
+            let follow = if heavy {
+                AttackKind::Heavy(1)
+            } else {
+                AttackKind::Light(1)
+            };
+            p.moveset.step_mut(follow).unwrap().clip = Some(7);
             if left {
                 p.left_moveset = Some(p.moveset.clone());
                 p.buffered_left = true;

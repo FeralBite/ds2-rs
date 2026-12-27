@@ -1,4 +1,6 @@
 //! Morpheme graph selection, pose evaluation and action playback.
+mod layers;
+pub use layers::{GuardClock, GuardRoute, SwapRoute};
 mod tree;
 use crate::equipment::{Gear, InventoryCatalog, PlayerLoadout, WeaponStance};
 use ds2_formats::morpheme_network::*;
@@ -179,7 +181,9 @@ impl MorphemeRuntime {
                     *n.children.get(1)?
                 }
                 Kind::Blend(_) | Kind::Filter(_) => *n.children.first()?,
-                Kind::Opaque(_) if matches!(n.type_id, 109 | 121 | 125 | 134 | 135 | 153 | 500) => {
+                Kind::Opaque(_)
+                    if matches!(n.type_id, 109 | 121 | 125 | 134 | 135 | 138 | 153 | 500) =>
+                {
                     *n.children.first()?
                 }
                 _ => return None,
@@ -531,11 +535,18 @@ impl WeaponGraphControlBridge {
             (57, right[6]),
             (58, left[7]),
             (59, two),
-            (60, u32::from(l.two_handed())),
-            (172, u32::from(l.stance() == WeaponStance::Powerstance)),
+            (172, 2 * u32::from(l.stance() == WeaponStance::Powerstance)),
         ] {
             r.set(id, Value::Float(x as f32));
         }
+        r.set(
+            60,
+            Value::Float(match l.stance() {
+                WeaponStance::TwoHandedLeft => -1.,
+                WeaponStance::TwoHandedRight => 1.,
+                _ => 0.,
+            }),
+        );
         let guard = if l.two_handed() {
             Some(l.combat_primary().defense_motions[1])
         } else {
@@ -572,6 +583,43 @@ mod tests {
                 &raw,
             )
             .unwrap();
+            if name == "c0001" {
+                let mut r = MorphemeRuntime::new(g.clone());
+                for clip in [
+                    5, 73, 39, 40, 947, 637, 620, 593, 592, 590, 767, 766, 764, 976, 658, 365, 459,
+                    468, 513, 695, 705,
+                ] {
+                    let route = r.motion_route(clip).unwrap();
+                    let p = r
+                        .play_motion(&route, 0.1)
+                        .unwrap_or_else(|| panic!("motion {clip}"));
+                    assert_eq!(p.selection.clip, clip);
+                }
+                for left in [true, false] {
+                    for style in [10, 20, 30] {
+                        let swap = r.swap(left, style).expect("swap branch");
+                        assert_eq!(swap.mirror, !left);
+                        assert!(swap.enter > 0. && swap.exit > 0.);
+                    }
+                }
+                for (cat, code) in [
+                    (44, 320010),
+                    (45, 320010),
+                    (46, 320010),
+                    (44, 340010),
+                    (45, 340010),
+                    (46, 340010),
+                    (29, 330010),
+                ] {
+                    r.set(61, Value::Float(cat as f32));
+                    r.set(62, Value::Float(code as f32));
+                    let guard = r
+                        .guard_route()
+                        .unwrap_or_else(|| panic!("guard {cat} {code}"));
+                    assert!(guard.breathe.looping);
+                    assert!(guard.enter > 0. && guard.exit > 0.);
+                }
+            }
             let count = |f: fn(&Kind) -> bool| g.nodes.iter().filter(|n| f(&n.kind)).count();
             let machines = count(|k| matches!(k, Kind::Machine(_)));
             let controls = count(|k| matches!(k, Kind::Control(_)));
@@ -594,7 +642,7 @@ mod tests {
             }
         }
     }
-    fn synthetic() -> MorphemeRuntime {
+    pub(super) fn synthetic() -> MorphemeRuntime {
         let machine = StateMachineDef {
             initial: 0,
             global: State::default(),

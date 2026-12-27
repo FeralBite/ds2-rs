@@ -33,7 +33,7 @@ pub enum PoseKind {
 pub struct PoseBlender {
     pub durations: BlendDurations,
     pub transition_seconds: Option<f32>,
-    guard: GuardPhase,
+    pub(crate) guard: ds2_core::morpheme_runtime::GuardClock,
     pub(crate) guard_frame: Option<u32>,
     clip: Option<String>,
     kind: PoseKind,
@@ -44,57 +44,7 @@ pub struct PoseBlender {
     current: Vec<LocalPose>,
 }
 
-// c0001 has one 20-tick guard motion. HitLight and HitHeavy are reactions.
-#[derive(Default, Debug, PartialEq, Clone, Copy)]
-enum GuardPhase {
-    #[default]
-    Down,
-    GuardStart(u32),
-    GuardLoop,
-    GuardEnd(u32),
-}
-impl GuardPhase {
-    fn advance(&mut self, held: bool) -> u32 {
-        use GuardPhase::*;
-        let frame = match *self {
-            Down => 0,
-            GuardStart(f) | GuardEnd(f) => f,
-            GuardLoop => 20,
-        };
-        *self = match (held, frame) {
-            (true, 19..) => GuardLoop,
-            (true, _) => GuardStart(frame + 1),
-            (false, 0..=1) => Down,
-            (false, _) => GuardEnd(frame - 1),
-        };
-        frame
-    }
-}
-
 impl PoseBlender {
-    pub(crate) fn guard_layer(
-        &mut self,
-        held: bool,
-        both: bool,
-        locomotion: bool,
-        rig: &ds2_formats::MorphemeRig,
-        base: &mut [LocalPose],
-        sample: impl FnOnce(f32, &[LocalPose]) -> Vec<LocalPose>,
-    ) {
-        self.guard_frame = None;
-        if !locomotion {
-            self.guard = GuardPhase::Down;
-            return;
-        }
-        let frame = self.guard.advance(held);
-        if frame == 0 {
-            return;
-        }
-        self.guard_frame = Some(frame);
-        let weight = (frame as f32 / 5.).min(1.);
-        ds2_core::animation::guard_body(rig, base, sample(frame as f32 / 60., base), weight, both);
-    }
-
     /// A one-shot can restart during its cancel window with the same clip key.
     pub fn update(
         &mut self,
@@ -242,56 +192,4 @@ fn reaction_advances_on_resume_and_restarts_from_current_pose() {
         b.update(Some("hit"), PoseKind::Reaction, 0., 0., at(0.))[0],
         next
     );
-}
-
-#[test]
-fn guard_reverses_without_replacing_gait() {
-    use glam::Vec3;
-    let mut b = PoseBlender::default();
-    let names = ["Spine", "L_Hand", "L_Thigh", "R_Hand"].map(String::from);
-    let mut rig = ds2_formats::MorphemeRig::from_bone_names(names.to_vec());
-    rig.parent_indices = vec![-1, 0, -1, 0];
-    for tick in 0..=42 {
-        let mut pose = [LocalPose::at(Vec3::ZERO); 4];
-        b.guard_layer(tick < 22, false, true, &rig, &mut pose, |t, _| {
-            vec![LocalPose::at(Vec3::X * t); 4]
-        });
-        assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));
-        assert_eq!(pose[3], pose[1]);
-        match tick {
-            5 => assert_eq!(b.guard, GuardPhase::GuardStart(6)),
-            20 => {
-                assert_eq!(b.guard, GuardPhase::GuardLoop);
-                assert!(pose[0].translation.x > 0.);
-                assert_eq!(pose[1].translation.x, 20. / 60.);
-            }
-            22 => assert_eq!(b.guard, GuardPhase::GuardEnd(19)),
-            42 => assert_eq!(b.guard, GuardPhase::Down),
-            _ => {}
-        }
-    }
-}
-
-#[test]
-fn two_hand_stance_and_guard_preserve_the_gait() {
-    use glam::Vec3;
-    let names = ["L_Hand", "R_Hand", "R_Thigh", "Spine"].map(String::from);
-    let mut blender = PoseBlender::default();
-    let mut rig = ds2_formats::MorphemeRig::from_bone_names(names.to_vec());
-    rig.parent_indices = vec![3, 3, -1, -1];
-    for tick in 0..44 {
-        let mut pose = [LocalPose::at(Vec3::ZERO); 4];
-        ds2_core::animation::upper_body(&rig, &mut pose, vec![LocalPose::at(Vec3::X); 4], 1.);
-        blender.guard_layer(tick < 22, false, true, &rig, &mut pose, |_, _| {
-            vec![LocalPose::at(Vec3::Y); 4]
-        });
-        assert_eq!(pose[0], pose[1]);
-        assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));
-        if tick == 21 {
-            assert_eq!(pose[1], LocalPose::at(Vec3::Y));
-        }
-        if tick == 43 {
-            assert_eq!(pose[1], LocalPose::at(Vec3::X));
-        }
-    }
 }
