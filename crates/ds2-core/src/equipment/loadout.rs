@@ -235,24 +235,13 @@ impl PlayerLoadout {
         }
     }
 
-    pub fn switch_action(&self, change: GearChange) -> crate::ActionState {
-        let mut target = self.clone();
-        target.apply_change(change);
-        let (clip, duration) = match change {
-            GearChange::Cycle { left: true } => (117, 30),
-            GearChange::Cycle { left: false } => (24, 30),
-            _ => match target.stance() {
-                WeaponStance::OneHanded => (29, 20),
-                WeaponStance::Powerstance if target.stance_clip() == Some(99) => (99, 40),
-                WeaponStance::Powerstance => (101, 30),
-                WeaponStance::TwoHandedRight => (116, 30),
-                WeaponStance::TwoHandedLeft => (117, 30),
-            },
-        };
+    /// Synthetic clock for headless controller tests without a NetworkDef.
+    #[cfg(test)]
+    pub(crate) fn switch_action(&self, change: GearChange) -> crate::ActionState {
         crate::ActionState::StanceSwitch {
             frame: 0,
-            clip,
-            duration,
+            clip: 0,
+            duration: 30,
             change,
         }
     }
@@ -265,66 +254,6 @@ impl PlayerLoadout {
             10 => 40,
             _ => 22,
         };
-    }
-
-    /// c0001 uses shared gait cycles with a separate upper-body stance track.
-    pub fn stance_clip(&self) -> Option<i32> {
-        use WeaponClass::*;
-        Some(match (self.stance(), self.combat_primary().class) {
-            (WeaponStance::OneHanded, _) => return None,
-            (WeaponStance::Powerstance, Greatsword) => 99,
-            (WeaponStance::Powerstance, _) => 101,
-            (_, Knife) => 94,
-            (_, StraightSword | Other(_)) => 92,
-            (_, Greatsword) => 91,
-            (_, Greatshield) => 27,
-            (_, Shield) if self.primary()?.model == 1010 => 86,
-            (_, Shield) => 85,
-        })
-    }
-
-    /// The _03_ bank is walk for a00 and attacks for weapon families.
-    /// Hold the class pose over each shared gait, including lock-on strafes.
-    pub fn stance_gait(
-        &self,
-        gait: crate::LocomotionGait,
-        stick: glam::Vec2,
-    ) -> Option<(i32, i32)> {
-        use crate::LocomotionGait::*;
-        let pose = self.stance_clip()?;
-        let base = match gait {
-            Idle => 5,
-            Walk => 47,
-            Jog => 46,
-            Sprint => 43,
-            Strafe => strafe_clip(stick),
-            _ => return None,
-        };
-        Some((base, pose))
-    }
-
-    /// Raise (hold last sample, reverse on release) and light contact.
-    /// The 0020/0030 tracks are HitLight/HitHeavy, not loop/release.
-    pub fn guard_clips(&self) -> Option<(i32, i32)> {
-        self.guard()?;
-        Some(if !self.two_handed() {
-            if self.left[0]?.class == WeaponClass::Greatshield {
-                (971, 975)
-            } else if self.left[0]?.model == 1010 {
-                (973, 977)
-            } else {
-                (972, 976)
-            }
-        } else {
-            let w = self.combat_primary();
-            match w.class {
-                WeaponClass::Greatshield => (951, 957),
-                WeaponClass::Shield if w.model == 1010 => (953, 959),
-                WeaponClass::Shield => (952, 958),
-                WeaponClass::Greatsword => (954, 961),
-                _ => (955, 962),
-            }
-        })
     }
 
     pub fn powerstance_shortfall(&self) -> (u32, u32) {
@@ -728,7 +657,7 @@ mod tests {
         for cp in [57, 58] {
             assert_eq!(runtime.control(cp), Some(Value::Float(42.)));
         }
-        assert_eq!(runtime.control(172), Some(Value::Float(1.)));
+        assert_eq!(runtime.control(172), Some(Value::Float(2.)));
         l.left[0].as_mut().unwrap().graph.poses[7] = 43;
         assert!(!l.eligible());
         l.left[0] = Some(left);
@@ -1060,20 +989,20 @@ mod tests {
         assert!(l.guard().is_some());
         l.toggle(true);
         assert_eq!(l.stance(), TwoHandedLeft);
-        assert_eq!(l.stance_clip(), Some(85));
-        assert_eq!(l.guard_clips(), Some((952, 958)));
+        assert!(l.two_handed());
+        assert!(l.guard().is_some());
         l.toggle(false);
         assert_eq!(l.stance(), OneHanded);
-        assert_eq!(l.guard_clips(), Some((972, 976)));
-        assert_eq!(l.stance_clip(), None);
+        assert!(l.guard().is_some());
+        assert!(!l.two_handed());
         l.toggle(false);
-        assert_eq!(l.guard_clips(), Some((955, 962)));
-        assert_eq!(l.stance_clip(), Some(92));
+        assert!(l.guard().is_some());
+        assert!(l.two_handed());
         l.toggle(false);
         assert_eq!(l.stance(), OneHanded);
         l.left[0] = Some(sword);
         l.toggle(true);
-        assert_eq!(l.stance_clip(), Some(101));
+        assert_eq!(l.stance(), Powerstance);
         l.toggle(false);
         assert_eq!(l.stance(), OneHanded);
     }
@@ -1088,9 +1017,9 @@ mod tests {
         l.left[0] = Some(dagger);
         assert!(l.eligible());
         l.toggle(false);
-        assert_eq!(l.stance_clip(), Some(94));
+        assert!(l.two_handed());
         l.toggle(true);
-        assert_eq!(l.stance_clip(), Some(101));
+        assert_eq!(l.stance(), Powerstance);
         let load = |l: &PlayerLoadout, weight| {
             compute_equip_load_state(l.attrs.vitality, weight, &[], 0.)
                 .roll_tier
@@ -1122,15 +1051,15 @@ mod tests {
             l.left[0] = Some(weapon(class, 10.));
             l.right[0] = Some(weapon(class, 10.));
             assert!(!l.eligible());
-            assert_eq!(l.guard_clips(), Some((971, 975)));
+            assert!(l.guard().is_some());
             assert!(l.parry_spec().is_none());
             let p = trigger(&l, true);
             assert!(p.left_attack);
             assert_eq!(p.attack_kind, AttackKind::Heavy(0));
             for hold in [false, true] {
                 l.toggle(hold);
-                assert_eq!(l.stance_clip(), Some(27));
-                assert_eq!(l.guard_clips(), Some((951, 957)));
+                assert!(l.two_handed());
+                assert!(l.guard().is_some());
                 assert!(l.parry_spec().is_none());
                 assert_eq!(trigger(&l, true).attack_kind, AttackKind::ShieldBash);
                 l.toggle(false);
@@ -1166,10 +1095,7 @@ mod tests {
     #[test]
     fn shield_axes_and_guard_tracks_follow_the_equipped_class() {
         use glam::{Mat4, Vec3};
-        for (model, one, two) in [
-            (1010, (973, 977), (953, 959)),
-            (1230, (972, 976), (952, 958)),
-        ] {
+        for model in [1010, 1230] {
             let mut l = PlayerLoadout::default();
             let mut shield = weapon(WeaponClass::Shield, 10.);
             shield.model = model;
@@ -1181,7 +1107,7 @@ mod tests {
                 if both {
                     l.toggle(true);
                 }
-                assert_eq!(l.guard_clips(), Some(if both { two } else { one }));
+                assert!(l.guard().is_some());
                 assert!(l.left_melee().is_none());
                 let mut input = crate::LocomotionInput {
                     block: true,
@@ -1208,31 +1134,35 @@ mod tests {
         }
     }
     #[test]
-    fn two_hand_gaits_keep_class_pose() {
-        use crate::LocomotionGait::*;
-        use glam::Vec2;
-        for (class, pose) in [
-            (WeaponClass::Knife, 94),
-            (WeaponClass::StraightSword, 92),
-            (WeaponClass::Greatsword, 91),
-            (WeaponClass::Shield, 85),
-        ] {
-            for left in [true, false] {
-                let mut l = PlayerLoadout::default();
-                l.right[0] = Some(weapon(class, 10.));
-                l.left[0] = l.right[0];
-                l.toggle(left);
-                for (gait, stick, id) in [
-                    (Idle, Vec2::ZERO, 5),
-                    (Walk, Vec2::Y, 47),
-                    (Jog, Vec2::Y, 46),
-                    (Sprint, Vec2::Y, 43),
-                    (Strafe, Vec2::X, 54),
-                    (Strafe, -Vec2::X * 0.4, 71),
-                ] {
-                    assert_eq!(l.stance_gait(gait, stick), Some((id, pose)));
-                }
-            }
+    fn two_hand_controls_keep_the_selected_side() {
+        use crate::morpheme_runtime::WeaponGraphControlBridge;
+        use ds2_formats::morpheme_network::Value;
+        for left in [true, false] {
+            let mut l = PlayerLoadout::default();
+            let mut w = weapon(WeaponClass::Shield, 10.);
+            w.graph.poses[2] = 12;
+            w.graph.poses[3] = 13;
+            l.right[0] = Some(w);
+            l.left[0] = Some(w);
+            l.toggle(left);
+            let mut r = crate::morpheme_runtime::MorphemeRuntime::new(
+                ds2_formats::morpheme_network::MorphemeNetwork {
+                    root: 0,
+                    nodes: vec![],
+                    clips: Default::default(),
+                    messages: Default::default(),
+                    contacts: Default::default(),
+                },
+            );
+            WeaponGraphControlBridge::apply(&mut r, &l);
+            assert_eq!(
+                r.control(60),
+                Some(Value::Float(if left { -1. } else { 1. }))
+            );
+            assert_eq!(
+                r.control(59),
+                Some(Value::Float(if left { 13. } else { 12. }))
+            );
         }
     }
     #[test]
@@ -1248,25 +1178,21 @@ mod tests {
         let tap = Toggle { hold: false };
         let hold = Toggle { hold: true };
         let mut sm = crate::CharacterStateMachine::new();
-        for (change, id, target) in [
-            (tap, 116, TwoHandedRight),
-            (tap, 29, OneHanded),
-            (hold, 117, TwoHandedLeft),
-            (tap, 29, OneHanded),
-            (Cycle { left: false }, 24, OneHanded),
-            (Cycle { left: true }, 117, OneHanded),
-            (hold, 101, Powerstance),
-            (tap, 29, OneHanded),
+        for (change, target) in [
+            (tap, TwoHandedRight),
+            (tap, OneHanded),
+            (hold, TwoHandedLeft),
+            (tap, OneHanded),
+            (Cycle { left: false }, OneHanded),
+            (Cycle { left: true }, OneHanded),
+            (hold, Powerstance),
+            (tap, OneHanded),
         ] {
             sm.transition(l.switch_action(change)).unwrap();
             while let StanceSwitch {
-                frame,
-                clip,
-                duration,
-                ..
+                frame, duration, ..
             } = sm.state()
             {
-                assert_eq!(clip, id);
                 assert!(sm.transition(l.switch_action(tap)).is_err());
                 if frame == duration / 2 {
                     l.apply_change(change);

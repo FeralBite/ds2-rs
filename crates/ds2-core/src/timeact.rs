@@ -303,6 +303,9 @@ impl crate::PlayerCharacterController {
         let seconds = |f| match state {
             Attack { .. } => self.attack_seconds(f),
             Parry { .. } => parry_seconds(clip, f),
+            StanceSwitch { duration, .. } if duration > 0 && a.duration > 0. => {
+                a.duration * f as f32 / duration as f32
+            }
             _ => f as f32 / 60.,
         };
         let f = state.current_frame();
@@ -310,7 +313,7 @@ impl crate::PlayerCharacterController {
             TimeActRunner(a).sample(if f == 0 { -1. } else { seconds(f - 1) }, seconds(f));
         sample.speed = match state {
             Attack { .. } => self.attack_step.speed(sample.now),
-            Parry { .. } => (seconds(f.saturating_add(1)) - sample.now) * 60.,
+            Parry { .. } | StanceSwitch { .. } => (seconds(f.saturating_add(1)) - sample.now) * 60.,
             _ => 1.,
         };
         Some(sample)

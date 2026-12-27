@@ -616,7 +616,10 @@ pub(super) fn draw(
         let guard = guard_frame
             .and_then(|_| assets.guard_clip())
             .and_then(|k| assets.clips.get(k)?.clip_id);
-        let clip = p.action_clip(state).or(guard);
+        let clip = p
+            .action_clip(state)
+            .or(guard)
+            .or_else(|| assets.pose_summary.map(|s| s.2));
         let sample =
             if let (Some(frame), Some(id), None) = (guard_frame, guard, p.action_clip(state)) {
                 assets
@@ -624,7 +627,15 @@ pub(super) fn draw(
                     .get(&id)
                     .map(|a| ds2_core::timeact::TimeActRunner(a).sample(0., frame as f32 / 60.))
             } else {
-                p.bound_sample(state)
+                p.bound_sample(state).or_else(|| {
+                    let playback = assets.graph.playback.as_ref()?;
+                    let id = clip.filter(|&id| id == playback.selection.clip as i32)?;
+                    let t = playback.elapsed;
+                    Some(
+                        ds2_core::timeact::TimeActRunner(assets.timelines.get(&id)?)
+                            .sample((t - 1. / 60.).max(0.), t),
+                    )
+                })
             };
         let mut flags = String::new();
         if p.active_hands().contains(&true) {
@@ -663,58 +674,40 @@ pub(super) fn draw(
             )
         } else {
             (
-                if clip.is_some() { "FALLBACK" } else { "-" }.into(),
+                clip.and_then(|id| assets.timelines.get(&id))
+                    .map_or_else(|| "-".into(), |t| format!("TAE {} [SPD:1.00]", t.id)),
                 state.current_frame(),
             )
         };
-        let route = if !assets.use_graph {
-            "LEGACY".into()
-        } else if assets.graph.is_none() {
-            "LEGACY (NO NMB)".into()
-        } else if let Some(live) = assets.graph.as_ref().and_then(|r| r.playback.as_ref())
-            && let Some(route) = clip.and_then(|id| assets.graph_routes.get(&id))
-        {
-            format!(
-                "NMB S{} N{} C{}",
-                route.state,
-                live.selection.path.last().unwrap(),
-                route.motion / 1_000_000
-            )
-        } else if let Some([pose, _]) = assets.graph_guard
-            && guard.is_some()
-            && clip == guard
-        {
-            format!(
-                "NMB S{} N{} L{}",
-                pose.switch,
-                pose.node,
-                assets.pose_summary.map_or(0, |(_, layers, _)| layers)
-                    + usize::from(guard.is_some())
-            )
-        } else if let Some(id) = assets.graph_parry
-            && clip == Some(id)
-            && let Some(route) = assets.graph_routes.get(&id)
-        {
-            format!(
-                "NMB S{} N{} C{}",
-                route.state,
-                route.selection.path.last().unwrap(),
-                route.motion / 1_000_000
-            )
-        } else if let Some((node, layers, _)) = assets.pose_summary {
-            format!("NMB N{node} L{layers}")
-        } else if clip.is_none()
-            && ds2_core::defense::free(state)
-            && let Some(pose) = assets
-                .graph_pose
-                .or(assets.graph_arms[0])
-                .or(assets.graph_arms[1])
-        {
-            format!("NMB S{} N{} C{}", pose.switch, pose.node, pose.category)
-        } else if clip.is_some() || !ds2_core::defense::free(state) {
-            "NMB > LEGACY".into()
+        let route = if let Some((node, layers, id)) = assets.pose_summary {
+            let state = if guard.is_some() {
+                assets.guard_route.as_ref().map(|r| {
+                    if r.hold.path.last() == Some(&node) {
+                        r.hold.path[0]
+                    } else {
+                        r.start.path[0]
+                    }
+                })
+            } else if matches!(state, ds2_core::ActionState::StanceSwitch { .. }) {
+                assets.swap.as_ref().map(|s| s.filter)
+            } else {
+                assets
+                    .graph_pose
+                    .iter()
+                    .chain(assets.graph_arms.iter().flatten())
+                    .find(|p| p.node == node)
+                    .map(|p| p.switch)
+                    .or_else(|| assets.graph_routes.get(&id).map(|r| r.state))
+                    .or_else(|| {
+                        assets
+                            .motions
+                            .get(&id)
+                            .and_then(|r| r.state_node(&assets.graph))
+                    })
+            };
+            format!("NMB S{} N{node} L{layers}", state.unwrap_or(node))
         } else {
-            "NMB READY".into()
+            "NMB UNMAPPED".into()
         };
         let enemy = enc
             .enemies

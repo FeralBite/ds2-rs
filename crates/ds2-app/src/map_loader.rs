@@ -175,15 +175,19 @@ pub(crate) struct GraphPose {
     pub clip: i32,
     pub switch: u16,
     pub node: u16,
-    pub category: u32,
+
     pub mirror: bool,
 }
 
 /// Loaded player master skeleton, armor parts, right-hand weapon, Morpheme rig, and `.nsa` clips.
 #[derive(Debug, Clone)]
 pub struct LoadedPlayerAssets {
-    pub(crate) graph: Option<ds2_core::morpheme_runtime::MorphemeRuntime>,
-    pub(crate) use_graph: bool,
+    pub(crate) graph: ds2_core::morpheme_runtime::MorphemeRuntime,
+    pub(crate) scripted: HashMap<u32, i32>,
+    pub(crate) motions: HashMap<i32, ds2_core::morpheme_runtime::MotionRoute>,
+    pub(crate) swap: Option<ds2_core::morpheme_runtime::SwapRoute>,
+    pub(crate) previous_stance: [Option<GraphPose>; 3],
+    pub(crate) guard_route: Option<ds2_core::morpheme_runtime::GuardRoute>,
     pub(crate) graph_routes: HashMap<i32, ds2_core::morpheme_runtime::AttackRoute>,
     pub(crate) graph_guard: Option<[GraphPose; 2]>,
     pub(crate) graph_parry: Option<i32>,
@@ -650,7 +654,7 @@ fn load_timelines(
         Ok(actions)
     };
     load().unwrap_or_else(|error| {
-        warn!(path,%error,"using fallback timings");
+        warn!(path,%error,"missing TimeAct bank");
         Default::default()
     })
 }
@@ -833,28 +837,25 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 && let Ok(raw) = bnd.entry_bytes(entry.index)
                 && let Ok(bundle) = MorphemeBundle::parse_simple_bundle(&raw)
             {
-                match ds2_formats::morpheme_network::MorphemeNetwork::parse(&bundle, &raw) {
-                    Ok(net) => {
-                        use ds2_formats::morpheme_network::Kind;
-                        info!(
-                            nodes = net.nodes.len(),
-                            machines = net
-                                .nodes
-                                .iter()
-                                .filter(|n| matches!(n.kind, Kind::Machine(_)))
-                                .count(),
-                            controls = net
-                                .nodes
-                                .iter()
-                                .filter(|n| matches!(n.kind, Kind::Control(_)))
-                                .count(),
-                            messages = net.messages.len(),
-                            "loaded player NetworkDef"
-                        );
-                        graph = Some(ds2_core::morpheme_runtime::MorphemeRuntime::new(net));
-                    }
-                    Err(error) => warn!(%error,"player graph unavailable, using legacy movesets"),
-                }
+                let net = ds2_formats::morpheme_network::MorphemeNetwork::parse(&bundle, &raw)?;
+                use ds2_formats::morpheme_network::Kind;
+                info!(
+                    nodes = net.nodes.len(),
+                    machines = net
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n.kind, Kind::Machine(_)))
+                        .count(),
+                    controls = net
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n.kind, Kind::Control(_)))
+                        .count(),
+                    messages = net.messages.len(),
+                    "loaded player NetworkDef"
+                );
+                graph = Some(ds2_core::morpheme_runtime::MorphemeRuntime::new(net));
+
                 timelines = load_timelines(vfs, "timeact/chr/c000100_pl.tae", &bundle, &raw, &bnd);
                 if let Some(first_rig) = bundle.rigs.first() {
                     info!(
@@ -908,9 +909,14 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 .unwrap_or_default()
         })
         .collect();
+    anyhow::ensure!(!timelines.is_empty(), "missing c0001 graph or TimeAct bank");
     let mut assets = LoadedPlayerAssets {
-        graph,
-        use_graph: true,
+        graph: graph.context("missing c0001 NetworkDef")?,
+        scripted: HashMap::new(),
+        motions: HashMap::new(),
+        swap: None,
+        previous_stance: [None; 3],
+        guard_route: None,
         graph_routes: HashMap::new(),
         graph_guard: None,
         graph_parry: None,
@@ -955,13 +961,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                 "resolved c0001 Morpheme animation clip"
             );
         } else {
-            let fallback = match role {
-                "JumpTakeoff" => "sprint or idle",
-                "Idle" | "Walk" | "Jog" | "Sprint" | "Backstep" | "FastRoll" => "bind pose",
-                "FatRoll" => "bind pose",
-                _ => "idle",
-            };
-            warn!(role, fallback, "no matching c0001 clip");
+            warn!(role, "[warn] no matching c0001 clip");
         }
         found.map(str::to_owned)
     };
@@ -990,6 +990,30 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         jog_turn: named("JogTurn180", "a00_04_0071_", 39),
     };
 
+    // Scripted combat requests identify TimeAct motions. Bind their graph
+    // states once so archive ordering cannot change the selected animation.
+    for (&id, track) in assets.timelines.iter() {
+        if matches!(
+            track.id,
+            161_010 | 161_210 | 170_010 | 20_010_280 | 21_010_300 | 21_010_310 | 21_010_320
+        ) && let Some(key) = assets.clips_by_id.get(&id)
+            && assets
+                .graph
+                .network
+                .clips
+                .get(&(id as u32))
+                .and_then(|s| s.strip_suffix(".nsa"))
+                .is_some_and(|s| s.eq_ignore_ascii_case(key))
+            && let Some(route) = assets.graph.motion_route(id as u32)
+        {
+            assets.motions.insert(id, route);
+            assets
+                .scripted
+                .entry(track.id)
+                .and_modify(|current| *current = (*current).min(id))
+                .or_insert(id);
+        }
+    }
     assets.bind_gear();
     Ok(assets)
 }

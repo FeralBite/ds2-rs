@@ -206,6 +206,15 @@ pub struct MotionRoute {
     states: Vec<(u16, u16)>,
     controls: Vec<(u16, Value)>,
 }
+impl MotionRoute {
+    pub fn state_node(&self, runtime: &MorphemeRuntime) -> Option<u16> {
+        let &(id, index) = self.states.first()?;
+        let Kind::Machine(m) = &runtime.node(id)?.kind else {
+            return None;
+        };
+        Some(m.states.get(index as usize)?.node)
+    }
+}
 impl MorphemeRuntime {
     pub fn motion_route(&self, clip: u32) -> Option<MotionRoute> {
         self.network

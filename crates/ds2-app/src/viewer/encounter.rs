@@ -269,12 +269,17 @@ impl Enemy {
             .and_then(|id| assets.routes.get(&id))
             .and_then(|route| graph.play_motion(route, time));
         self.blender.transition_seconds = playback.and_then(|p| p.transition_seconds);
-        let time = playback.map_or(time, |p| p.elapsed);
+        let Some(playback) = playback else {
+            self.hit_active = false;
+            super::unmapped("enemy", clip.clip_id);
+            return;
+        };
+        let time = playback.elapsed;
         self.hit_active = kind == PoseKind::Attack
             && clip
                 .clip_id
                 .and_then(|id| assets.timelines.get(&id))
-                .is_none_or(|action| {
+                .is_some_and(|action| {
                     ds2_core::timeact::TimeActRunner(action)
                         .sample((time - FIXED_DT_60HZ).max(0.), time)
                         .hits()
@@ -519,36 +524,13 @@ impl Encounter {
         player.left_moveset = assets.left_moveset();
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
         player.timelines = assets.timelines.clone();
-        player.shield_clip =
-            if l.guard_clips().is_some_and(|c| c.0 == 973) && player.timelines.contains_key(&506) {
-                506
-            } else {
-                505
-            };
-        player.parry_spec = l.parry_spec();
-        if let Some(code) = l.unarmed_parry_motion() {
-            // A one-hand parry uses the mirrored shield path. Two-hand
-            // parries use the primary hand, as with equipped weapons.
-            let clip = assets
-                .graph_parry
-                .or_else(|| {
-                    let key = assets.motion_clip(code)?;
-                    assets.clips[&key].clip_id
-                })
-                .unwrap_or(player.shield_clip);
-            player.shield_clip = clip;
-            if l.two_handed()
-                && let Some(spec) = &mut player.parry_spec
-            {
-                spec.weapon_parry_clip = Some(clip);
+        player.parry_spec = None;
+        if let Some(id) = assets.graph_parry {
+            player.shield_clip = id;
+            player.parry_spec = l.parry_spec().or_else(|| l.guard());
+            if let Some(spec) = &mut player.parry_spec {
+                spec.weapon_parry_clip = l.two_handed().then_some(id);
             }
-        } else if let Some(id) = assets.graph_parry
-            && let Some(guard) = l.guard()
-        {
-            let spec = player.parry_spec.get_or_insert(guard);
-            spec.weapon_parry_clip = Some(id);
-        } else if l.two_handed() && player.moveset.shield_bash.is_some() {
-            player.parry_spec = None;
         }
         self.shield = l.guard().unwrap_or_default();
         self.fists = l.fist_sockets().map(|d| d.is_some());
@@ -1941,14 +1923,7 @@ fn retail_unarmed_majula() -> anyhow::Result<()> {
                 ActionState::Attack { .. } | ActionState::Parry { .. }
             ) {
                 let sample = app.player.timeact_sample(state).unwrap();
-                let graph = app
-                    .scene
-                    .player_assets
-                    .as_ref()
-                    .unwrap()
-                    .graph
-                    .as_ref()
-                    .unwrap();
+                let graph = &app.scene.player_assets.as_ref().unwrap().graph;
                 assert_eq!(
                     graph.playback.as_ref().unwrap().selection.clip as i32,
                     app.player.action_clip(state).unwrap()
