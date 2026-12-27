@@ -16,6 +16,7 @@ pub mod bhd_bdt;
 pub mod bnd4;
 pub mod dcx;
 pub mod dds;
+pub mod esd;
 pub mod flver;
 pub mod fmg;
 pub mod hkx;
