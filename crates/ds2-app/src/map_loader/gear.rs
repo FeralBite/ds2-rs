@@ -448,7 +448,11 @@ impl LoadedPlayerAssets {
             if let Some(step) = result.step_mut(kind) {
                 step.clip = self.clips[name].clip_id;
             }
-            result.bind_handoffs(kind, id, self.clips[name].duration_frames_60hz());
+            result.bind_handoffs(
+                kind,
+                self.timelines.get(&id),
+                self.clips[name].duration_frames_60hz(),
+            );
             if w.class != WeaponClass::Shield {
                 let bank = match stance {
                     WeaponStance::OneHanded => 0,
@@ -719,6 +723,7 @@ impl LoadedPlayerAssets {
     pub(crate) fn bind_gear(&mut self) {
         let l = &self.motion_loadout();
         self.graph_routes.clear();
+        self.gait_trees = [None; 2];
         self.graph_pose = None;
         self.graph_arms = [None; 2];
         self.graph_guard = None;
@@ -728,6 +733,38 @@ impl LoadedPlayerAssets {
         let mut graph = self.graph.as_ref().filter(|_| self.use_graph).cloned();
         if let Some(r) = &mut graph {
             ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply(r, l);
+            // Find speed axes by topology. The strafe axis nests two
+            // speed banks over a circular direction axis (CP 5).
+            use ds2_formats::morpheme_network::Kind;
+            let nodes = &r.network.nodes;
+            for n in nodes
+                .iter()
+                .filter(|n| n.type_id == 108 && n.inputs.first() == Some(&(1, 0)))
+            {
+                if n.children.len() >= 5
+                    && n.children.iter().all(|&id| {
+                        nodes
+                            .get(id as usize)
+                            .is_some_and(|c| matches!(c.type_id, 107 | 125))
+                    })
+                {
+                    self.gait_trees[0] = Some(n.id);
+                }
+                if n.children.len() == 2
+                    && n.children.iter().all(|&id| {
+                        nodes.get(id as usize).is_some_and(|child| {
+                            matches!(child.kind, Kind::Blend(_))
+                                && child.children.iter().any(|&k| {
+                                    nodes.get(k as usize).is_some_and(|axis| {
+                                        axis.inputs.first() == Some(&(5, 0)) && axis.type_id == 108
+                                    })
+                                })
+                        })
+                    })
+                {
+                    self.gait_trees[1] = Some(n.id);
+                }
+            }
             let bind = |s: ds2_core::morpheme_runtime::Selection| {
                 let id = i32::try_from(s.clip).ok()?;
                 let key = self.clips_by_id.get(&id)?;
@@ -736,6 +773,7 @@ impl LoadedPlayerAssets {
                     return None;
                 }
                 Some(GraphPose {
+                    filter: s.path.iter().copied().find(|&id| r.mask(id).is_some()),
                     clip: id,
                     switch: *s.path.first()?,
                     node: *s.path.last()?,
@@ -1764,6 +1802,183 @@ fn retail_unarmed() {
                     assert!(palm.is_finite());
                     if matches!(kind, Light(_)) {
                         assert!(palm.w_axis.z < -0.45, "wrong fist for {stance:?} {kind:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation key"]
+fn retail_pose_trees() {
+    use ds2_core::morpheme_runtime::blend_layer;
+    use ds2_formats::morpheme_network::Value;
+    let v = VirtualFileSystem::from_env(None).unwrap();
+    let mut a = load_player_assets(&v).unwrap();
+    for (right, left) in [
+        ("Claymore", "Longsword"),
+        ("Longsword", "Dagger"),
+        ("Uchigatana", "Scimitar"),
+        ("Longsword", "Longsword"),
+        ("Twinblade", "Twinblade"),
+    ] {
+        let weapon = |name: &str| {
+            a.kit
+                .catalog
+                .items(0)
+                .iter()
+                .find_map(|item| match item.gear {
+                    Gear::Hand(w) if item.name == name => Some(w),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (r, l) = (weapon(right), weapon(left));
+        let load = &mut a.kit.loadout;
+        if load.stance() != WeaponStance::OneHanded {
+            load.toggle(false)
+        }
+        load.right[0] = Some(r);
+        load.left[0] = Some(l);
+        load.attrs.strength = 99;
+        load.attrs.dexterity = 99;
+        println!(
+            "{right}/{left} shared pose {} dual banks {:?} eligible {}",
+            r.graph.poses[6] == l.graph.poses[7],
+            [r, l].map(|w| w.motions[2][..3].iter().all(|&x| x != 0)),
+            load.eligible()
+        );
+        assert_eq!(load.eligible(), right != "Claymore");
+        if !load.eligible() {
+            continue;
+        }
+        load.toggle(true);
+        a.bind_gear();
+        assert!(a.graph_pose.is_some(), "{right}");
+        let mut hands = [false; 2];
+        for kind in [
+            AttackKind::Light(0),
+            AttackKind::Light(1),
+            AttackKind::Heavy(0),
+        ] {
+            let id = a.clips[&a.resolved_clips.dual[&kind]].clip_id.unwrap();
+            let route = &a.graph_routes[&id];
+            let timeline = &a.timelines[&id];
+            assert_eq!(timeline.id, route.motion);
+            for hit in &timeline.hits {
+                let sample = ds2_core::timeact::TimeActRunner(timeline).sample(0., hit.time.start);
+                for active in sample.hits() {
+                    hands[active.hand_slot(false, true).0] = true;
+                }
+            }
+            assert!(
+                a.graph
+                    .as_mut()
+                    .unwrap()
+                    .play_attack(route, true, 0, 0., 1.)
+                    .is_some()
+            );
+        }
+        assert_eq!(hands, [true, true], "{right}/{left}");
+    }
+    let mut graph = a.graph.clone().unwrap();
+    for (index, root) in a.gait_trees.into_iter().enumerate() {
+        let root = root.expect("speed tree");
+        for speed in [0.5, 1.7, 3., 4.3, 6.] {
+            graph.set(1, Value::Float(speed));
+            graph.set(5, Value::Float(45.));
+            let (mut p, layers) = graph
+                .evaluate(root, 0.3, |id, t, mirror| {
+                    let mut p = a.sample_pose(Some(a.clips_by_id.get(&(id as i32))?), t, true);
+                    if mirror {
+                        a.mirror_parry(&mut p);
+                    }
+                    Some(p)
+                })
+                .unwrap_or_else(|| panic!("tree {index} speed {speed}"));
+            assert!(layers > 0);
+            let stance = a.graph_pose.unwrap();
+            let mask = graph.mask(stance.filter.unwrap()).unwrap();
+            assert_eq!(mask.len(), p.len());
+            let layer = a.sample_pose(Some(&a.clips_by_id[&stance.clip]), 1., false);
+            blend_layer(&mut p, &layer, 1., Some(mask), false);
+            assert!(
+                p.iter()
+                    .all(|x| x.rotation.is_normalized() && x.translation.is_finite())
+            );
+        }
+    }
+
+    // Reproduce the old full-strength arm overlay and compare it with
+    // the graph on the same two running samples, including empty hands.
+    a.kit.loadout.toggle(false);
+    for bare in [false, true] {
+        if bare {
+            a.kit.loadout.right[0] = None;
+            a.kit.loadout.left[0] = None;
+        }
+        a.bind_gear();
+        let r = a.graph.as_ref().unwrap();
+        let rig = a.rig.as_ref().unwrap();
+        let mut graph = r.clone();
+        graph.set(1, Value::Float(4.3));
+        let samples = [0.15, 0.65].map(|phase| {
+            let (mut p, _) = graph
+                .evaluate(a.gait_trees[0].unwrap(), phase, |id, t, mirror| {
+                    let mut p = a.sample_pose(Some(a.clips_by_id.get(&(id as i32))?), t, true);
+                    if mirror {
+                        a.mirror_parry(&mut p);
+                    }
+                    Some(p)
+                })
+                .unwrap();
+            let mut old = p.clone();
+            for (side, pose) in a.graph_arms.iter().enumerate() {
+                let Some(pose) = pose else { continue };
+                let key = &a.clips_by_id[&pose.clip];
+                let mut layer = a.sample_pose(Some(key), a.clips[key].duration, false);
+                if pose.mirror {
+                    a.mirror_parry(&mut layer);
+                }
+                let mask = r.mask(pose.filter.expect("stance filter")).unwrap();
+                blend_layer(&mut p, &layer, 1., Some(mask), false);
+                ds2_core::animation::arm_stance(rig, &mut old, layer, side == 1);
+            }
+            (p, old)
+        });
+        for name in ["R_UpperArm", "L_UpperArm"] {
+            let i = rig.bone_names.iter().position(|n| n == name).unwrap();
+            let angle = samples[0].0[i]
+                .rotation
+                .angle_between(samples[1].0[i].rotation);
+            let old = samples[0].1[i]
+                .rotation
+                .angle_between(samples[1].1[i].rotation);
+            println!(
+                "bare {bare} {name} swing {:.1} vs {:.1} degrees",
+                angle.to_degrees(),
+                old.to_degrees()
+            );
+            assert!(angle > old + 0.01);
+        }
+        // Rolls do not use a stance overlay. Only the outgoing run can
+        // differ, and both paths must converge after the action fade.
+        use crate::pose::{PoseBlender, PoseKind};
+        for roll in [&a.resolved_clips.fast_roll, &a.resolved_clips.fat_roll] {
+            let key = roll.as_deref().unwrap();
+            let dt = 1. / 60.;
+            let mut paths = [PoseBlender::default(), PoseBlender::default()];
+            for (path, run) in paths.iter_mut().zip([&samples[0].0, &samples[0].1]) {
+                path.update(None, PoseKind::Loop, 0., dt, run.clone());
+            }
+            for tick in 0..=6 {
+                let t = tick as f32 * dt;
+                let raw = a.sample_pose(Some(key), t, false);
+                for path in &mut paths {
+                    let displayed = path.update(Some(key), PoseKind::Action, t, dt, raw.clone());
+                    if tick >= 5 {
+                        assert_eq!(displayed, raw);
                     }
                 }
             }

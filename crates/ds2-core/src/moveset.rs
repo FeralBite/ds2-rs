@@ -84,16 +84,16 @@ impl MovesetSpec {
     pub fn dagger_1h() -> Self {
         use AttackKind::*;
         let mut spec = Self::baseline();
-        for (kind, id, duration) in [
-            (Light(0), 228, 90),
-            (Light(1), 222, 90),
-            (Heavy(0), 164, 120),
-            (Heavy(1), 326, 120),
-            (RollingAttack, 340, 120),
-            (BackstepAttack, 362, 120),
-            (RunningAttack, 362, 120),
+        for (kind, duration, frames) in [
+            (Light(0), 90, [42, 48, 28, 36, 46, 58]),
+            (Light(1), 90, [34, 40, 28, 36, 40, 52]),
+            (Heavy(0), 120, [48, 54, 40, 51, 50, 72]),
+            (Heavy(1), 120, [48, 60, 48, 60, 54, 76]),
+            (RollingAttack, 120, [56, 60, 50, 54, 54, 74]),
+            (BackstepAttack, 120, [60, 60, 60, 60, 54, 72]),
+            (RunningAttack, 120, [60, 60, 60, 60, 54, 72]),
         ] {
-            spec.bind_handoffs(kind, id, duration);
+            spec.set_handoffs(kind, duration, frames);
         }
         spec
     }
@@ -235,61 +235,29 @@ impl MovesetSpec {
     /// c0001 CancelControl duration ends, converted to 60 Hz ticks.
     /// Attack1L/H, Attack2L/H, Avoid, Move. Keep authored contact intact
     /// when a sampled weapon peak falls after a control event.
-    pub fn bind_handoffs(&mut self, kind: AttackKind, id: i32, duration: u32) {
+    pub fn bind_handoffs(
+        &mut self,
+        kind: AttackKind,
+        action: Option<&crate::timeact::ActionTimeline>,
+        duration: u32,
+    ) {
+        use crate::timeact::CancelKind::*;
+        let Some(step) = self.step(kind) else { return };
+        let frames = [Combo(0), Combo(1), Combo(2), Combo(3), Roll, Move].map(|k| {
+            action
+                .and_then(|a| a.release(k))
+                .map(|s| (s * 60. - 0.0001).ceil() as u32)
+                .unwrap_or(if matches!(k, Combo(_)) {
+                    step.combo_cancel_frame
+                } else {
+                    duration
+                })
+        });
+        self.set_handoffs(kind, duration, frames);
+    }
+    pub(crate) fn set_handoffs(&mut self, kind: AttackKind, duration: u32, mut frames: [u32; 6]) {
         let Some(step) = self.step_mut(kind) else {
             return;
-        };
-        let mut frames = match id {
-            228 => [42, 48, 28, 36, 46, 58],
-            222 => [34, 40, 28, 36, 40, 52],
-            164 => [48, 54, 40, 51, 50, 72],
-            326 => [48, 60, 48, 60, 54, 76],
-            362 => [60, 60, 60, 60, 54, 72],
-            340 => [56, 60, 50, 54, 54, 74],
-            389 => [40, 46, 40, 46, 40, 56],
-            377 => [40, 44, 40, 44, 40, 56],
-            407 => [44, 50, 36, 46, 54, 76],
-            237 => [54, 68, 50, 60, 60, 82],
-            500 => [60, 60, 60, 60, 54, 76],
-            476 => [46, 50, 42, 46, 40, 52],
-            301 => [48, 50, 43, 51, 58, 80],
-            282 => [50, 54, 46, 50, 62, 84],
-            308 => [46, 46, 46, 46, 54, 76],
-            325 => [60, 60, 60, 60, 69, 94],
-            361 => [48, 54, 48, 54, 60, 80],
-            214 => [40, 54, 40, 51, 50, 70],
-            251 => [44, 54, 42, 51, 54, 74],
-            193 => [54, 64, 50, 60, 78, 94],
-            172 => [48, 54, 46, 50, 63, 88],
-            227 => [68, 74, 64, 68, 84, 100],
-            220 => [68, 74, 64, 68, 84, 100],
-            156 => [100, 100, 100, 100, 100, 130],
-            328 => [90, 100, 90, 100, 106, 136],
-            352 => [76, 80, 76, 80, 82, 98],
-            331 => [60, 60, 60, 60, 60, 78],
-            383 => [64, 70, 64, 70, 78, 100],
-            370 => [68, 68, 98, 98, 82, 104],
-            236 => [62, 76, 57, 73, 87, 110],
-            209 => [62, 76, 57, 73, 71, 96],
-            490 => [76, 80, 76, 80, 79, 100],
-            475 => [76, 80, 72, 76, 77, 96],
-            417 => [44, 54, 40, 51, 54, 76],
-            427 => [44, 54, 40, 51, 54, 76],
-            438 => [44, 54, 40, 51, 56, 76],
-            292 => [54, 68, 50, 60, 64, 76],
-            276 => [66, 68, 66, 68, 64, 76],
-            312 => [68, 90, 63, 68, 68, 110],
-            346 => [70, 70, 70, 70, 80, 82],
-            // Keep the fitted category window for unmeasured clips. Waiting
-            // until duration resets the combo index to zero before dispatch.
-            _ => [
-                step.combo_cancel_frame,
-                step.combo_cancel_frame,
-                step.combo_cancel_frame,
-                step.combo_cancel_frame,
-                duration,
-                duration,
-            ],
         };
         step.duration_frames = duration;
         for f in &mut frames {

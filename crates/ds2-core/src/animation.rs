@@ -111,6 +111,19 @@ fn guard_rebases_spine_and_keeps_head_and_arm_counter_rotation() {
     }
 }
 
+/// Apply the graph filter before the model-space guard correction. The
+/// correction must remain last, including when the mask excludes the spine.
+pub fn guard_layer_pose(
+    base: &[LocalPose],
+    layer: Vec<LocalPose>,
+    mask: Option<&[f32]>,
+) -> Vec<LocalPose> {
+    let Some(weights) = mask else { return layer };
+    let mut pose = base.to_vec();
+    crate::morpheme_runtime::blend_layer(&mut pose, &layer, 1., Some(weights), false);
+    pose
+}
+
 /// Guard clips contain absolute, turned torso poses. Keep the gait below
 /// Spine, face forward in bind space, and reparent the participating arms
 /// without rotating their authored model-space directions with the chest.
@@ -188,6 +201,11 @@ fn guard_faces_forward_over_idle_walk_and_strafe() {
             let mut layer = rig.bind_locals.clone();
             layer[2].rotation = Quat::from_rotation_y(1.74);
             layer[4].rotation = Quat::from_rotation_x(0.5);
+            let layer = guard_layer_pose(
+                &base,
+                layer,
+                Some(&[0., 0.1, 0.2, 0., 0., 0.5, 1., 0.5, 1.]),
+            );
             let guard = rig.world(&layer).unwrap();
             guard_body(&rig, &mut base, layer, 1., both);
             let world = rig.world(&base).unwrap();

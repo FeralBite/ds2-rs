@@ -1,10 +1,12 @@
-//! Deterministic, single-leaf subset of the Morpheme network.
+//! Morpheme graph selection, pose evaluation and action playback.
+mod tree;
 use crate::equipment::{Gear, InventoryCatalog, PlayerLoadout, WeaponStance};
 use ds2_formats::morpheme_network::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+pub use tree::{MotionRoute, blend_layer};
 
 #[derive(Clone, Debug)]
 pub struct Selection {
@@ -30,6 +32,7 @@ pub struct Playback {
     pub complete: bool,
     pub blend: f32,
     pub speed: f32,
+    pub transition_seconds: Option<f32>,
 }
 #[derive(Clone, Debug)]
 pub struct MorphemeRuntime {
@@ -39,6 +42,7 @@ pub struct MorphemeRuntime {
     states: BTreeMap<u16, u16>,
     timers: BTreeMap<u16, (f32, f32)>,
     pub playback: Option<Playback>,
+    outgoing: Option<(Selection, f32)>,
     /// Machine and destination node for the last accepted hand request.
     pub attack_entry: Option<(u16, u16)>,
     attack_machines: Arc<[u16]>,
@@ -50,6 +54,12 @@ fn number(v: Value) -> Option<f64> {
         Value::Bool(b) => u8::from(b) as f64,
         _ => return None,
     })
+}
+#[derive(Clone, Copy)]
+enum Branch {
+    Action,
+    Stance,
+    Motion,
 }
 impl MorphemeRuntime {
     pub fn new(network: MorphemeNetwork) -> Self {
@@ -86,6 +96,7 @@ impl MorphemeRuntime {
             states: BTreeMap::new(),
             timers: BTreeMap::new(),
             playback: None,
+            outgoing: None,
         }
     }
     pub fn set(&mut self, id: u16, value: Value) {
@@ -123,7 +134,8 @@ impl MorphemeRuntime {
     fn node(&self, id: u16) -> Option<&NodeDef> {
         self.network.nodes.get(id as usize)
     }
-    fn select(&self, mut id: u16, mut path: Vec<u16>, pose: bool) -> Option<Selection> {
+    fn select(&self, mut id: u16, branch: Branch) -> Option<Selection> {
+        let mut path = Vec::new();
         while path.len() < 64 && !path.contains(&id) {
             let n = self.node(id)?;
             path.push(id);
@@ -145,6 +157,11 @@ impl MorphemeRuntime {
                         .get(*self.states.get(&id).unwrap_or(&m.initial) as usize)?
                         .node
                 }
+                Kind::Blend(BlendDef { knots: values, .. }) if matches!(branch, Branch::Motion) => {
+                    let x = number(self.control(n.inputs.first()?.0)?)? as f32;
+                    let i = values.iter().position(|v| *v == x)?;
+                    *n.children.get(i)?
+                }
                 Kind::Switch(values) => {
                     let x = number(*self.controls.get(&n.inputs.first()?.0)?)? as f32;
                     let index = values
@@ -158,8 +175,11 @@ impl MorphemeRuntime {
                 Kind::Network => *n.children.first()?,
                 // For the attack branch the first input is the action. Stance
                 // filters instead overlay their second input over shared locomotion.
-                Kind::Opaque(_) if n.type_id == 114 && pose => *n.children.get(1)?,
-                Kind::Opaque(_) if matches!(n.type_id, 107 | 114 | 125 | 135) => {
+                Kind::Blend(b) if !b.masks.is_empty() && matches!(branch, Branch::Stance) => {
+                    *n.children.get(1)?
+                }
+                Kind::Blend(_) | Kind::Filter(_) => *n.children.first()?,
+                Kind::Opaque(_) if matches!(n.type_id, 109 | 121 | 125 | 134 | 135 | 153 | 500) => {
                     *n.children.first()?
                 }
                 _ => return None,
@@ -173,7 +193,7 @@ impl MorphemeRuntime {
         current: u16,
         events: &[u32],
         required_message: Option<u32>,
-    ) -> Option<(u16, f32)> {
+    ) -> Option<(u16, f32, bool)> {
         let state = m.states.get(current as usize)?;
         state.exits.iter().chain(&m.global.exits).find_map(|&k| {
             let edge = m.states.get(k as usize)?;
@@ -194,13 +214,14 @@ impl MorphemeRuntime {
                 return None;
             }
             let n = self.node(edge.node)?;
-            let Kind::Transition { duration, .. } = n.kind else {
+            let Kind::Transition { duration, sync } = n.kind else {
                 return None;
             };
             let target = *n.children.get(1)?;
             Some((
                 m.states.iter().position(|s| s.node == target)? as u16,
                 duration,
+                sync,
             ))
         })
     }
@@ -220,7 +241,7 @@ impl MorphemeRuntime {
         for _ in 0..64 {
             let Some(node) = self.node(id) else { break };
             if let Kind::Machine(m) = &node.kind
-                && let Some((to, duration)) = self.next(m, m.initial, &[], Some(message))
+                && let Some((to, duration, _)) = self.next(m, m.initial, &[], Some(message))
                 && let Some(state) = m.states.get(to as usize)
             {
                 result = Some((id, state.node));
@@ -251,7 +272,16 @@ impl MorphemeRuntime {
             p.complete = !p.selection.looping && p.normalized >= 1.;
         }
         let mut changed = false;
-        let route = self.select(root, vec![], false);
+        let mut phase = 0.;
+        if let Some((old, time)) = &mut self.outgoing {
+            *time += dt * speed;
+            if old.looping {
+                *time = time.rem_euclid(old.seconds)
+            } else {
+                *time = time.min(old.seconds)
+            }
+        }
+        let route = self.select(root, Branch::Action);
         let machines = route.map_or_else(|| vec![root], |s| s.path);
         for id in machines {
             let Some(NodeDef {
@@ -263,7 +293,14 @@ impl MorphemeRuntime {
             };
             let current = *self.states.get(&id).unwrap_or(&m.initial);
             let next = self.next(m, current, events, None);
-            if let Some((to, duration)) = next {
+            if let Some((to, duration, sync)) = next {
+                self.outgoing = self
+                    .playback
+                    .as_ref()
+                    .map(|p| (p.selection.clone(), p.elapsed));
+                if sync {
+                    phase = self.playback.as_ref().map_or(0., |p| p.normalized);
+                }
                 self.states.insert(id, to);
                 self.timers.insert(id, (0., duration));
                 changed = true;
@@ -271,7 +308,7 @@ impl MorphemeRuntime {
             }
         }
         self.messages.clear();
-        let Some(selection) = self.select(root, vec![], false) else {
+        let Some(selection) = self.select(root, Branch::Action) else {
             self.playback = None;
             return None;
         };
@@ -289,13 +326,21 @@ impl MorphemeRuntime {
                 .is_none_or(|p| p.selection.path != selection.path)
         {
             self.playback = Some(Playback {
+                transition_seconds: selection
+                    .path
+                    .iter()
+                    .rev()
+                    .find_map(|id| self.timers.get(id).map(|(_, duration)| *duration)),
+                elapsed: phase * selection.seconds,
+                normalized: phase,
                 selection,
-                elapsed: 0.,
-                normalized: 0.,
                 complete: false,
                 speed,
                 blend,
             })
+        }
+        if blend >= 1. {
+            self.outgoing = None;
         }
         let p = self.playback.as_mut()?;
         p.speed = speed;
@@ -338,7 +383,7 @@ impl MorphemeRuntime {
                         continue;
                     }
                     let target = *trans.children.get(1)?;
-                    if let Some(s) = self.select(target, vec![], false)
+                    if let Some(s) = self.select(target, Branch::Action)
                         && self.network.clips.get(&s.clip)?.starts_with(&prefix)
                     {
                         return Some(AttackRoute {
@@ -372,6 +417,7 @@ impl MorphemeRuntime {
                 .is_none_or(|p| p.selection.clip != route.selection.clip);
         if entering {
             self.playback = None;
+            self.outgoing = None;
             self.attack_entry = self.dispatch_hand(route.machine, left);
             self.attack_entry?;
             self.set(28, Value::Float((route.motion / 1_000_000) as f32));
@@ -430,7 +476,7 @@ impl MorphemeRuntime {
             if !matches!(n.kind, Kind::Switch(_)) || n.inputs.first()?.0 != control {
                 return None;
             }
-            let s = self.select(n.id, vec![], true)?;
+            let s = self.select(n.id, Branch::Stance)?;
             self.network
                 .clips
                 .get(&s.clip)?
@@ -537,6 +583,15 @@ mod tests {
                 count(|k| matches!(k, Kind::Opaque(_)))
             );
             assert!(machines > 0 && controls > 0);
+            assert!(!g.contacts.is_empty());
+            for ty in [105, 107, 108, 114] {
+                assert!(
+                    g.nodes
+                        .iter()
+                        .any(|n| n.type_id == ty
+                            && matches!(n.kind, Kind::Blend(_) | Kind::Filter(_)))
+                );
+            }
         }
     }
     fn synthetic() -> MorphemeRuntime {
@@ -634,6 +689,7 @@ mod tests {
             root: 0,
             nodes,
             messages: Default::default(),
+            contacts: Default::default(),
             clips: Default::default(),
         })
     }
@@ -804,6 +860,177 @@ mod tests {
             r.request(9);
             assert_eq!(r.step(0, 0., 1., &[11]).unwrap().selection.clip, 3);
             assert_eq!(r.step(0, 1., 1., &[]).unwrap().selection.clip, 0);
+        }
+    }
+
+    #[test]
+    fn feather_preserves_motion_and_additive_composes() {
+        use ds2_formats::morpheme::LocalPose;
+        use glam::{Quat, Vec3};
+        let mut r = synthetic();
+        r.set(28, Value::Float(1.));
+        for additive in [false, true] {
+            Arc::make_mut(&mut r.network).nodes[2].kind = Kind::Blend(BlendDef {
+                knots: vec![0., 1.],
+                masks: vec![vec![0., 0.25, 1.]],
+                sync: true,
+                additive,
+            });
+            for phase in [0.2, 0.8] {
+                let (p, count) = r
+                    .evaluate(2, phase, |clip, t, _| {
+                        let x = if clip == 1 { t } else { 1. };
+                        Some(vec![
+                            LocalPose {
+                                translation: Vec3::X * x,
+                                rotation: Quat::from_rotation_x(x)
+                            };
+                            3
+                        ])
+                    })
+                    .unwrap();
+                assert_eq!(count, 1);
+                assert_eq!(p[0].translation.x, phase);
+                let expected = if additive {
+                    phase + 0.25
+                } else {
+                    phase * 0.75 + 0.25
+                };
+                assert!((p[1].translation.x - expected).abs() < 1e-5);
+                assert!(
+                    p[1].rotation
+                        .abs_diff_eq(Quat::from_rotation_x(expected), 1e-5)
+                );
+            }
+        }
+    }
+    #[test]
+    fn nested_speed_and_wrapping_direction_preserve_filtered_channels() {
+        use ds2_formats::morpheme::LocalPose;
+        use glam::Vec3;
+        let mut r = synthetic();
+        let g = Arc::make_mut(&mut r.network);
+        let axis = |knots| {
+            Kind::Blend(BlendDef {
+                knots,
+                masks: vec![],
+                sync: true,
+                additive: false,
+            })
+        };
+        // Idle and a circular two-direction walk. Suppress the walk's
+        // first channel, so the idle transform must pass through.
+        g.nodes[4].kind = axis(vec![0., 2.]);
+        g.nodes[4].children = vec![1, 5];
+        g.nodes[5].kind = Kind::Filter(vec![vec![0]]);
+        g.nodes[5].children = vec![2];
+        g.nodes[2].kind = axis(vec![-180., 0., 180.]);
+        g.nodes[2].inputs = vec![(5, 0)];
+        g.contacts.insert(0, vec![0.1, 0.7]);
+        r.set(28, Value::Float(1.));
+        for direction in [90., -270.] {
+            r.set(5, Value::Float(direction));
+            let (p, layers) = r
+                .evaluate(4, 0.5, |clip, t, _| {
+                    Some(vec![
+                        LocalPose::at(Vec3::X * t),
+                        LocalPose::at(Vec3::Y * clip as f32),
+                    ])
+                })
+                .unwrap();
+            assert_eq!(layers, 3);
+            assert!((p[0].translation.x - 0.7).abs() < 1e-5);
+            assert_eq!(p[1].translation.y, 0.75);
+        }
+    }
+
+    #[test]
+    fn synchronized_fade_samples_both_states() {
+        use ds2_formats::morpheme::LocalPose;
+        let mut r = synthetic();
+        Arc::make_mut(&mut r.network).nodes[4].kind = Kind::Transition {
+            duration: 0.2,
+            sync: true,
+        };
+        r.set(28, Value::Float(2.));
+        r.step(0, 0., 1., &[]).unwrap();
+        r.request(9);
+        assert_eq!(r.step(0, 0.25, 1., &[]).unwrap().elapsed, 0.25);
+        r.step(0, 0.1, 1., &[]).unwrap();
+        let (p, layers) = r
+            .evaluate(0, 0.35, |clip, _, _| {
+                Some(vec![LocalPose::at(glam::Vec3::X * clip as f32)])
+            })
+            .unwrap();
+        assert_eq!(layers, 1);
+        assert_eq!(p[0].translation.x, 0.5);
+    }
+    #[test]
+    fn actor_messages_drive_idle_chase_attack_parry_riposte_getup() {
+        let mut r = synthetic();
+        let g = Arc::make_mut(&mut r.network);
+        g.nodes.truncate(1);
+        g.nodes[0].parent = u16::MAX;
+        let mut states = Vec::new();
+        let mut conditions = Vec::new();
+        for i in 0..6u16 {
+            states.push(State {
+                node: i + 1,
+                exits: vec![6 + i],
+                ..Default::default()
+            });
+            conditions.push(Condition {
+                type_id: 601,
+                invert: false,
+                test: Test::Message(100 + i as u32),
+            });
+            g.nodes.push(NodeDef {
+                id: i + 1,
+                name: String::new(),
+                type_id: 104,
+                flags: 0,
+                parent: 0,
+                children: vec![],
+                inputs: vec![],
+                kind: Kind::Leaf {
+                    clip: i as u32,
+                    looping: i < 2,
+                    seconds: 1.,
+                },
+            });
+        }
+        for i in 0..6u16 {
+            states.push(State {
+                node: 7 + i,
+                requires: vec![i],
+                ..Default::default()
+            });
+            g.nodes.push(NodeDef {
+                id: 7 + i,
+                name: String::new(),
+                type_id: 402,
+                flags: 0,
+                parent: 0,
+                children: vec![i + 1, (i + 1) % 6 + 1],
+                inputs: vec![],
+                kind: Kind::Transition {
+                    duration: 0.1,
+                    sync: false,
+                },
+            });
+        }
+        g.nodes[0].children = states.iter().map(|s| s.node).collect();
+        g.nodes[0].kind = Kind::Machine(StateMachineDef {
+            initial: 0,
+            states,
+            conditions,
+            global: State::default(),
+        });
+        for i in 0..6 {
+            let route = r.motion_route(i).unwrap();
+            assert_eq!(r.play_motion(&route, 0.).unwrap().selection.clip, i);
+            r.request(100 + i);
+            assert_eq!(r.step(0, 0.1, 1., &[]).unwrap().selection.clip, (i + 1) % 6);
         }
     }
 }

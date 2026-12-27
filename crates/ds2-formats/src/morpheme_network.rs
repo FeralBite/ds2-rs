@@ -64,6 +64,8 @@ pub struct MorphemeNetwork {
     pub nodes: Vec<NodeDef>,
     pub messages: BTreeMap<u32, String>,
     pub clips: BTreeMap<u32, String>,
+    /// Ordered normalized foot contacts from discrete event tracks.
+    pub contacts: BTreeMap<u32, Vec<f32>>,
 }
 #[derive(Clone, Debug)]
 pub struct NodeDef {
@@ -82,6 +84,9 @@ pub enum Kind {
     Control(Value),
     Machine(StateMachineDef),
     Switch(Vec<f32>),
+    Blend(BlendDef),
+    /// Channels removed from the child transform buffer, per animation set.
+    Filter(Vec<Vec<u32>>),
     Transition {
         duration: f32,
         sync: bool,
@@ -93,6 +98,15 @@ pub enum Kind {
     },
     Opaque(Vec<u8>),
 }
+#[derive(Clone, Debug)]
+pub struct BlendDef {
+    /// The extra knot on a wrapping axis maps back to child zero.
+    pub knots: Vec<f32>,
+    pub masks: Vec<Vec<f32>>,
+    pub sync: bool,
+    pub additive: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
     Float(f32),
@@ -224,7 +238,7 @@ impl View<'_> {
         let type_id = self.w(0)?;
         let children = self.ids(32, self.h(10)?)?;
         let pins = self.sub(40)?;
-        let inputs = (0..self.bytes::<1>(14)?[0] as usize)
+        let inputs: Vec<_> = (0..self.bytes::<1>(14)?[0] as usize)
             .map(|j| Ok((pins.h(j * 4)?, pins.h(j * 4 + 2)?)))
             .collect::<Result<_>>()?;
         let attr = |index| self.at(self.sub(48)?.ptr(index * 24usize)?);
@@ -245,6 +259,69 @@ impl View<'_> {
                     seconds: src.f(136)?,
                     looping: attr(0)?.bytes::<1>(16)?[0] != 0,
                 }
+            }
+            105 => {
+                let sets = self.h(16)? as usize;
+                if sets == 0 || sets > 64 || children.len() != 1 {
+                    return Err(bad());
+                }
+                Kind::Filter(
+                    (0..sets)
+                        .map(|i| {
+                            let a = attr(i)?;
+                            let count = u16::try_from(a.w(16)?).map_err(|_| bad())?;
+                            let data = a.sub(24)?;
+                            (0..count as usize)
+                                .map(|j| data.w(j * 4))
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            }
+            107 | 108 | 114 => {
+                let slots = self.h(16)? as usize;
+                let feather = type_id == 114;
+                if inputs.is_empty()
+                    || children.len() < 2
+                    || (type_id != 108 && children.len() != 2)
+                    || (feather && (slots == 0 || !slots.is_multiple_of(6) || slots > 384))
+                    || (!feather && slots != 5)
+                {
+                    return Err(bad());
+                }
+                let axis = attr(0)?;
+                let count = axis.w(16)? as usize;
+                if count != children.len() && count != children.len() + 1 {
+                    return Err(bad());
+                }
+                let floats = |a: Self, n: usize| {
+                    let v = a.sub(24)?;
+                    (0..n)
+                        .map(|j| {
+                            v.f(j * 4)
+                                .and_then(|x| x.is_finite().then_some(x).ok_or_else(bad))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                };
+                let knots = floats(axis, count)?;
+                let mut masks = vec![];
+                if feather {
+                    for set in 0..slots / 6 {
+                        let a = attr(1 + set * 6)?;
+                        // Trajectory channel precedes the rig channel count.
+                        let weights = floats(a, a.h(18)? as usize)?;
+                        if weights.is_empty() || weights.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                            return Err(bad());
+                        }
+                        masks.push(weights);
+                    }
+                }
+                Kind::Blend(BlendDef {
+                    knots,
+                    masks,
+                    sync: self.sub(48)?.ptr(if feather { 48 } else { 24 })? != 0,
+                    additive: type_id == 107 && self.w(88)? == 13,
+                })
             }
             131 => {
                 let a = attr(0)?;
@@ -291,7 +368,65 @@ impl MorphemeNetwork {
             ))
         };
         let clips = chunk(13)?.sub(0)?.strings()?;
-        Self::decode(chunk(10)?, clips)
+        let net = chunk(10)?;
+        let mut graph = Self::decode(net, clips)?;
+        let mut tracks = BTreeMap::new();
+        for c in bundle.chunks.iter().filter(|c| c.asset_type == 3) {
+            let data = View(
+                View(raw)
+                    .at(c.payload_offset)?
+                    .0
+                    .get(..c.payload_size)
+                    .ok_or_else(bad)?,
+            );
+            let name = data.sub(8)?.0.split(|&x| x == 0).next().unwrap_or_default();
+            if !name.windows(4).any(|w| w.eq_ignore_ascii_case(b"foot")) {
+                continue;
+            }
+            let n = data.w(0)? as usize;
+            if !(2..=256).contains(&n) {
+                continue;
+            }
+            let events = data.sub(24)?;
+            let times = (0..n)
+                .map(|i| events.f(i * 12))
+                .collect::<Result<Vec<_>>>()?;
+            if times.iter().all(|x| (0.0..1.0).contains(x)) && times.windows(2).all(|p| p[0] < p[1])
+            {
+                tracks.insert(c.asset_id, times);
+            }
+        }
+        let offsets = net.sub(152)?;
+        for node in &graph.nodes {
+            let Kind::Leaf { clip, .. } = node.kind else {
+                continue;
+            };
+            let index = node.id as usize;
+            let end = if index + 1 == graph.nodes.len() {
+                net.ptr(224)?
+            } else {
+                offsets.ptr(8 * (index + 1))?
+            };
+            let v = View(net.0.get(offsets.ptr(index * 8)?..end).ok_or_else(bad)?);
+            let source = v.at(v.sub(48)?.ptr(24)?)?;
+            // SourceAnim + 96, followed by SourceEventTrackSet at +64.
+            if source.0.len() < 248 || source.w(108)? != 192 {
+                continue;
+            }
+            let set = source.at(160)?;
+            let count = set.w(16)? as usize;
+            if !(1..=256).contains(&count) {
+                continue;
+            }
+            let ids = set.sub(24)?;
+            for i in 0..count {
+                if let Some(track) = tracks.get(&ids.w(i * 8)?) {
+                    graph.contacts.insert(clip, track.clone());
+                    break;
+                }
+            }
+        }
+        Ok(graph)
     }
     fn decode(v: View<'_>, clips: BTreeMap<u32, String>) -> Result<Self> {
         if v.w(0)? != 9 {
@@ -337,6 +472,7 @@ impl MorphemeNetwork {
             nodes,
             messages,
             clips,
+            contacts: Default::default(),
         })
     }
 }
@@ -525,5 +661,48 @@ mod tests {
         assert!(parse(&b).is_err());
         word(&mut b, 256 + 8, u32::MAX);
         assert!(parse(&b).is_err());
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    #[test]
+    fn blend_attributes_are_relative_bounded_and_finite() {
+        for (ty, count, task) in [(107, 2, 12), (108, 3, 18), (114, 2, 12), (107, 2, 13)] {
+            let mut b = vec![0; 512];
+            let mut put = |i: usize, x: u32| b[i..i + 4].copy_from_slice(&x.to_le_bytes());
+            put(0, ty);
+            put(10, count);
+            put(14, 1);
+            put(16, if ty == 114 { 6 } else { 5 });
+            put(32, 144);
+            put(40, 152);
+            put(48, 160);
+            put(88, task);
+            put(160, 320);
+            put(336, count);
+            put(344, 32);
+            for i in 0..count {
+                put(352 + 4 * i as usize, (i as f32).to_bits());
+            }
+            if ty == 114 {
+                put(184, 384);
+                put(400, 3 << 16);
+                put(408, 32);
+                put(420, 0.25f32.to_bits());
+                put(424, 1f32.to_bits());
+            }
+            let Kind::Blend(def) = View(&b).node(0, String::new()).unwrap().kind else {
+                panic!()
+            };
+            assert_eq!(def.knots.len(), count as usize);
+            assert_eq!(def.additive, task == 13);
+            if ty == 114 {
+                assert_eq!(def.masks[0], [0., 0.25, 1.]);
+            }
+            b[352..356].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(View(&b).node(0, String::new()).is_err());
+        }
     }
 }

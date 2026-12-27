@@ -684,7 +684,13 @@ pub(super) fn draw(
             && guard.is_some()
             && clip == guard
         {
-            format!("NMB S{} N{} C{}", pose.switch, pose.node, pose.category)
+            format!(
+                "NMB S{} N{} L{}",
+                pose.switch,
+                pose.node,
+                assets.pose_summary.map_or(0, |(_, layers, _)| layers)
+                    + usize::from(guard.is_some())
+            )
         } else if let Some(id) = assets.graph_parry
             && clip == Some(id)
             && let Some(route) = assets.graph_routes.get(&id)
@@ -695,6 +701,8 @@ pub(super) fn draw(
                 route.selection.path.last().unwrap(),
                 route.motion / 1_000_000
             )
+        } else if let Some((node, layers, _)) = assets.pose_summary {
+            format!("NMB N{node} L{layers}")
         } else if clip.is_none()
             && ds2_core::defense::free(state)
             && let Some(pose) = assets
@@ -708,7 +716,17 @@ pub(super) fn draw(
         } else {
             "NMB READY".into()
         };
-        let id = clip.map_or_else(|| "-".into(), |id| id.to_string());
+        let enemy = enc
+            .enemies
+            .iter()
+            .find(|e| enc.lock.0 == Some(e.id))
+            .or_else(|| enc.enemies.iter().find(|e| e.attacking()))
+            .and_then(|e| e.graph.as_ref()?.playback.as_ref())
+            .and_then(|p| p.selection.path.last())
+            .map_or_else(String::new, |id| format!("  EN NMB N{id}"));
+        let id = clip
+            .or_else(|| assets.pose_summary.map(|(_, _, id)| id))
+            .map_or_else(|| "-".into(), |id| id.to_string());
         ui.text(
             34.,
             114.,
@@ -721,7 +739,7 @@ pub(super) fn draw(
             94.,
             1.7,
             &format!(
-                "Regen {:.2}/s   Load {:.1}%   {route}",
+                "Regen {:.2}/s   Load {:.1}%   {route}{enemy}",
                 p.recovery_rate(enc.blocking),
                 p.equip_load.load_percent
             ),
