@@ -693,6 +693,7 @@ pub struct LocomotionInput {
     pub critical_position: Option<Vec3>,
     pub block: bool,
     pub parry_pressed: bool,
+    pub support_light_pressed: bool,
     pub shield_bash_pressed: bool,
     /// Optional exact horizontal roll speed (`m/s`) derived from `.nsa` root motion.
     pub roll_root_motion_speed: Option<f32>,
@@ -738,6 +739,7 @@ pub struct PlayerCharacterController {
     pub timelines: crate::timeact::Timelines,
     pub unmapped_attack: Option<AttackKind>,
     pub shield_clip: i32,
+    pub parry_clock: Option<crate::timeact::Playback>,
     pub jump_phase: JumpPhase,
     pub phase_frame: u32,
     pub pivot_frame: u32,
@@ -763,7 +765,8 @@ impl PlayerCharacterController {
             attack_instance_id: 0,
             timelines: Default::default(),
             unmapped_attack: None,
-            shield_clip: 505,
+            shield_clip: -1,
+            parry_clock: None,
             attack_kind: AttackKind::Light(0),
             attack_step: moveset.r1_chain[0],
             moveset,
@@ -875,9 +878,7 @@ impl PlayerCharacterController {
                 let mid = lo + (hi - lo) / 2;
                 let sec = match state {
                     ActionState::Attack { .. } => self.attack_seconds(mid),
-                    ActionState::Parry { weapon_clip, .. } => {
-                        crate::timeact::parry_seconds(weapon_clip.unwrap_or(self.shield_clip), mid)
-                    }
+                    ActionState::Parry { .. } => self.parry_seconds(mid),
                     _ => mid as f32 / 60.,
                 };
                 if sec < time { lo = mid + 1 } else { hi = mid }
@@ -1012,7 +1013,7 @@ impl PlayerCharacterController {
     }
 
     fn start_attack(&mut self, command: Command) -> Result<(), StateTransitionError> {
-        let heavy = command != Command::Light;
+        let heavy = !matches!(command, Command::Light | Command::SupportLight);
         use AttackKind::*;
         // CancelControl_Attack1H/2H ends later than the light follow-up.
         let live = self
@@ -1056,6 +1057,7 @@ impl PlayerCharacterController {
             &self.moveset
         };
         let kind = match (heavy, self.state_machine.state(), self.attack_kind) {
+            (false, _, _) if command == Command::SupportLight => SupportLight,
             (true, _, _) if command == Command::ShieldBash => ShieldBash,
             (false, ActionState::Roll { .. }, _) if !dual && !left => RollingAttack,
             (false, ActionState::Backstep { .. }, _) if !dual && !left => BackstepAttack,
@@ -1212,10 +1214,14 @@ impl PlayerCharacterController {
             }
         } else if input.parry_pressed && self.parry_spec.is_some() {
             self.state_machine.buffer(Command::Parry);
-        } else if input.shield_bash_pressed {
+        } else if input.shield_bash_pressed || input.support_light_pressed {
             self.buffered_dual = false;
             self.buffered_left = false;
-            self.state_machine.buffer(Command::ShieldBash);
+            self.state_machine.buffer(if input.shield_bash_pressed {
+                Command::ShieldBash
+            } else {
+                Command::SupportLight
+            });
         } else if input.heavy_attack_pressed {
             self.buffered_dual = input.dual_pressed;
             self.buffered_left = input.left_pressed;
@@ -1227,7 +1233,9 @@ impl PlayerCharacterController {
         }
         if let Some(cmd) = self.state_machine.pending() {
             let result = match cmd {
-                Command::Light | Command::Heavy | Command::ShieldBash => self.start_attack(cmd),
+                Command::Light | Command::Heavy | Command::ShieldBash | Command::SupportLight => {
+                    self.start_attack(cmd)
+                }
                 Command::Roll => self.try_roll(self.buffered_roll_dir),
                 Command::Backstep => self.try_backstep(),
                 Command::Parry if !crate::defense::free(self.state_machine.state()) => {
@@ -1244,7 +1252,7 @@ impl PlayerCharacterController {
                                 let total = shield.startup + shield.active + shield.recovery;
                                 let at = |t| {
                                     (0..total)
-                                        .find(|&f| crate::timeact::parry_seconds(clip, f) >= t)
+                                        .find(|&f| self.parry_seconds(f) >= t)
                                         .unwrap_or(total)
                                 };
                                 shield.startup = at(w.start);

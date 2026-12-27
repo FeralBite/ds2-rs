@@ -525,14 +525,24 @@ impl Encounter {
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
         player.timelines = assets.timelines.clone();
         player.parry_spec = None;
+        player.parry_clock = None;
         if let Some(id) = assets.graph_parry {
             player.shield_clip = id;
-            player.parry_spec = l.parry_spec().or_else(|| l.guard());
-            if let Some(spec) = &mut player.parry_spec {
-                spec.weapon_parry_clip = l.two_handed().then_some(id);
-            }
+            let item = if assets.parry_left {
+                l.combat_left()
+            } else {
+                w
+            };
+            player.parry_spec = Some(ShieldSpec {
+                weapon_parry_clip: l.two_handed().then_some(id),
+                ..item.guard
+            });
         }
-        self.shield = l.guard().unwrap_or_default();
+        self.shield = if assets.guard_left {
+            l.combat_left().guard
+        } else {
+            w.guard
+        };
         self.fists = l.fist_sockets().map(|d| d.is_some());
         self.packets = [
             l.packet(w, l.two_handed()),
@@ -554,7 +564,7 @@ impl Encounter {
             l.eligible(),
             l.powerstance_shortfall()
         );
-        log_load(player, self.blocking && l.guard().is_some());
+        log_load(player, self.blocking && assets.guard_route.is_some());
     }
     pub fn spawn(scene: &LoadedMapScene, world: &mut CollisionWorld) -> Self {
         let mut result = Self::default();
@@ -810,6 +820,11 @@ impl Encounter {
             }
         ) {
             self.reach = Reach::for_action(player.playback_state, foot, player.facing_yaw);
+            if let Some(reach) = &mut self.reach
+                && reach.parry
+            {
+                reach.active = self.player.fsm.parry_active();
+            }
             if let Some(reach) = &mut self.reach
                 && reach.parry
                 && let Some(item) = self.guard_item
@@ -1697,18 +1712,23 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     e.ai.frame = 42;
     app.collision_world.place_opponent(e.body, e.foot);
     app.queued.parry_pressed = true;
-    for frame in 0..62 {
+    let assets = app.scene.player_assets.as_ref().unwrap();
+    let sub = assets.dispatch[3].as_ref().unwrap();
+    let timeline = &assets.timelines[&sub.clip];
+    let clock = ds2_core::timeact::TimeActRunner(timeline)
+        .playback(sub.motion.1)
+        .unwrap();
+    let clip = sub.clip;
+    let duration = clock.ticks(timeline.duration);
+    let active = timeline.parries[0];
+    for frame in 0..duration {
         app.tick(Vec2::ZERO);
         assert!(
-            matches!(app.player.playback_state, ActionState::Parry { weapon_clip: Some(508), frame: f, .. } if f == frame)
+            matches!(app.player.playback_state, ActionState::Parry { weapon_clip: Some(id), frame: f, .. } if f == frame && id==clip)
         );
         assert_eq!(
             app.encounter.reach.unwrap().active,
-            if app.player.timelines.contains_key(&508) {
-                (10..21).contains(&frame)
-            } else {
-                (12..20).contains(&frame)
-            }
+            active.contains(clock.seconds(frame))
         );
         while app.encounter.hitstop > 0 {
             app.tick(Vec2::ZERO);

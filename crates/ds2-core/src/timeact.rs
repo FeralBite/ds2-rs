@@ -266,15 +266,11 @@ impl<'a> TimeActRunner<'a> {
     }
 }
 
-pub fn parry_seconds(clip: i32, frame: u32) -> f32 {
-    if clip == 508 && frame > 18 {
-        (18. + (frame - 18) as f32 * 0.8) / 60.
-    } else {
-        frame as f32 / 60.
-    }
-}
-
 impl crate::PlayerCharacterController {
+    pub fn parry_seconds(&self, frame: u32) -> f32 {
+        self.parry_clock
+            .map_or(frame as f32 / 60., |clock| clock.seconds(frame))
+    }
     pub fn action_clip(&self, state: crate::ActionState) -> Option<i32> {
         use crate::ActionState::*;
         match state {
@@ -302,7 +298,7 @@ impl crate::PlayerCharacterController {
         let a = self.timelines.get(&clip)?;
         let seconds = |f| match state {
             Attack { .. } => self.attack_seconds(f),
-            Parry { .. } => parry_seconds(clip, f),
+            Parry { .. } => self.parry_seconds(f),
             StanceSwitch { duration, .. } if duration > 0 && a.duration > 0. => {
                 a.duration * f as f32 / duration as f32
             }
@@ -332,6 +328,7 @@ impl crate::PlayerCharacterController {
                         w.contains(s.now) && frame < tick(w.start).saturating_add(iframes)
                     }));
                 }
+                Parry { .. } => snapshot.sampled_parry = Some(s.parry),
                 Attack { .. } => snapshot.sampled_attack = Some(s.hits().next().is_some()),
                 _ => {}
             }

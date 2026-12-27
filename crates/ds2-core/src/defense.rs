@@ -79,7 +79,7 @@ impl ShieldSpec {
     ) -> ContactResult {
         let state = defender.fsm.state();
         if defender.hp > 0 && facing_dot >= (self.arc_degrees.to_radians() * 0.5).cos() {
-            if state.is_parry_active() {
+            if defender.fsm.parry_active() {
                 enemy.state = AiState::Parried;
                 enemy.frame = 0;
                 enemy.running = false;
