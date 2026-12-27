@@ -670,6 +670,16 @@ pub enum LocomotionGait {
     Attack,
 }
 
+/// A resolved hand request stays separate from playback until accepted.
+#[derive(Debug, Clone, Copy)]
+pub struct ParryRequest {
+    pub button: crate::morpheme_runtime::HandButton,
+    pub left: bool,
+    pub clip: i32,
+    pub clock: Option<crate::timeact::Playback>,
+    pub spec: crate::defense::ShieldSpec,
+}
+
 /// Per-frame player control input for [`PlayerCharacterController::step_frame`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocomotionInput {
@@ -693,6 +703,7 @@ pub struct LocomotionInput {
     pub critical_position: Option<Vec3>,
     pub block: bool,
     pub parry_pressed: bool,
+    pub parry_request: Option<ParryRequest>,
     pub support_light_pressed: bool,
     pub shield_bash_pressed: bool,
     /// Optional exact horizontal roll speed (`m/s`) derived from `.nsa` root motion.
@@ -739,6 +750,8 @@ pub struct PlayerCharacterController {
     pub timelines: crate::timeact::Timelines,
     pub unmapped_attack: Option<AttackKind>,
     pub shield_clip: i32,
+    pub parry_left: bool,
+    buffered_parry: Option<ParryRequest>,
     pub parry_clock: Option<crate::timeact::Playback>,
     pub jump_phase: JumpPhase,
     pub phase_frame: u32,
@@ -766,6 +779,8 @@ impl PlayerCharacterController {
             timelines: Default::default(),
             unmapped_attack: None,
             shield_clip: -1,
+            parry_left: false,
+            buffered_parry: None,
             parry_clock: None,
             attack_kind: AttackKind::Light(0),
             attack_step: moveset.r1_chain[0],
@@ -1012,13 +1027,72 @@ impl PlayerCharacterController {
         self.start_attack(Command::Light)
     }
 
+    // Mirrored actions exchange the source clip's primary and secondary tracks.
+    fn combo_index(&self, left: bool, heavy: bool) -> usize {
+        let mirrored = match self.state_machine.state() {
+            ActionState::Parry { weapon_clip, .. } => weapon_clip.is_none() && self.parry_left,
+            ActionState::Attack { .. } => self.left_attack,
+            _ => false,
+        };
+        usize::from(heavy) + 2 * usize::from(left ^ mirrored)
+    }
+
+    /// None means no authored handoff tracks. The FSM then owns recovery.
+    pub fn combo_allowed(&self, left: bool, heavy: bool) -> Option<bool> {
+        let sample = self.timeact_sample(self.state_machine.state())?;
+        let index = self.combo_index(left, heavy);
+        (!sample.timeline.cancels.is_empty())
+            .then(|| sample.allows(crate::timeact::CancelKind::Combo(index)))
+    }
+
+    fn start_parry(&mut self) -> Result<(), StateTransitionError> {
+        let Some(request) = self.buffered_parry else {
+            return Ok(());
+        };
+        let state = self.state_machine.state();
+        let mut shield = request.spec;
+        use crate::morpheme_runtime::HandButton::*;
+        // In a two-hand stance the support button and the primary button
+        // operate the same item, but request different cancel tracks.
+        let off = matches!(request.button, L1 | L2);
+        let secondary = off ^ (request.left && shield.weapon_parry_clip.is_some());
+        let heavy = matches!(request.button, R2 | L2);
+        if !crate::defense::free(state) && self.combo_allowed(secondary, heavy) != Some(true) {
+            return Err(StateTransitionError::ActionLocked);
+        }
+        if !self.grounded || self.exhausted || self.stamina < shield.stamina_cost {
+            return Ok(());
+        }
+        if let Some(t) = self.timelines.get(&request.clip)
+            && let Some(w) = t.parries.first()
+        {
+            let at = |time: f32| {
+                request
+                    .clock
+                    .map_or_else(|| (time * 60.).ceil() as u32, |clock| clock.ticks(time))
+            };
+            shield.startup = at(w.start);
+            shield.active = at(w.end).saturating_sub(shield.startup);
+            shield.recovery = at(t.duration).saturating_sub(shield.startup + shield.active);
+        }
+        if !shield.parry(&mut self.state_machine, &mut self.stamina) {
+            return Err(StateTransitionError::ActionLocked);
+        }
+        self.parry_left = request.left;
+        self.shield_clip = request.clip;
+        self.parry_clock = request.clock;
+        self.bind_controls();
+        self.start_regen_delay();
+        Ok(())
+    }
+
     fn start_attack(&mut self, command: Command) -> Result<(), StateTransitionError> {
         let heavy = !matches!(command, Command::Light | Command::SupportLight);
         use AttackKind::*;
         // CancelControl_Attack1H/2H ends later than the light follow-up.
-        let live = self
-            .timeact_sample(self.state_machine.state())
-            .filter(|s| !s.timeline.cancels.is_empty());
+        let dual = self.buffered_dual && self.dual_moveset.is_some();
+        let left = self.buffered_left && !dual;
+        let live = self.combo_allowed(dual || left, heavy);
         if live.is_none()
             && heavy
             && let ActionState::Roll { frame, .. } = self.state_machine.state()
@@ -1031,19 +1105,13 @@ impl PlayerCharacterController {
         {
             return Err(StateTransitionError::ActionLocked);
         }
-        let dual = self.buffered_dual && self.dual_moveset.is_some();
-        let left = self.buffered_left && !dual;
         let same_hand = self.dual_attack == dual && self.left_attack == left;
-        // Mirrored attacks exchange the source clip's Attack1 and Attack2 tracks.
-        let secondary = (dual || left) ^ self.left_attack;
-        let index = usize::from(heavy) + 2 * usize::from(secondary);
-        if let Some(sample) = live {
-            if !sample.allows(crate::timeact::CancelKind::Combo(index)) {
-                return Err(StateTransitionError::ActionLocked);
-            }
-        } else if let ActionState::Attack { frame, .. } = self.state_machine.state()
+        if live == Some(false) {
+            return Err(StateTransitionError::ActionLocked);
+        } else if live.is_none()
+            && let ActionState::Attack { frame, .. } = self.state_machine.state()
             && let Some(handoffs) = self.attack_step.attack_handoffs
-            && frame < handoffs[index]
+            && frame < handoffs[self.combo_index(dual || left, heavy)]
         {
             return Err(StateTransitionError::ActionLocked);
         }
@@ -1212,7 +1280,22 @@ impl PlayerCharacterController {
             } else {
                 self.state_machine.buffer(Command::Backstep);
             }
-        } else if input.parry_pressed && self.parry_spec.is_some() {
+        } else if input.parry_pressed
+            && (input.parry_request.is_some() || self.parry_spec.is_some())
+        {
+            self.buffered_parry = input.parry_request.or_else(|| {
+                self.parry_spec.map(|spec| ParryRequest {
+                    button: if self.parry_left {
+                        crate::morpheme_runtime::HandButton::L2
+                    } else {
+                        crate::morpheme_runtime::HandButton::R2
+                    },
+                    spec,
+                    left: self.parry_left,
+                    clip: spec.weapon_parry_clip.unwrap_or(self.shield_clip),
+                    clock: self.parry_clock,
+                })
+            });
             self.state_machine.buffer(Command::Parry);
         } else if input.shield_bash_pressed || input.support_light_pressed {
             self.buffered_dual = false;
@@ -1238,35 +1321,7 @@ impl PlayerCharacterController {
                 }
                 Command::Roll => self.try_roll(self.buffered_roll_dir),
                 Command::Backstep => self.try_backstep(),
-                Command::Parry if !crate::defense::free(self.state_machine.state()) => {
-                    Err(StateTransitionError::ActionLocked)
-                }
-                Command::Parry => {
-                    if self.grounded
-                        && !self.exhausted
-                        && self.parry_spec.is_some_and(|mut shield| {
-                            let clip = shield.weapon_parry_clip.unwrap_or(self.shield_clip);
-                            if let Some(w) =
-                                self.timelines.get(&clip).and_then(|a| a.parries.first())
-                            {
-                                let total = shield.startup + shield.active + shield.recovery;
-                                let at = |t| {
-                                    (0..total)
-                                        .find(|&f| self.parry_seconds(f) >= t)
-                                        .unwrap_or(total)
-                                };
-                                shield.startup = at(w.start);
-                                shield.active = at(w.end) - shield.startup;
-                                shield.recovery = total - at(w.end);
-                            }
-                            shield.parry(&mut self.state_machine, &mut self.stamina)
-                        })
-                    {
-                        self.bind_controls();
-                        self.start_regen_delay();
-                    }
-                    Ok(())
-                }
+                Command::Parry => self.start_parry(),
             };
             if result != Err(StateTransitionError::ActionLocked) {
                 self.state_machine.clear_buffer();
@@ -1903,11 +1958,78 @@ mod tests {
     }
 
     #[test]
+    fn parry_request_keeps_active_hand_and_clock_until_its_combo_track_opens() {
+        use crate::timeact::{ActionTimeline, CancelKind, CancelWindow, Window};
+        for left in [false, true] {
+            for next in [left, !left] {
+                let (world, mut p) = flat_jump_world();
+                let timeline = || ActionTimeline {
+                    duration: 1.,
+                    parries: vec![Window {
+                        start: 0.1,
+                        end: 0.3,
+                    }],
+                    cancels: [(1, 0.5), (3, 0.6)]
+                        .map(|(index, start)| CancelWindow {
+                            kind: CancelKind::Combo(index),
+                            time: Window { start, end: 1. },
+                        })
+                        .into(),
+                    ..Default::default()
+                };
+                p.timelines = std::sync::Arc::new([(11, timeline()), (12, timeline())].into());
+                let release = if left == next { 30 } else { 36 };
+                for tick in 0..=release {
+                    let press = matches!(tick, 0 | 2 | 10) || tick == release - 3;
+                    let hand = if tick == 0 { left } else { next };
+                    let request = ParryRequest {
+                        button: if hand {
+                            crate::morpheme_runtime::HandButton::L2
+                        } else {
+                            crate::morpheme_runtime::HandButton::R2
+                        },
+                        left: hand,
+                        clip: if tick == 0 { 11 } else { 12 },
+                        clock: None,
+                        spec: Default::default(),
+                    };
+                    p.step_frame(
+                        &world,
+                        &LocomotionInput {
+                            parry_pressed: press,
+                            parry_request: press.then_some(request),
+                            ..Default::default()
+                        },
+                    );
+                    let accepted = tick == release;
+                    assert_eq!(p.parry_left, if accepted { next } else { left });
+                    assert_eq!(
+                        p.action_clip(p.playback_state),
+                        Some(if accepted { 12 } else { 11 })
+                    );
+                    assert_eq!(
+                        p.playback_state.current_frame(),
+                        if accepted { 0 } else { tick }
+                    );
+                    assert_eq!(p.playback_state.is_parry_active(), (6..18).contains(&tick));
+                    assert_eq!(p.stamina, p.max_stamina - if accepted { 40. } else { 20. });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rolls_resist_movement_and_buffer_parry_at_end() {
         for (tier, total) in [(RollTier::Fast, 92), (RollTier::Fat, 108)] {
             let (world, mut p) = flat_jump_world();
             p.equip_load.roll_tier = tier;
-            p.parry_spec = Some(Default::default());
+            // Without authored cancels the next action waits for full recovery.
+            p.parry_spec = Some(crate::defense::ShieldSpec {
+                startup: 10,
+                active: 10,
+                recovery: 30,
+                ..Default::default()
+            });
             p.try_roll(Vec3::Z).unwrap();
             for frame in 0..total {
                 p.step_frame(

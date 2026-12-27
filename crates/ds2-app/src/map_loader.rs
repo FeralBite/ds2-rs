@@ -611,10 +611,10 @@ impl LoadedPlayerAssets {
             .iter()
             .map(|skin| skin.palette(&delta))
             .collect();
-        let right_socket = self
+        let primary_socket = self
             .skeleton
-            .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &world_bones);
-        (world_bones, palettes, right_socket)
+            .socket_world_matrix(self.primary_socket(), &world_bones);
+        (world_bones, palettes, primary_socket)
     }
 
     /// Returns identity skin matrices for every part so bind-pose alignment can be inspected
@@ -625,10 +625,10 @@ impl LoadedPlayerAssets {
             .iter()
             .map(|(_name, part)| vec![Mat4::IDENTITY; part.bones.len()])
             .collect();
-        let right_socket = self
+        let primary_socket = self
             .skeleton
-            .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &self.bind_pose);
-        (self.bind_pose.clone(), palettes, right_socket)
+            .socket_world_matrix(self.primary_socket(), &self.bind_pose);
+        (self.bind_pose.clone(), palettes, primary_socket)
     }
 }
 

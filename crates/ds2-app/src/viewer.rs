@@ -667,7 +667,7 @@ impl ViewerApp {
                     let left = assets.kit.loadout.stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
                         || if parry {
-                            assets.parry_left
+                            self.player.parry_left
                         } else {
                             self.player.left_attack || self.player.dual_attack
                         };
@@ -691,7 +691,7 @@ impl ViewerApp {
                     None
                 }
             };
-            let (wb, palettes, right_sock) = if self.t_pose_enabled {
+            let (wb, palettes, primary_sock) = if self.t_pose_enabled {
                 assets.evaluate_t_pose()
             } else {
                 let action = |id: i32, seconds: f32| {
@@ -892,7 +892,7 @@ impl ViewerApp {
                                 .any(|&i| assets.graph.network.nodes[i as usize].type_id == 135)
                         }))
                     || (matches!(state, ActionState::Parry { .. })
-                        && assets.parry_left
+                        && self.player.parry_left
                         && !assets.kit.loadout.two_handed())
                     || (matches!(self.player.playback_state, ActionState::Attack { .. })
                         && self.player.left_attack)
@@ -901,7 +901,8 @@ impl ViewerApp {
                         ActionState::Attack { .. } | ActionState::Parry { .. }
                     ) && assets.kit.loadout.stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
-                        && assets.kit.loadout.primary().is_none())
+                        && (assets.kit.loadout.primary().is_none()
+                            || assets.primary_socket() == ds2_formats::DUMMY_LEFT_HAND_WEAPON))
                 {
                     assets.mirror_parry(&mut target);
                 }
@@ -1028,15 +1029,15 @@ impl ViewerApp {
                 .map(|socket| {
                     compose_attached_weapon_matrix(
                         self.player.world_matrix(),
-                        assets.item_transform(socket, true, &wb),
+                        assets.item_transform(socket, true),
                     )
                 });
-            self.weapon = right_sock
+            self.weapon = primary_sock
                 .filter(|_| assets.right_weapon.is_some())
                 .map(|socket| {
                     compose_attached_weapon_matrix(
                         self.player.world_matrix(),
-                        assets.item_transform(socket, false, &wb),
+                        assets.item_transform(socket, false),
                     )
                 });
             // Mesh transforms stay in GPU attachment order. Combat also needs
@@ -1190,25 +1191,20 @@ impl ViewerApp {
                         }
                     }
                     ActionKind::Parry => {
-                        a.parry_left = d.left;
-                        self.player.shield_clip = d.clip;
                         let mut spec = item.guard;
                         if (if d.left { l.left[0] } else { l.right[0] }).is_none() {
                             spec.stamina_cost = item.stamina;
                         }
                         spec.weapon_parry_clip = l.two_handed().then_some(d.clip);
-                        if let Some(t) = a.timelines.get(&d.clip) {
-                            self.player.parry_clock =
-                                ds2_core::timeact::TimeActRunner(t).playback(d.motion.1);
-                            let frames = self
-                                .player
-                                .parry_clock
-                                .map_or((t.duration * 60.).ceil() as u32, |clock| {
-                                    clock.ticks(t.duration)
-                                });
-                            spec.recovery = frames.saturating_sub(spec.startup + spec.active);
-                        }
-                        self.player.parry_spec = Some(spec);
+                        input.parry_request = Some(ds2_core::physics::ParryRequest {
+                            button: HandButton::ALL[i],
+                            left: d.left,
+                            clip: d.clip,
+                            spec,
+                            clock: a.timelines.get(&d.clip).and_then(|t| {
+                                ds2_core::timeact::TimeActRunner(t).playback(d.motion.1)
+                            }),
+                        });
                     }
                     ActionKind::Attack => {}
                 }
@@ -1255,7 +1251,7 @@ impl ViewerApp {
             if self.scene.player_assets.as_ref().is_some_and(|a| {
                 a.kit.loadout.two_handed()
                     || if matches!(self.player.playback_state, ActionState::Parry { .. }) {
-                        !a.parry_left
+                        !self.player.parry_left
                     } else {
                         !a.guard_left
                     }
@@ -1292,7 +1288,7 @@ impl ViewerApp {
 
     fn upload_player(&self, renderer: &Renderer, gpu_scene: &mut GpuScene) -> anyhow::Result<()> {
         if let Some(assets) = &self.scene.player_assets {
-            let (wb, palettes, right_sock) = if self.t_pose_enabled {
+            let (wb, palettes, primary_sock) = if self.t_pose_enabled {
                 assets.evaluate_t_pose()
             } else {
                 let idle_clip = assets.resolved_clips.idle.as_deref();
@@ -1316,7 +1312,7 @@ impl ViewerApp {
                     flver: wp_flver,
                     world_matrix: compose_attached_weapon_matrix(
                         char_world,
-                        assets.item_transform(right_sock.unwrap_or(Mat4::IDENTITY), false, &wb),
+                        assets.item_transform(primary_sock.unwrap_or(Mat4::IDENTITY), false),
                     ),
                 });
             }
@@ -1330,7 +1326,7 @@ impl ViewerApp {
                     flver,
                     world_matrix: compose_attached_weapon_matrix(
                         char_world,
-                        assets.item_transform(socket, true, &wb),
+                        assets.item_transform(socket, true),
                     ),
                 });
             }

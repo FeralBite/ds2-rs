@@ -678,35 +678,26 @@ impl LoadedPlayerAssets {
         self.clips_by_id.get(&id).map(String::as_str)
     }
 
-    pub(crate) fn item_transform(&self, socket: Mat4, left: bool, bones: &[Mat4]) -> Mat4 {
+    // A left two-hand guard has the plate on L_Weapon even though the
+    // renderer stores the single equipped mesh in its primary slot.
+    pub(crate) fn primary_socket(&self) -> i16 {
         let l = &self.kit.loadout;
-        let (w, grip) = if left {
-            (l.left[0], self.shield_grip)
+        if l.stance() == WeaponStance::TwoHandedLeft
+            && l.primary().is_some_and(|w| w.class.is_shield())
+        {
+            ds2_formats::DUMMY_LEFT_HAND_WEAPON
         } else {
-            (l.primary(), self.weapon_grip)
-        };
-        if w.is_some_and(|item| item.class.is_shield()) {
-            if !left {
-                let elbow = self
-                    .skeleton
-                    .bones
-                    .iter()
-                    .position(|b| b.name == "R_Forearm")
-                    .and_then(|i| bones.get(i))
-                    .map(|m| m.w_axis.truncate());
-                return right_shield_transform(socket, grip, elbow, l.two_handed());
-            }
-            let elbow = self
-                .skeleton
-                .bones
-                .iter()
-                .position(|b| b.name == "L_Forearm")
-                .and_then(|i| bones.get(i))
-                .map(|m| m.w_axis.truncate());
-            shield_transform(socket, grip, elbow, l.two_handed())
-        } else {
-            socket * grip
+            DUMMY_RIGHT_HAND_WEAPON
         }
+    }
+
+    pub(crate) fn item_transform(&self, socket: Mat4, left: bool) -> Mat4 {
+        socket
+            * if left {
+                self.shield_grip
+            } else {
+                self.weapon_grip
+            }
     }
 
     #[cfg(test)]
@@ -728,6 +719,7 @@ impl LoadedPlayerAssets {
     }
     pub(crate) fn bind_gear(&mut self) {
         let l = &self.motion_loadout();
+        let left_primary = self.primary_socket() == ds2_formats::DUMMY_LEFT_HAND_WEAPON;
         self.graph_routes.clear();
         self.gait_trees = [None; 2];
         self.graph_pose = None;
@@ -803,6 +795,9 @@ impl LoadedPlayerAssets {
                     })
                     .and_then(|id| r.stance(id))
                     .and_then(bind);
+                if left_primary && let Some(pose) = &mut self.graph_pose {
+                    pose.mirror = true;
+                }
             } else {
                 self.graph_arms = [
                     r.pin("AttackStance_R")
@@ -818,7 +813,14 @@ impl LoadedPlayerAssets {
                 timelines: &self.timelines,
             };
             self.dispatch = HandButton::ALL.map(|button| {
-                resolver.resolve(l.stance(), button, &l.combat_primary(), &l.combat_left())
+                let d =
+                    resolver.resolve(l.stance(), button, &l.combat_primary(), &l.combat_left())?;
+                // Validate the hand message and number transition on a snapshot
+                // before either a strike or a parry can enter the input buffer.
+                if let Some(route) = &d.attack {
+                    r.clone().play_attack(route, d.left, 0, 0., 1.)?;
+                }
+                Some(d)
             });
             for d in self.dispatch.iter().flatten() {
                 if let Some(route) = &d.attack {
@@ -859,6 +861,24 @@ impl LoadedPlayerAssets {
         };
         self.weapon_grip = grip(&self.right_weapon);
         self.shield_grip = grip(&self.shield);
+        // Only plates need the mirrored face convention. Preserve authored
+        // blade and tip frames for off-hand melee weapons.
+        if (self.shield.is_some() || left_primary)
+            && l.left[0].is_some_and(|w| w.class.is_shield())
+            && let Some(right) = self
+                .skeleton
+                .socket_world_matrix(DUMMY_RIGHT_HAND_WEAPON, &self.bind_pose)
+            && let Some(left) = self
+                .skeleton
+                .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &self.bind_pose)
+        {
+            let grip = if left_primary {
+                &mut self.weapon_grip
+            } else {
+                &mut self.shield_grip
+            };
+            *grip = mirrored_grip(right, left, *grip);
+        }
         let primary = l.combat_primary();
         use AttackKind::*;
 
@@ -955,7 +975,10 @@ impl LoadedPlayerAssets {
                 let peak = (10..(duration * 3 / 5).min(90))
                     .step_by(2)
                     .filter_map(|frame| {
-                        let pose = self.sample_pose(Some(name), frame as f32 / 60., false);
+                        let mut pose = self.sample_pose(Some(name), frame as f32 / 60., false);
+                        if left_primary {
+                            self.mirror_parry(&mut pose);
+                        }
                         let (_, _, socket) = self.skin_pose(&pose);
                         Some((frame, -socket?.transform_point3(point).z))
                     })
@@ -1074,9 +1097,8 @@ fn retail_kit() {
                 let mut pose = a.sample_pose(Some(&a.clips_by_id[&gait]), t, true);
                 let bones = a.skin_pose(&pose).0;
                 let hand = a.skeleton.socket_world_matrix(21, &bones).unwrap();
-                let plate = a.item_transform(hand, true, &bones);
-                let elbow = plate.inverse() * bones[10].w_axis;
-                assert!(elbow.z >= -1e-5, "gait {gait} t={t} elbow={elbow:?}");
+                let plate = a.item_transform(hand, true);
+                assert!((plate * a.shield_grip.inverse()).abs_diff_eq(hand, 1e-5));
                 let layer = a.sample_pose(a.guard_clip(), 20. / 60., false);
                 let rig = a.rig.as_ref().unwrap();
                 let expected = rig.world(&layer).unwrap();
@@ -1096,9 +1118,9 @@ fn retail_kit() {
                 }
                 let bones = a.skin_pose(&pose).0;
                 let socket = a.skeleton.socket_world_matrix(21, &bones).unwrap();
-                let item = a.item_transform(socket, true, &bones);
+                let item = a.item_transform(socket, true);
                 assert!(item.z_axis.z > 0.85, "guard {one} gait {gait} {item:?}");
-                assert!(item.y_axis.y > 0.99);
+                assert!((item * a.shield_grip.inverse()).abs_diff_eq(socket, 1e-5));
             }
         }
         a.kit.loadout.toggle(true);
@@ -1119,22 +1141,37 @@ fn retail_kit() {
             for gait in [5, 47, 46, 43, 70, 72, 71, 69, 55, 58, 57, 54] {
                 for t in [0., 0.2, 0.4, 0.6] {
                     let mut pose = a.sample_pose(Some(&a.clips_by_id[&gait]), t, true);
-                    let layer = a.sample_pose(Some(&a.clips_by_id[&id]), 0.33, false);
-                    ds2_core::animation::upper_body(a.rig.as_ref().unwrap(), &mut pose, layer, 1.);
-                    let (bones, _, socket) = a.skin_pose(&pose);
-                    let socket = socket.unwrap();
-                    let transform = a.item_transform(socket, false, &bones);
-                    let face = transform.transform_vector3(glam::Vec3::NEG_Z);
-                    if gait == 5 && t == 0. {
-                        println!(
-                            "clip {id} socket {:.3?} grip {:.3?} emblem {:.3?}",
-                            socket.to_cols_array(),
-                            a.weapon_grip.to_cols_array(),
-                            face
-                        );
+                    let rig = a.rig.as_ref().unwrap();
+                    if id == guard {
+                        // Sample the NMB hold, including its mirror and reference
+                        // layers. The raw raise clip is still turning at 0.33 s.
+                        let route = a.guard_route.as_ref().unwrap();
+                        let clock = ds2_core::morpheme_runtime::GuardClock {
+                            elapsed: route.start.seconds + route.crossfade + t,
+                            standing: 1.,
+                            weight: 1.,
+                        };
+                        let layer =
+                            clock.layer(&a.graph, route, rig, &pose, |s, t| a.guard_sample(s, t));
+                        ds2_core::animation::guard_body(rig, &mut pose, layer, 1.);
+                    } else {
+                        let mut layer = a.sample_pose(Some(&a.clips_by_id[&id]), 0.33, false);
+                        if a.graph_pose.unwrap().mirror {
+                            a.mirror_parry(&mut layer);
+                        }
+                        ds2_core::animation::upper_body(rig, &mut pose, layer, 1.);
                     }
-                    assert!(face.z < -0.5, "stance {id} gait {gait} t={t} face={face:?}");
+                    let (_, _, socket) = a.skin_pose(&pose);
+                    let socket = socket.unwrap();
+                    let transform = a.item_transform(socket, false);
+                    let face = transform.transform_vector3(glam::Vec3::NEG_Z);
+                    // Only the guard presents the face forward. Idle can
+                    // carry the shield sideways, with the same rigid grip.
+                    if id == guard {
+                        assert!(face.z < -0.5, "guard {id} gait {gait} t={t} face={face:?}");
+                    }
                     assert!((transform * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
+                    assert!((transform * a.weapon_grip.inverse()).abs_diff_eq(socket, 1e-5));
                 }
             }
         }
@@ -1413,7 +1450,9 @@ fn retail_shield_guard_and_bash() {
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env().unwrap())
         .unwrap();
     let mut a = load_player_assets(&vfs).unwrap();
+    let mut parry = None;
     for name in [
+        "Silver Eagle Kite Shield",
         "Small Leather Shield",
         "Crimson Parma",
         "Drangleic Shield",
@@ -1436,12 +1475,84 @@ fn retail_shield_guard_and_bash() {
             great,
             !matches!(
                 name,
-                "Small Leather Shield" | "Crimson Parma" | "Drangleic Shield"
+                "Silver Eagle Kite Shield"
+                    | "Small Leather Shield"
+                    | "Crimson Parma"
+                    | "Drangleic Shield"
             )
         );
         for slot in [0, 3] {
             a.change_slot(&vfs, slot, a.kit.loadout.preview(slot, Some(gear)))
                 .unwrap();
+        }
+        // A greatshield can be the raised off-hand plate during the other
+        // hand's parry, even though its own heavy action is a bash.
+        if !great {
+            let right = a.dispatch[1].as_ref().unwrap();
+            let left = a.dispatch[3].as_ref().unwrap();
+            assert_eq!(right.state, left.state);
+            assert_eq!(right.clip, left.clip);
+            parry = Some(right.clip);
+        }
+        let check_mirror = |mut pose: Vec<LocalPose>| {
+            let sockets = |pose: &[LocalPose]| {
+                let (bones, _, r) = a.skin_pose(pose);
+                let l = a
+                    .skeleton
+                    .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &bones)
+                    .unwrap();
+                [
+                    a.item_transform(r.unwrap(), false),
+                    a.item_transform(l, true),
+                ]
+            };
+            let orig = sockets(&pose);
+            a.mirror_parry(&mut pose);
+            let mirrored = sockets(&pose);
+            for (r, l) in orig.into_iter().zip(mirrored.into_iter().rev()) {
+                for axis in [Vec3::NEG_Z, Vec3::Y] {
+                    let v = r.transform_vector3(axis);
+                    assert!(
+                        l.transform_vector3(axis).abs_diff_eq(v.with_x(-v.x), 1e-3),
+                        "{name} {axis:?}"
+                    );
+                }
+            }
+        };
+        check_mirror(a.sample_pose(a.resolved_clips.idle.as_deref(), 0., true));
+        for t in [0.1, 0.33, 0.6] {
+            check_mirror(a.sample_pose(Some(&a.clips_by_id[&parry.unwrap()]), t, false));
+        }
+        let [right, left] = [0, 2].map(|slot| {
+            let mut pose = a.sample_pose(a.resolved_clips.idle.as_deref(), 0., true);
+            let route = a.dispatch[slot].as_ref().unwrap().guard.as_ref().unwrap();
+            let rig = a.rig.as_ref().unwrap();
+            let layer = ds2_core::morpheme_runtime::GuardClock {
+                elapsed: 1.,
+                standing: 1.,
+                weight: 1.,
+            }
+            .layer(&a.graph, route, rig, &pose, |s, t| a.guard_sample(s, t));
+            ds2_core::animation::guard_body(rig, &mut pose, layer, 1.);
+            check_mirror(pose.clone());
+            let (bones, _, r) = a.skin_pose(&pose);
+            if slot == 0 {
+                a.item_transform(r.unwrap(), false)
+            } else {
+                a.item_transform(
+                    a.skeleton
+                        .socket_world_matrix(ds2_formats::DUMMY_LEFT_HAND_WEAPON, &bones)
+                        .unwrap(),
+                    true,
+                )
+            }
+        });
+        for axis in [Vec3::NEG_Z, Vec3::Y] {
+            let v = right.transform_vector3(axis);
+            assert!(
+                left.transform_vector3(axis).dot(v.with_x(-v.x)) > 0.99,
+                "{name} guard {axis:?}"
+            );
         }
         for (both, left) in [(false, false), (false, true), (true, false), (true, true)] {
             if both {
@@ -1546,25 +1657,11 @@ fn retail_shield_guard_and_bash() {
                         let i = rig.bone_names.iter().position(|b| b == n).unwrap();
                         assert!((world[i] * inv[i]).z_axis.z > 0.99999);
                     }
-                    let (bones, _, socket) = a.skin_pose(&pose);
+                    let (_, _, socket) = a.skin_pose(&pose);
                     let socket = socket.unwrap();
-                    let plate = a.item_transform(socket, false, &bones);
-                    assert!(plate.y_axis.y > 0.999);
-                    assert!(
-                        (plate * a.weapon_grip.inverse())
-                            .w_axis
-                            .abs_diff_eq(socket.w_axis, 1e-5)
-                    );
-                    if both {
-                        assert!(plate.z_axis.z > 0.99);
-                    } else if left {
-                        let left = a.skeleton.socket_world_matrix(21, &bones).unwrap();
-                        assert!(a.item_transform(left, true, &bones).z_axis.z > 0.85);
-                        assert!(
-                            plate.transform_vector3(Vec3::NEG_Z).x < -0.5,
-                            "{name} gait {gait} {t} {plate:?}"
-                        );
-                    }
+                    let plate = a.item_transform(socket, false);
+                    assert!((plate * a.weapon_grip.inverse()).abs_diff_eq(socket, 1e-5));
+                    assert!(plate.determinant() > 0.999);
                 }
             }
         }

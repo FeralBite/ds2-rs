@@ -252,10 +252,15 @@ impl CharacterStateMachine {
         Ok(())
     }
 
+    pub(crate) fn combo_released(&self) -> bool {
+        self.windows
+            .is_some_and(|w| self.current_frame() >= w.combo)
+    }
+
     pub(crate) fn can_enter(&self, next: ActionState) -> bool {
         if let Some(w) = self.windows {
             let start = match next {
-                ActionState::Attack { .. } => w.combo,
+                ActionState::Attack { .. } | ActionState::Parry { .. } => w.combo,
                 ActionState::Roll { .. } | ActionState::Backstep { .. } => w.dodge,
                 _ => w.movement,
             };
