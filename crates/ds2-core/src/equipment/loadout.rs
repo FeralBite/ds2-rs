@@ -22,9 +22,8 @@ pub enum WeaponClass {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EquippedWeapon {
-    /// 1H defense (guard or bare parry), 2H guard and 2H secondary action.
-    pub defense_motions: [u32; 3],
-    pub secondary_rates: [f32; 2],
+    /// Independent off-hand and support motions with their authored rates.
+    pub extra: crate::morpheme_runtime::ExtraMotions,
     pub graph: ds2_formats::morpheme_network::WeaponGraphParams,
     pub id: u32,
     pub name: &'static str,
@@ -91,9 +90,6 @@ impl EquippedWeapon {
             .enumerate()
         {
             tune(step, i);
-        }
-        if self.class.is_shield() && index == 1 {
-            moves.shield_bash = Some(moves.r2_chain[0]);
         }
         tune(&mut moves.running_attack, 4);
         tune(&mut moves.backstep_attack, 6);
@@ -164,8 +160,15 @@ impl PlayerLoadout {
             class: WeaponClass::Other(0),
             graph: Default::default(),
             guard: Default::default(),
-            defense_motions: [1_010_003, 0, 1_010_003],
-            secondary_rates: [1.; 2],
+            extra: crate::morpheme_runtime::ExtraMotions {
+                left: [
+                    (1_010_001, [1.; 2]),
+                    (1_010_002, [1.; 2]),
+                    (1_010_003, [1.; 2]),
+                    (1_010_003, [1.; 2]),
+                ],
+                support: [(0, [1.; 2]), (1_010_003, [1.; 2])],
+            },
             stamina: 12.,
             costs: [[1.; 10]; 3],
             speeds: [[[1.; 2]; 7]; 3],
@@ -214,20 +217,6 @@ impl PlayerLoadout {
         }
     }
 
-    pub fn unarmed_parry_motion(&self) -> Option<u32> {
-        match self.stance() {
-            WeaponStance::OneHanded if self.left[0].is_none() => {
-                Some(self.unarmed().defense_motions[0])
-            }
-            WeaponStance::TwoHandedLeft | WeaponStance::TwoHandedRight
-                if self.primary().is_none() =>
-            {
-                Some(self.unarmed().defense_motions[2])
-            }
-            _ => None,
-        }
-    }
-
     pub fn apply_change(&mut self, change: GearChange) {
         match change {
             GearChange::Cycle { left } => self.cycle(left),
@@ -268,70 +257,8 @@ impl PlayerLoadout {
         )
     }
 
-    /// WeaponActionCategory slot 51 -> WeaponAttackMotion -> c0001 binder ID.
-    /// Standing startup, active and recovery at 60 Hz (SotFS Parry frame
-    /// table, darksouls2.wiki.gg/wiki/Parry). NSA tails extend past recovery.
-    pub fn parry_spec(&self) -> Option<ShieldSpec> {
-        if self.unarmed_parry_motion().is_some() {
-            let fist = self.unarmed();
-            return Some(ShieldSpec {
-                stamina_cost: fist.stamina,
-                ..fist.guard
-            });
-        }
-        let guard = self.guard()?;
-        if !self.two_handed() {
-            return (self.left[0]?.class != WeaponClass::Greatshield).then_some(guard);
-        }
-        let (clip, startup, active, recovery) = match self.combat_primary().class {
-            WeaponClass::Knife => (508, 12, 8, 42),
-            WeaponClass::StraightSword => (505, 18, 6, 35),
-            WeaponClass::Greatsword => (347, 30, 10, 39),
-            WeaponClass::Shield | WeaponClass::Greatshield | WeaponClass::Other(_) => return None,
-        };
-        Some(ShieldSpec {
-            weapon_parry_clip: Some(clip),
-            startup,
-            active,
-            recovery,
-            ..guard
-        })
-    }
-
-    /// L1 is held for guard and edge-triggered for attacks. L2 enters
-    /// as a parry request until the stance selects a melee action.
-    pub fn route_left(&self, input: &mut crate::LocomotionInput, rising: bool) {
-        if self.two_handed() {
-            if self.parry_spec().is_none() {
-                input.shield_bash_pressed = std::mem::take(&mut input.parry_pressed);
-            }
-        } else if self.unarmed_parry_motion().is_some() {
-            input.block = false;
-            if rising && !input.parry_pressed {
-                input.left_pressed = true;
-                input.attack_pressed = true;
-            }
-        } else if self.left[0].is_some_and(|w| w.class == WeaponClass::Greatshield) {
-            if std::mem::take(&mut input.parry_pressed) {
-                input.left_pressed = true;
-                input.heavy_attack_pressed = true;
-            }
-        } else if self.guard().is_none() {
-            input.dual_pressed =
-                self.stance() == WeaponStance::Powerstance && (rising || input.parry_pressed);
-            input.left_pressed = self.left_melee().is_some() && (rising || input.parry_pressed);
-            if input.left_pressed || input.dual_pressed {
-                input.attack_pressed |= rising;
-                input.heavy_attack_pressed |= input.parry_pressed;
-            }
-            input.block = false;
-            input.parry_pressed = false;
-        }
-    }
-
     pub fn left_melee(&self) -> Option<EquippedWeapon> {
-        Some(self.combat_left())
-            .filter(|w| self.stance() == WeaponStance::OneHanded && w.class != WeaponClass::Shield)
+        (self.stance() == WeaponStance::OneHanded).then(|| self.combat_left())
     }
     pub fn eligible(&self) -> bool {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
@@ -424,15 +351,6 @@ impl PlayerLoadout {
             WeaponStance::TwoHandedRight | WeaponStance::TwoHandedLeft
         )
     }
-    pub fn guard(&self) -> Option<ShieldSpec> {
-        if self.two_handed() {
-            Some(self.combat_primary().guard)
-        } else {
-            self.left[0]
-                .filter(|w| w.class.is_shield())
-                .map(|w| w.guard)
-        }
-    }
     pub fn defense_and_load(&self) -> (DefenseProfile, EquipLoadState) {
         let weight = self
             .right
@@ -515,8 +433,7 @@ mod tests {
     use WeaponStance::*;
     fn weapon(class: WeaponClass, stamina: f32) -> EquippedWeapon {
         EquippedWeapon {
-            defense_motions: [0; 3],
-            secondary_rates: [1.; 2],
+            extra: Default::default(),
             graph: Default::default(),
             id: 1,
             name: "test",
@@ -546,6 +463,33 @@ mod tests {
                 weight: 3.,
             },
         }
+    }
+
+    fn control_nodes() -> Vec<ds2_formats::morpheme_network::NodeDef> {
+        use ds2_formats::morpheme_network::*;
+        [
+            (28, "AttackID_Category"),
+            (29, "AttackID_Number"),
+            (55, "AttackStance_R"),
+            (56, "AttackStance_L"),
+            (57, "AttackStance_R_2Weapon"),
+            (58, "AttackStance_L_2Weapon"),
+            (59, "AttackStance_LR"),
+            (60, "TwoHandStance"),
+            (172, "TwoWeaponStance"),
+        ]
+        .into_iter()
+        .map(|(id, name)| NodeDef {
+            id,
+            name: format!("ControlParameters|{name}"),
+            type_id: 0,
+            flags: 0,
+            parent: 0,
+            children: vec![],
+            inputs: vec![],
+            kind: Kind::Control(Value::Float(0.)),
+        })
+        .collect()
     }
 
     #[test]
@@ -603,7 +547,7 @@ mod tests {
         l.left[0] = Some(make(8));
         let mut r = MorphemeRuntime::new(MorphemeNetwork {
             root: 0,
-            nodes: vec![],
+            nodes: control_nodes(),
             messages: Default::default(),
             contacts: Default::default(),
             clips: Default::default(),
@@ -648,7 +592,7 @@ mod tests {
         assert_eq!(l.stance(), Powerstance);
         let mut runtime = MorphemeRuntime::new(MorphemeNetwork {
             root: 0,
-            nodes: vec![],
+            nodes: control_nodes(),
             clips: Default::default(),
             messages: Default::default(),
             contacts: Default::default(),
@@ -757,7 +701,7 @@ mod tests {
         }
         l.cycle(false);
         l.cycle(true);
-        assert!(l.primary().is_none() && l.guard().is_none());
+        assert!(l.primary().is_none() && l.left[0].is_none());
         assert_eq!(l.defense_and_load().1.equipped_weight, 0.);
     }
     #[test]
@@ -835,7 +779,12 @@ mod tests {
             }
         }
     }
-    fn trigger(l: &PlayerLoadout, l2: bool) -> crate::PlayerCharacterController {
+    use crate::morpheme_runtime::{ActionKind::*, HandButton::*};
+    fn trigger(
+        l: &PlayerLoadout,
+        button: crate::morpheme_runtime::HandButton,
+        parry: Option<ShieldSpec>,
+    ) -> crate::PlayerCharacterController {
         let mut p =
             crate::PlayerCharacterController::new(glam::Vec3::Y, 100., l.defense_and_load().1);
         p.grounded = true;
@@ -847,13 +796,14 @@ mod tests {
         p.left_moveset = l.left_melee().map(|w| w.moveset(OneHanded));
         p.dual_moveset =
             (l.stance() == Powerstance).then(|| l.primary().unwrap().moveset(Powerstance));
-        p.parry_spec = l.parry_spec();
-        let mut input = crate::LocomotionInput {
-            parry_pressed: l2,
-            heavy_attack_pressed: !l2,
-            ..Default::default()
-        };
-        l.route_left(&mut input, false);
+        p.parry_spec = parry;
+        p.moveset.shield_bash = p.moveset.r2_chain.first().copied();
+        let mut input = crate::LocomotionInput::default();
+        button.apply(
+            l.stance(),
+            if parry.is_some() { Parry } else { Attack },
+            &mut input,
+        );
         p.step_frame(&crate::CollisionWorld::new(), &input);
         p
     }
@@ -878,10 +828,20 @@ mod tests {
                 if stance == TwoHandedRight {
                     std::mem::swap(&mut l.right, &mut l.left);
                 }
-                let heavy = trigger(&l, false);
+                let heavy = trigger(&l, if stance == TwoHandedRight { R2 } else { L2 }, None);
                 assert!(matches!(heavy.playback_state, ActionState::Attack { .. }));
                 assert_eq!(heavy.attack_kind, AttackKind::Heavy(0));
-                let mut p = trigger(&l, true);
+                let mut p = trigger(
+                    &l,
+                    if stance == TwoHandedRight { L2 } else { R2 },
+                    Some(ShieldSpec {
+                        weapon_parry_clip: Some(clip),
+                        startup,
+                        active,
+                        recovery,
+                        ..l.combat_primary().guard
+                    }),
+                );
                 for frame in 0..startup + active + recovery {
                     if frame > 0 {
                         p.step_frame(
@@ -927,7 +887,7 @@ mod tests {
         l.left[0] = l.right[0];
         for stance in [OneHanded, Powerstance] {
             l.stance = stance;
-            let p = trigger(&l, true);
+            let p = trigger(&l, L2, None);
             assert!(matches!(p.playback_state, ActionState::Attack { .. }));
             assert_eq!(p.attack_kind, AttackKind::Heavy(0));
             assert_eq!(
@@ -942,7 +902,7 @@ mod tests {
             });
             l.stance = OneHanded;
             assert!(matches!(
-                trigger(&l, true).playback_state,
+                trigger(&l, L2, Some(l.combat_left().guard)).playback_state,
                 ActionState::Parry {
                     weapon_clip: None,
                     startup: 12,
@@ -951,8 +911,11 @@ mod tests {
                 }
             ));
             l.stance = TwoHandedLeft;
-            assert_eq!(trigger(&l, true).attack_kind, AttackKind::ShieldBash);
-            assert_eq!(trigger(&l, false).attack_kind, AttackKind::Heavy(0));
+            assert_eq!(
+                trigger(&l, if l.stance() == TwoHandedLeft { R2 } else { L2 }, None).attack_kind,
+                AttackKind::ShieldBash
+            );
+            assert_eq!(trigger(&l, L2, None).attack_kind, AttackKind::Heavy(0));
         }
     }
 
@@ -981,22 +944,17 @@ mod tests {
         assert!(rating(&l) > ar);
         l.toggle(true);
         assert_eq!(l.stance(), Powerstance);
-        assert!(l.guard().is_none());
         l.left[1] = Some(weapon(WeaponClass::Shield, 15.));
         l.cycle(true);
         assert_eq!(l.stance(), OneHanded);
         assert!(!l.eligible());
-        assert!(l.guard().is_some());
         l.toggle(true);
         assert_eq!(l.stance(), TwoHandedLeft);
         assert!(l.two_handed());
-        assert!(l.guard().is_some());
         l.toggle(false);
         assert_eq!(l.stance(), OneHanded);
-        assert!(l.guard().is_some());
         assert!(!l.two_handed());
         l.toggle(false);
-        assert!(l.guard().is_some());
         assert!(l.two_handed());
         l.toggle(false);
         assert_eq!(l.stance(), OneHanded);
@@ -1051,17 +1009,17 @@ mod tests {
             l.left[0] = Some(weapon(class, 10.));
             l.right[0] = Some(weapon(class, 10.));
             assert!(!l.eligible());
-            assert!(l.guard().is_some());
-            assert!(l.parry_spec().is_none());
-            let p = trigger(&l, true);
+            let p = trigger(&l, L2, None);
             assert!(p.left_attack);
             assert_eq!(p.attack_kind, AttackKind::Heavy(0));
             for hold in [false, true] {
                 l.toggle(hold);
                 assert!(l.two_handed());
-                assert!(l.guard().is_some());
-                assert!(l.parry_spec().is_none());
-                assert_eq!(trigger(&l, true).attack_kind, AttackKind::ShieldBash);
+                assert_eq!(
+                    trigger(&l, if l.stance() == TwoHandedLeft { R2 } else { L2 }, None)
+                        .attack_kind,
+                    AttackKind::ShieldBash
+                );
                 l.toggle(false);
             }
         }
@@ -1107,17 +1065,7 @@ mod tests {
                 if both {
                     l.toggle(true);
                 }
-                assert!(l.guard().is_some());
-                assert!(l.left_melee().is_none());
-                let mut input = crate::LocomotionInput {
-                    block: true,
-                    parry_pressed: true,
-                    ..Default::default()
-                };
-                l.route_left(&mut input, true);
-                assert!(input.block);
-                assert_eq!(input.parry_pressed, !both);
-                assert!(!input.left_pressed);
+                assert_eq!(l.left_melee().is_some(), !both);
                 let socket = Mat4::from_translation(Vec3::X * 0.3)
                     * Mat4::from_rotation_y(if axis == Vec3::X {
                         std::f32::consts::FRAC_PI_2
@@ -1148,7 +1096,7 @@ mod tests {
             let mut r = crate::morpheme_runtime::MorphemeRuntime::new(
                 ds2_formats::morpheme_network::MorphemeNetwork {
                     root: 0,
-                    nodes: vec![],
+                    nodes: control_nodes(),
                     clips: Default::default(),
                     messages: Default::default(),
                     contacts: Default::default(),

@@ -1,4 +1,4 @@
-//! Rig-local upper body overlays for guard, stance and swaps.
+//! Rig-local pose blending for guard, stance and swaps.
 use ds2_formats::{MorphemeRig, morpheme::LocalPose};
 use glam::Quat;
 
@@ -124,50 +124,38 @@ pub fn guard_layer_pose(
     pose
 }
 
-/// Guard clips contain absolute, turned torso poses. Keep the gait below
-/// Spine, face forward in bind space, and reparent the participating arms
-/// without rotating their authored model-space directions with the chest.
+/// Keep the authored lower body and spine flexion. Remove lateral rotation
+/// in model space, then reparent both arms to the corrected chest.
 pub fn guard_body(
     rig: &MorphemeRig,
     base: &mut [LocalPose],
     mut layer: Vec<LocalPose>,
     weight: f32,
-    both: bool,
 ) {
-    let (Some(rest), Some(gait), Some(guard)) = (
-        rig.world(&rig.bind_locals),
-        rig.world(base),
-        rig.world(&layer),
-    ) else {
-        upper_body(rig, base, layer, weight);
+    let (Some(rest), Some(guard)) = (rig.world(&rig.bind_locals), rig.world(&layer)) else {
         return;
     };
+    let mut corrected = guard.clone();
     for (i, name) in rig.bone_names.iter().enumerate() {
         let Ok(parent) = usize::try_from(rig.parent_indices[i]) else {
             continue;
         };
-        let (parent_world, target) = match name.as_str() {
-            "Spine" => (gait[parent], rest[i]),
-            "Spine1" | "Neck" | "Head" => (rest[parent], rest[i]),
-            "R_Clavicle" if !both => (rest[parent], gait[i]),
-            "L_Clavicle" | "R_Clavicle" => (rest[parent], guard[i]),
+        let target = match name.as_str() {
+            "Spine" => {
+                let forward = (guard[i] * rest[i].inverse()).z_axis;
+                let pitch = (-forward.y).atan2(forward.x.hypot(forward.z));
+                glam::Mat4::from_rotation_x(pitch) * rest[i]
+            }
+            "Spine1" | "Neck" | "Head" => rest[i],
+            "L_Clavicle" | "R_Clavicle" => guard[i],
             _ => continue,
         };
-        layer[i].rotation = Quat::from_mat4(&(parent_world.inverse() * target)).normalize();
-        layer[i].translation = base[i].translation;
+        layer[i].rotation = Quat::from_mat4(&(corrected[parent].inverse() * target)).normalize();
+        corrected[i] = target;
     }
-    let right = rig.bone_names.iter().position(|n| n == "R_Clavicle");
-    for (i, local) in base.iter_mut().enumerate() {
-        let mut j = i;
-        while let Ok(parent) = usize::try_from(rig.parent_indices[j]) {
-            if !both && Some(parent) == right {
-                break;
-            }
-            if rig.bone_names[j] == "Spine" {
-                *local = local.blend(layer[i], weight);
-                break;
-            }
-            j = parent;
+    for (local, raised) in base.iter_mut().zip(layer) {
+        if local.translation != raised.translation || local.rotation != raised.rotation {
+            *local = local.blend(raised, weight);
         }
     }
 }
@@ -194,27 +182,51 @@ fn guard_faces_forward_over_idle_walk_and_strafe() {
     rig.bind_locals = vec![LocalPose::at(Vec3::ZERO); 9];
     rig.bind_locals[1].rotation = Quat::from_rotation_y(std::f32::consts::PI);
     for yaw in [0., 0.45, -0.7] {
-        for both in [false, true] {
-            let mut base = rig.bind_locals.clone();
-            base[0].rotation = Quat::from_rotation_y(yaw);
-            let gait = rig.world(&base).unwrap();
-            let mut layer = rig.bind_locals.clone();
-            layer[2].rotation = Quat::from_rotation_y(1.74);
-            layer[4].rotation = Quat::from_rotation_x(0.5);
-            let layer = guard_layer_pose(
-                &base,
-                layer,
-                Some(&[0., 0.1, 0.2, 0., 0., 0.5, 1., 0.5, 1.]),
-            );
-            let guard = rig.world(&layer).unwrap();
-            guard_body(&rig, &mut base, layer, 1., both);
-            let world = rig.world(&base).unwrap();
-            for i in [2, 4] {
-                let f = (world[i] * rig.inverse_bind().unwrap()[i]).transform_vector3(Vec3::Z);
-                assert!(f.dot(Vec3::Z) > 0.99999);
-            }
-            assert!(world[6].abs_diff_eq(if both { guard[6] } else { gait[6] }, 1e-5));
-            assert!(world[8].abs_diff_eq(guard[8], 1e-5));
+        let mut base = rig.bind_locals.clone();
+        base[0].rotation = Quat::from_rotation_y(yaw);
+
+        let mut layer = rig.bind_locals.clone();
+        layer[2].rotation = Quat::from_rotation_y(1.74);
+        layer[4].rotation = Quat::from_rotation_x(0.5);
+        let layer = guard_layer_pose(
+            &base,
+            layer,
+            Some(&[0., 0.1, 0.2, 0., 0., 0.5, 1., 0.5, 1.]),
+        );
+        let guard = rig.world(&layer).unwrap();
+        guard_body(&rig, &mut base, layer, 1.);
+        let world = rig.world(&base).unwrap();
+        for i in [2, 4] {
+            let f = (world[i] * rig.inverse_bind().unwrap()[i]).transform_vector3(Vec3::Z);
+            assert!(f.dot(Vec3::Z) > 0.99999);
         }
+        assert!(world[6].abs_diff_eq(guard[6], 1e-5));
+        assert!(world[8].abs_diff_eq(guard[8], 1e-5));
+    }
+}
+
+#[test]
+fn standing_guard_preserves_brace_and_forward_alignment() {
+    use glam::Vec3;
+    let mut rig = MorphemeRig::from_bone_names(
+        ["Root", "Pelvis", "L_Calf", "Spine", "Spine1", "Head"]
+            .map(String::from)
+            .to_vec(),
+    );
+    rig.parent_indices = vec![-1, 0, 1, 1, 3, 4];
+    rig.bind_locals = vec![LocalPose::at(Vec3::ZERO); 6];
+    let mut pose = rig.bind_locals.clone();
+    let mut guard = pose.clone();
+    guard[1].translation.y = -0.15;
+    guard[2].rotation = Quat::from_rotation_x(0.8);
+    guard[3].rotation = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.3);
+    guard_body(&rig, &mut pose, guard, 1.);
+    assert!(pose[1].translation.y < 0.);
+    for i in [2, 3] {
+        assert!(pose[i].rotation.angle_between(Quat::IDENTITY) > 0.1)
+    }
+    let world = rig.world(&pose).unwrap();
+    for i in [4, 5] {
+        assert!(world[i].z_axis.z > 0.99999)
     }
 }

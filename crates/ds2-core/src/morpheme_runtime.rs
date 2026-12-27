@@ -1,4 +1,6 @@
 //! Morpheme graph selection, pose evaluation and action playback.
+mod dispatch;
+pub use dispatch::*;
 mod layers;
 pub use layers::{GuardClock, GuardRoute, SwapRoute};
 mod tree;
@@ -47,6 +49,7 @@ pub struct MorphemeRuntime {
     outgoing: Option<(Selection, f32)>,
     /// Machine and destination node for the last accepted hand request.
     pub attack_entry: Option<(u16, u16)>,
+    pins: Arc<BTreeMap<String, u16>>,
     attack_machines: Arc<[u16]>,
 }
 fn number(v: Value) -> Option<f64> {
@@ -76,6 +79,11 @@ impl MorphemeRuntime {
                 }
             })
             .collect();
+        let pins: BTreeMap<_, _> = network
+            .nodes
+            .iter()
+            .filter_map(|n| Some((n.name.strip_prefix("ControlParameters|")?.to_owned(), n.id)))
+            .collect();
         let attack_machines = network
             .nodes
             .iter()
@@ -85,12 +93,13 @@ impl MorphemeRuntime {
                 };
                 m.conditions
                     .iter()
-                    .any(|c| matches!(c.test, Test::Control(29, Compare::Eq, _)))
+                    .any(|c| matches!(c.test, Test::Control(pin, Compare::Eq, _) if Some(&pin)==pins.get("AttackID_Number")))
                     .then_some(n.id)
             })
             .collect();
         Self {
             attack_entry: None,
+            pins: Arc::new(pins),
             attack_machines,
             network: Arc::new(network),
             controls,
@@ -100,6 +109,19 @@ impl MorphemeRuntime {
             playback: None,
             outgoing: None,
         }
+    }
+    pub fn pin(&self, name: &str) -> Option<u16> {
+        self.pins.get(name).copied()
+    }
+    pub fn set_float(&mut self, name: &str, value: f32) {
+        if let Some(id) = self.pin(name) {
+            self.set(id, Value::Float(value))
+        }
+    }
+    pub fn set_guard(&mut self, code: u32, left: bool) {
+        self.set_float("GuardID_Category", (code / 1_000_000) as f32);
+        self.set_float("GuardID_Number", (code % 1_000_000) as f32);
+        self.set_float("GuardStance", if left { -1. } else { 1. });
     }
     pub fn set(&mut self, id: u16, value: Value) {
         self.controls.insert(id, value);
@@ -359,8 +381,9 @@ impl MorphemeRuntime {
         }
         let category = code / 1_000_000;
         let number = code % 1_000_000;
-        self.set(28, Value::Float(category as f32));
-        self.set(29, Value::Float(number as f32));
+        self.set_float("AttackID_Category", category as f32);
+        self.set_float("AttackID_Number", number as f32);
+        let number_pin = self.pin("AttackID_Number")?;
         let prefix = format!(
             "a{category:02}_{:02}_{:04}_",
             number / 10000,
@@ -376,7 +399,7 @@ impl MorphemeRuntime {
                         continue;
                     };
                     let c = m.conditions.get(one as usize)?;
-                    if !matches!(c.test, Test::Control(29, Compare::Eq, _))
+                    if !matches!(c.test, Test::Control(pin, Compare::Eq, _) if pin==number_pin)
                         || c.invert
                         || !self.matches(c, &[])
                     {
@@ -424,8 +447,8 @@ impl MorphemeRuntime {
             self.outgoing = None;
             self.attack_entry = self.dispatch_hand(route.machine, left);
             self.attack_entry?;
-            self.set(28, Value::Float((route.motion / 1_000_000) as f32));
-            self.set(29, Value::Float((route.motion % 1_000_000) as f32));
+            self.set_float("AttackID_Category", (route.motion / 1_000_000) as f32);
+            self.set_float("AttackID_Number", (route.motion % 1_000_000) as f32);
             self.states.insert(route.machine, route.source);
         }
         let p = self.step(
@@ -447,25 +470,92 @@ impl MorphemeRuntime {
     pub fn control(&self, id: u16) -> Option<Value> {
         self.controls.get(&id).copied()
     }
+    fn guard_machine(&self) -> Option<u16> {
+        let stance = self.pin("GuardStance")?;
+        let motion = self.pin("GuardID_Number")?;
+        // The global hand edge selects an entry state. Its number edge
+        // selects the hand-specific guard machine, including mirror nodes.
+        self.network.nodes.iter().find_map(|n| {
+            let Kind::Machine(m) = &n.kind else {
+                return None;
+            };
+            let edge = |s: &State, pin| {
+                let &[idx] = s.requires.as_slice() else {
+                    return None;
+                };
+                let c = m.conditions.get(idx as usize)?;
+                if !matches!(c.test,Test::Control(id,Compare::Eq,_) if id==pin)
+                    || !self.matches(c, &[])
+                {
+                    return None;
+                }
+                let [from, to] = self.node(s.node)?.children.as_slice() else {
+                    return None;
+                };
+                Some((*from, *to))
+            };
+            let (_, start) = m.states.iter().find_map(|s| edge(s, stance))?;
+            m.states
+                .iter()
+                .filter_map(|s| edge(s, motion))
+                .find_map(|(from, to)| (from == start).then_some(to))
+        })
+    }
     pub fn guard(&self, recoil: bool) -> Option<Selection> {
-        let cat = number(self.control(61)?)? as u32;
-        let code = number(self.control(62)?)? as u32;
+        let cat = number(self.control(self.pin("GuardID_Category")?)?)? as u32;
+        let code = number(self.control(self.pin("GuardID_Number")?)?)? as u32;
         let code = code.checked_add(if recoil { 10 } else { 0 })?;
-        self.switch_clip(
-            61,
-            &format!("a{cat:02}_{:02}_{:04}_", code / 10000, code % 10000),
-        )
+        let category = self.pin("GuardID_Category")?;
+        let prefix = format!("a{cat:02}_{:02}_{:04}_", code / 10000, code % 10000);
+        let stance = self.pin("GuardStance")?;
+        if number(self.control(stance)?)? == 0. {
+            return self.switch_clip(category, &prefix);
+        }
+        let root = self.guard_machine()?;
+        let mut pending = std::collections::VecDeque::from([root]);
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop_front() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(n) = self.node(id) else { continue };
+            if (recoil
+                || self.node(n.parent).is_some_and(|p| {
+                    p.inputs
+                        .first()
+                        .is_some_and(|x| Some(x.0) == self.pin("GuardSpeed"))
+                }))
+                && matches!(n.kind, Kind::Switch(_))
+                && n.inputs.first().is_some_and(|p| p.0 == category)
+                && let Some(s) = self.select(id, Branch::Stance)
+                && self
+                    .network
+                    .clips
+                    .get(&s.clip)
+                    .is_some_and(|name| name.starts_with(&prefix))
+            {
+                return Some(s);
+            }
+            if !matches!(n.kind, Kind::Transition { .. }) {
+                pending.extend(n.children.iter().copied())
+            }
+        }
+        None
     }
     pub fn stance(&self, control: u16) -> Option<Selection> {
         let pose = number(*self.controls.get(&control)?)? as u32;
         let prefix = format!(
             "a{:02}_{:02}_{:04}_",
             pose / 10000,
-            if control == 57 { 45 } else { pose / 100 % 100 },
+            if Some(control) == self.pin("AttackStance_R_2Weapon") {
+                45
+            } else {
+                pose / 100 % 100
+            },
             pose % 100
         );
         self.switch_clip(control, &prefix).or_else(|| {
-            (control == 56)
+            (Some(control) == self.pin("AttackStance_L"))
                 .then(|| {
                     self.switch_clip(
                         control,
@@ -496,7 +586,7 @@ impl WeaponGraphControlBridge {
     /// pair. Do not replace the equipped item, its stats, or its costs.
     pub fn apply_left_variant(l: &mut PlayerLoadout, catalog: &InventoryCatalog) {
         let Some(w) = l.left[0].as_mut() else { return };
-        if w.class.is_shield() || w.model != w.graph.category {
+        if w.model != w.graph.category {
             return;
         }
         let mut variants = catalog.items(0).iter().filter_map(|item| {
@@ -516,8 +606,7 @@ impl WeaponGraphControlBridge {
             w.graph = v.graph;
             w.motions = v.motions;
             w.speeds = v.speeds;
-            w.defense_motions = v.defense_motions;
-            w.secondary_rates = v.secondary_rates;
+            w.extra = v.extra;
         }
     }
 
@@ -529,37 +618,31 @@ impl WeaponGraphControlBridge {
         } else {
             right[2]
         };
-        for (id, x) in [
-            (55, right[0]),
-            (56, left[1]),
-            (57, right[6]),
-            (58, left[7]),
-            (59, two),
-            (172, 2 * u32::from(l.stance() == WeaponStance::Powerstance)),
+        for (name, x) in [
+            ("AttackStance_R", right[0]),
+            ("AttackStance_L", left[1]),
+            ("AttackStance_R_2Weapon", right[6]),
+            ("AttackStance_L_2Weapon", left[7]),
+            ("AttackStance_LR", two),
+            (
+                "TwoWeaponStance",
+                2 * u32::from(l.stance() == WeaponStance::Powerstance),
+            ),
         ] {
-            r.set(id, Value::Float(x as f32));
+            r.set_float(name, x as f32)
         }
-        r.set(
-            60,
-            Value::Float(match l.stance() {
+        r.set_float(
+            "TwoHandStance",
+            match l.stance() {
                 WeaponStance::TwoHandedLeft => -1.,
                 WeaponStance::TwoHandedRight => 1.,
                 _ => 0.,
-            }),
+            },
         );
-        let guard = if l.two_handed() {
-            Some(l.combat_primary().defense_motions[1])
-        } else {
-            l.left[0]
-                .filter(|w| w.class.is_shield())
-                .map(|w| w.defense_motions[0])
-        }
-        .unwrap_or_default();
-        r.set(61, Value::Float((guard / 1_000_000) as f32));
-        r.set(62, Value::Float((guard % 1_000_000) as f32));
+        r.set_float("GuardStance", 0.);
         let load = l.defense_and_load().1;
-        r.set(41, Value::Float(load.equipped_weight));
-        r.set(69, Value::Float(load.roll_distance_multiplier));
+        r.set_float("LoadTotalWeight", load.equipped_weight);
+        r.set_float("DodgeDistance", load.roll_distance_multiplier);
     }
 }
 
@@ -712,7 +795,7 @@ mod tests {
             leaf(1),
             leaf(2),
         ];
-        let nodes = kinds
+        let mut nodes: Vec<_> = kinds
             .into_iter()
             .enumerate()
             .map(|(i, kind)| NodeDef {
@@ -733,6 +816,17 @@ mod tests {
                 },
             })
             .collect();
+        for (i, name) in [
+            (28, "AttackID_Category"),
+            (29, "AttackID_Number"),
+            (53, "WeaponStorage_R"),
+        ] {
+            let mut n = nodes[1].clone();
+            n.name = format!("ControlParameters|{name}");
+            n.id = i;
+            n.kind = Kind::Control(Value::Float(0.));
+            nodes.push(n);
+        }
         MorphemeRuntime::new(MorphemeNetwork {
             root: 0,
             nodes,
@@ -757,7 +851,7 @@ mod tests {
                 l.combat_primary()
             };
             let code = if parry {
-                l.unarmed_parry_motion().unwrap()
+                fist.extra.left[2].0
             } else {
                 fist.motions[0][0]
             };
@@ -800,18 +894,29 @@ mod tests {
             let mut p = PlayerCharacterController::new(Vec3::Y, 100., l.defense_and_load().1);
             p.grounded = true;
             p.timelines = Arc::new([(clip, timeline)].into());
-            p.parry_spec = l.parry_spec();
+            p.parry_spec = parry.then_some(crate::defense::ShieldSpec {
+                stamina_cost: fist.stamina,
+                ..fist.guard
+            });
             p.shield_clip = clip;
             p.moveset = fist.moveset(WeaponStance::OneHanded);
             p.moveset.r1_chain[0].clip = Some(clip);
             p.left_moveset = Some(p.moveset.clone());
-            let mut input = LocomotionInput {
-                attack_pressed: !left,
-                parry_pressed: parry,
-                block: left,
-                ..Default::default()
+            let mut input = LocomotionInput::default();
+            let button = if parry {
+                HandButton::L2
+            } else if left {
+                HandButton::L1
+            } else {
+                HandButton::R1
             };
-            l.route_left(&mut input, left && !parry);
+            let d = ActionDispatchResolver {
+                runtime: &r,
+                timelines: &p.timelines,
+            }
+            .resolve(l.stance(), button, &fist, &fist)
+            .unwrap();
+            button.apply(l.stance(), d.kind, &mut input);
             let world = CollisionWorld::new();
             for frame in 0..5 {
                 p.step_frame(&world, &input);

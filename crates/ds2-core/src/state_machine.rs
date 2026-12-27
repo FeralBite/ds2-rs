@@ -126,6 +126,7 @@ impl ActionState {
 pub(crate) enum Command {
     Light,
     Heavy,
+    SupportLight,
     ShieldBash,
     Parry,
     Roll,
@@ -153,6 +154,8 @@ pub struct CharacterStateMachine {
     pub(crate) sampled_invulnerable: Option<bool>,
     #[serde(skip)]
     pub(crate) sampled_attack: Option<bool>,
+    #[serde(skip)]
+    pub(crate) sampled_parry: Option<bool>,
 }
 
 impl Default for CharacterStateMachine {
@@ -171,6 +174,7 @@ impl CharacterStateMachine {
             cancel_start_override: None,
             sampled_invulnerable: None,
             sampled_attack: None,
+            sampled_parry: None,
         }
     }
 
@@ -180,6 +184,11 @@ impl CharacterStateMachine {
             state,
             ..Self::new()
         }
+    }
+
+    pub fn parry_active(&self) -> bool {
+        self.sampled_parry
+            .unwrap_or_else(|| self.state.is_parry_active())
     }
 
     pub fn state(&self) -> ActionState {
@@ -233,6 +242,7 @@ impl CharacterStateMachine {
         }
         self.sampled_invulnerable = None;
         self.sampled_attack = None;
+        self.sampled_parry = None;
         self.state = next;
         self.windows = None;
         self.cancel_start_override = if forced { None } else { cancel_start_override };
@@ -288,6 +298,7 @@ impl CharacterStateMachine {
     pub fn tick_frame(&mut self) {
         self.sampled_invulnerable = None;
         self.sampled_attack = None;
+        self.sampled_parry = None;
         self.pending = self
             .pending
             .and_then(|(cmd, left)| (left > 1).then(|| (cmd, left - 1)));

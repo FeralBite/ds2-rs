@@ -1,26 +1,5 @@
 use super::*;
-use crate::equipment::{EquippedWeapon, WeaponClass};
 use ds2_formats::morpheme::LocalPose;
-
-impl WeaponGraphControlBridge {
-    /// Explicit strike requests differ from the shield's default guard slots.
-    /// Small shields share the medium strike bank. Retain the equipped
-    /// category's counter on heavy input (including special shield variants).
-    pub fn strike(w: EquippedWeapon, two: bool, slot: usize) -> u32 {
-        let code = w.motions[usize::from(two)][slot];
-        if w.class != WeaponClass::Shield {
-            return code;
-        }
-        match (two, slot) {
-            (false, 2 | 3) => code,
-            (false, _) => 45_010_030,
-            (true, 1) => 45_030_020,
-            (true, 2) => 45_030_030,
-            (true, 3) => code,
-            (true, _) => 45_030_010,
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct SwapRoute {
@@ -42,13 +21,26 @@ impl SwapRoute {
 pub struct GuardRoute {
     pub start: Selection,
     pub hold: Selection,
+    pub recoil: Option<Selection>,
     pub breathe: Selection,
     pub enter: f32,
     pub crossfade: f32,
     pub exit: f32,
     pub fraction: f32,
+    pub to_idle: f32,
+    pub to_move: f32,
+    movement: Option<GuardMovement>,
     filtered: Vec<u32>,
-    reference: u32,
+    reference: Selection,
+}
+
+#[derive(Clone, Debug)]
+struct GuardMovement {
+    reference: Selection,
+    target: Selection,
+    filtered: Vec<u32>,
+    to_idle: f32,
+    to_move: f32,
 }
 
 impl MorphemeRuntime {
@@ -72,9 +64,9 @@ impl MorphemeRuntime {
     /// The two hands share leaves but own different masks and mirror nodes.
     pub fn swap(&mut self, left: bool, style: u32) -> Option<SwapRoute> {
         let (name, pin) = if left {
-            ("ChangeStance_L", 54)
+            ("ChangeStance_L", self.pin("WeaponStorage_L")?)
         } else {
-            ("ChangeStance_R", 53)
+            ("ChangeStance_R", self.pin("WeaponStorage_R")?)
         };
         let msg = *self
             .network
@@ -119,9 +111,57 @@ impl MorphemeRuntime {
         Some(route)
     }
 
+    fn guard_movement(&self) -> Option<GuardMovement> {
+        let m = self.machine(self.guard_machine()?)?;
+        let speed = self.pin("FB_Speed")?;
+        let edge = |moving: bool| {
+            m.states.iter().find_map(|s| {
+                let edge = self.node(s.node)?;
+                let Kind::Transition { duration, .. } = edge.kind else {
+                    return None;
+                };
+                let matches_speed = s.requires.iter().any(|&idx| {
+                    let Some(c) = m.conditions.get(idx as usize) else {
+                        return false;
+                    };
+                    c.invert == moving
+                        && matches!(c.test, Test::Control(pin, Compare::Eq, v)
+                        if pin == speed && number(v) == Some(0.))
+                });
+                (matches_speed && duration > 0.).then_some((*edge.children.get(1)?, duration))
+            })
+        };
+        let (_, to_idle) = edge(false)?;
+        let (moving, to_move) = edge(true)?;
+        let blend = self.node(moving)?;
+        let mut filter = self.node(*blend.children.get(1)?)?;
+        if let Kind::Switch(values) = &filter.kind {
+            let x = number(self.control(filter.inputs.first()?.0)?)? as f32;
+            let choice = values
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (**a - x).abs().total_cmp(&(**b - x).abs()))?
+                .0;
+            filter = self.node(*filter.children.get(choice)?)?;
+        }
+        let Kind::Filter(sets) = &filter.kind else {
+            return None;
+        };
+        let delta = self.node(*filter.children.first()?)?;
+        Some(GuardMovement {
+            reference: self.select(*delta.children.first()?, Branch::Action)?,
+            target: self.select(*delta.children.get(1)?, Branch::Action)?,
+            filtered: sets.first()?.clone(),
+            to_idle,
+            to_move,
+        })
+    }
     /// Follow the guard's feather layer through the fixed-time hold branch
     /// and its filtered MakeDelta child. The hit states are separate exits.
     pub fn guard_route(&self) -> Option<GuardRoute> {
+        let stance = self.pin("GuardStance")?;
+        let cancel = self.pin("GuardCancelSpeedCategory")?;
+        let category = self.pin("GuardID_Category")?;
         let raise = self.guard(false)?;
         let switch = *raise.path.first()?;
         let speed = self.node(self.node(switch)?.parent)?;
@@ -148,7 +188,7 @@ impl MorphemeRuntime {
             return None;
         };
         let delta = child(filter, 0)?;
-        let reference = self.select(child(delta, 0)?, Branch::Action)?.clip;
+        let reference = self.select(child(delta, 0)?, Branch::Action)?;
         let breathe = self.select(child(delta, 1)?, Branch::Action)?;
         let m = self.network.nodes.iter().find_map(|n| {
             let m = self.machine(n.id)?;
@@ -157,7 +197,7 @@ impl MorphemeRuntime {
                     .iter()
                     .any(|c| matches!(c.test,Test::Control(id,_,_) if id==pin))
             };
-            (uses(140) && uses(63)).then_some(m)
+            (uses(cancel) && uses(stance)).then_some(m)
         })?;
         let duration = |release: bool| {
             m.states.iter().find_map(|s| {
@@ -169,18 +209,26 @@ impl MorphemeRuntime {
                 for &idx in &s.requires {
                     let c = m.conditions.get(idx as usize)?;
                     match c.test {
-                        Test::Control(63, Compare::Eq, v) if (number(v)? == 0.) == release => {
+                        Test::Control(id, Compare::Eq, v)
+                            if id == stance && (number(v)? == 0.) == release =>
+                        {
                             guard = true
                         }
-                        Test::Control(61 | 140, _, _) if self.matches(c, &[]) => {}
-                        Test::EventRange(500, 530) if !release => {}
+                        Test::Control(id, _, _)
+                            if (id == category || id == cancel) && self.matches(c, &[]) => {}
+                        Test::EventRange(_, _) if !release => {}
                         _ => return None,
                     }
                 }
                 (guard && duration > 0.01).then_some(duration)
             })
         };
+        let movement = self.guard_movement();
         Some(GuardRoute {
+            recoil: self.guard(true),
+            to_idle: movement.as_ref().map_or(crossfade, |m| m.to_idle),
+            to_move: movement.as_ref().map_or(crossfade, |m| m.to_move),
+            movement,
             start,
             hold,
             breathe,
@@ -198,6 +246,7 @@ impl MorphemeRuntime {
 pub struct GuardClock {
     pub elapsed: f32,
     pub weight: f32,
+    pub standing: f32,
 }
 impl GuardClock {
     pub fn advance(&mut self, held: bool, dt: f32, route: &GuardRoute) {
@@ -214,36 +263,37 @@ impl GuardClock {
             self.elapsed += dt
         }
     }
+    pub fn advance_gait(&mut self, moving: bool, dt: f32, route: &GuardRoute) {
+        let target = if moving { 0. } else { 1. };
+        if self.elapsed <= dt {
+            self.standing = target;
+        } else {
+            self.standing +=
+                (target - self.standing).clamp(-dt / route.to_move, dt / route.to_idle);
+        }
+    }
     pub fn layer(
         &self,
         r: &MorphemeRuntime,
         route: &GuardRoute,
         rig: &ds2_formats::MorphemeRig,
         base: &[LocalPose],
-        mut sample: impl FnMut(u32, f32) -> Vec<LocalPose>,
+        mut sample: impl FnMut(&Selection, f32) -> Vec<LocalPose>,
     ) -> Vec<LocalPose> {
         let t = (self.elapsed - route.start.seconds).max(0.);
         let fade = (t / route.crossfade).min(1.);
         let mut out = base.to_vec();
         let mut authored = Vec::new();
         if fade < 1. {
-            let start = sample(route.start.clip, self.elapsed.min(route.start.seconds));
+            let start = sample(&route.start, self.elapsed.min(route.start.seconds));
             blend_layer(&mut out, &start, 1., r.mask(route.start.path[0]), false);
             authored = start;
         }
         if fade > 0. {
-            let mut hold = sample(route.hold.clip, route.hold.seconds * route.fraction);
-            let mut delta = sample(route.breathe.clip, t.rem_euclid(route.breathe.seconds));
-            let reference = sample(route.reference, 0.);
-            for (i, (p, rest)) in delta.iter_mut().zip(reference).enumerate() {
-                if route.filtered.contains(&(i as u32)) {
-                    *p = LocalPose::at(glam::Vec3::ZERO);
-                } else {
-                    p.translation -= rest.translation;
-                    p.rotation = (rest.rotation.inverse() * p.rotation).normalize();
-                }
-            }
-            blend_layer(&mut hold, &delta, 1., None, true);
+            let mut hold = sample(&route.hold, route.hold.seconds * route.fraction);
+            let mut delta = sample(&route.breathe, t.rem_euclid(route.breathe.seconds));
+            let reference = sample(&route.reference, 0.);
+            apply_delta(&mut hold, &mut delta, reference, &route.filtered, 1.);
             let mut target = base.to_vec();
             blend_layer(&mut target, &hold, 1., r.mask(route.hold.path[0]), false);
             blend_layer(&mut out, &target, fade, None, false);
@@ -253,11 +303,29 @@ impl GuardClock {
                 blend_layer(&mut authored, &hold, fade, None, false);
             }
         }
+        // At rest the authored raise/hold supplies the base as well. Crossfade
+        // back to the locomotion base before applying the moving arm correction.
+        blend_layer(&mut out, &authored, self.standing, None, false);
+        if self.standing < 1.
+            && let Some(m) = &route.movement
+        {
+            let mut delta = sample(&m.target, self.elapsed.rem_euclid(m.target.seconds));
+            let reference = sample(&m.reference, 0.);
+            apply_delta(
+                &mut out,
+                &mut delta,
+                reference,
+                &m.filtered,
+                1. - self.standing,
+            );
+        }
         // Rebase the brace onto the feathered torso. Otherwise the gait's
         // pelvis yaw rotates the shield away from the incoming attack.
         if let (Some(source), Some(masked)) = (rig.world(&authored), rig.world(&out)) {
             for (i, name) in rig.bone_names.iter().enumerate() {
                 if matches!(name.as_str(), "L_Clavicle" | "R_Clavicle")
+                    && r.mask(route.hold.path[0])
+                        .is_none_or(|m| m.get(i).is_some_and(|w| *w > 0.))
                     && let Ok(parent) = usize::try_from(rig.parent_indices[i])
                 {
                     out[i].rotation =
@@ -269,47 +337,32 @@ impl GuardClock {
     }
 }
 
+fn apply_delta(
+    base: &mut [LocalPose],
+    delta: &mut [LocalPose],
+    reference: Vec<LocalPose>,
+    filtered: &[u32],
+    weight: f32,
+) {
+    if delta.len() != reference.len() {
+        return;
+    }
+    for (i, (p, rest)) in delta.iter_mut().zip(reference).enumerate() {
+        if filtered.contains(&(i as u32)) {
+            *p = LocalPose::at(glam::Vec3::ZERO);
+        } else {
+            p.translation -= rest.translation;
+            p.rotation = (rest.rotation.inverse() * p.rotation).normalize();
+        }
+    }
+    blend_layer(base, delta, weight, None, true);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::morpheme_runtime::tests::synthetic;
     use glam::Vec3;
-
-    #[test]
-    fn right_shield_strikes_use_hand_specific_graph_controls() {
-        let mut w = PlayerLoadout::default().unarmed();
-        w.class = WeaponClass::Shield;
-        w.motions[0][2] = 44_010_290;
-        for (two, slot, expected) in [
-            (false, 0, 45_010_030),
-            (false, 2, 44_010_290),
-            (true, 0, 45_030_010),
-            (true, 2, 45_030_030),
-        ] {
-            let mut net = (*synthetic().network).clone();
-            let Kind::Machine(m) = &mut net.nodes[0].kind else {
-                unreachable!()
-            };
-            m.conditions[0].test =
-                Test::Control(29, Compare::Eq, Value::Float((expected % 1_000_000) as f32));
-            net.clips.insert(
-                2,
-                format!(
-                    "a{:02}_{:02}_{:04}_test.nsa",
-                    expected / 1_000_000,
-                    expected / 10000 % 100,
-                    expected % 10000
-                ),
-            );
-            let mut r = MorphemeRuntime::new(net);
-            let route = r
-                .attack(WeaponGraphControlBridge::strike(w, two, slot))
-                .unwrap();
-            assert_eq!(route.motion, expected);
-            assert_eq!(route.state, 2);
-            assert_ne!(route.motion / 10000 % 100, if two { 1 } else { 3 });
-        }
-    }
 
     #[test]
     fn swap_dispatches_message_and_feathers_over_moving_base() {
@@ -322,10 +375,10 @@ mod tests {
         inner.conditions[0].test = Test::Control(53, Compare::Eq, Value::Float(30.));
         inner.states[1].node = 3;
         let mut edge = net.nodes[4].clone();
-        edge.id = 10;
+        edge.id = net.nodes.len() as u16;
         edge.children = vec![1, 3];
         net.nodes.push(edge);
-        inner.states[3].node = 10;
+        inner.states[3].node = (net.nodes.len() - 1) as u16;
         net.nodes[2].kind = Kind::Machine(inner);
         net.nodes[3].kind = Kind::Blend(BlendDef {
             knots: vec![0., 1.],
@@ -369,13 +422,17 @@ mod tests {
         let route = GuardRoute {
             start: selection(1),
             hold: selection(1),
+            recoil: None,
             breathe: selection(3),
             enter: 0.1,
             crossfade: 0.1,
             exit: 0.2,
             fraction: 0.95,
+            movement: None,
+            to_idle: 0.1,
+            to_move: 0.2,
             filtered: vec![0],
-            reference: 0,
+            reference: selection(0),
         };
         let mut rig = ds2_formats::MorphemeRig::from_bone_names(
             ["Root", "Spine", "Spine1", "Head", "L_Hand"]
@@ -396,14 +453,14 @@ mod tests {
             pose[0].translation.x = tick as f32;
             let layer = clock.layer(&r, &route, &rig, &pose, |id, t| {
                 let mut v = rig.bind_locals.clone();
-                v[4].translation.y = match id {
+                v[4].translation.y = match id.clip {
                     1 => t,
                     3 => 0.01 * (std::f32::consts::TAU * t / 0.25).sin(),
                     _ => 0.,
                 };
                 v
             });
-            crate::animation::guard_body(&rig, &mut pose, layer, clock.weight, false);
+            crate::animation::guard_body(&rig, &mut pose, layer, clock.weight);
             assert_eq!(pose[0].translation.x, tick as f32);
             for i in [2, 3] {
                 assert!(rig.world(&pose).unwrap()[i].z_axis.z > 0.99999);

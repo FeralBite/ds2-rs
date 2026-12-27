@@ -204,6 +204,9 @@ struct ViewerApp {
     palettes: Vec<Vec<Mat4>>,
     weapon: Option<Mat4>,
     shield: Option<Mat4>,
+    shifted_mouse: bool,
+    held_buttons: [bool; 4],
+    pad_buttons: [bool; 4],
     key_block: bool,
     stance_start: Option<Instant>,
     last_block: bool,
@@ -278,6 +281,9 @@ impl ViewerApp {
             palettes: vec![],
             weapon: None,
             shield: None,
+            shifted_mouse: false,
+            held_buttons: [false; 4],
+            pad_buttons: [false; 4],
             key_block: false,
             stance_start: None,
             last_block: false,
@@ -429,6 +435,9 @@ impl ViewerApp {
         self.input = Default::default();
         self.space_held = false;
         self.gamepad_east_held = false;
+        self.shifted_mouse = false;
+        self.held_buttons = [false; 4];
+        self.pad_buttons = [false; 4];
         self.key_block = false;
         self.pad_block = false;
         self.stance_start = None;
@@ -568,11 +577,21 @@ impl ViewerApp {
         let mut east_held = false;
 
         self.pad_block = false;
+        self.pad_buttons = [false; 4];
         for (_id, gamepad) in gilrs.gamepads() {
             if !gamepad.is_connected() {
                 continue;
             }
-            self.pad_block |= gamepad.is_pressed(Button::LeftTrigger);
+            self.pad_block |= self.camera_mode == CameraMode::ThirdPerson
+                && gamepad.is_pressed(Button::LeftTrigger);
+            for (down, key) in self.pad_buttons.iter_mut().zip([
+                Button::RightTrigger,
+                Button::RightTrigger2,
+                Button::LeftTrigger,
+                Button::LeftTrigger2,
+            ]) {
+                *down |= self.camera_mode == CameraMode::ThirdPerson && gamepad.is_pressed(key);
+            }
             move_x += gamepad.value(Axis::LeftStickX);
             move_y += gamepad.value(Axis::LeftStickY);
             look_x += gamepad.value(Axis::RightStickX);
@@ -624,19 +643,16 @@ impl ViewerApp {
             assets.pose_summary = None;
             {
                 let r = &mut assets.graph;
-                use ds2_formats::morpheme_network::Value;
                 let guard = if !self.encounter.blocking {
                     0.
-                } else if assets.kit.loadout.stance()
-                    == ds2_core::equipment::WeaponStance::TwoHandedRight
-                {
-                    1.
-                } else {
+                } else if assets.guard_left {
                     -1.
+                } else {
+                    1.
                 };
-                r.set(63, Value::Float(guard));
-                r.set(1, Value::Float(self.player.movement_speed()));
-                r.set(5, Value::Float(stick.x.atan2(stick.y).to_degrees()));
+                r.set_float("GuardStance", guard);
+                r.set_float("FB_Speed", self.player.movement_speed());
+                r.set_float("FrontDirection", stick.x.atan2(stick.y).to_degrees());
             }
             let live = {
                 let r = &mut assets.graph;
@@ -651,7 +667,7 @@ impl ViewerApp {
                     let left = assets.kit.loadout.stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
                         || if parry {
-                            !assets.kit.loadout.two_handed()
+                            assets.parry_left
                         } else {
                             self.player.left_attack || self.player.dual_attack
                         };
@@ -702,7 +718,12 @@ impl ViewerApp {
                         (assets.clips_by_id.get(&id).map(String::as_str), t, looping)
                     }
                     ActionState::GuardRecoil { frame } => {
-                        let Some((_, id)) = assets.guard_ids() else {
+                        let Some(id) = assets
+                            .guard_route
+                            .as_ref()
+                            .and_then(|route| route.recoil.as_ref())
+                            .and_then(|s| i32::try_from(s.clip).ok())
+                        else {
                             unmapped("recoil", None);
                             return;
                         };
@@ -860,14 +881,21 @@ impl ViewerApp {
                     }
                     target = assets.sample_pose(clip_name, sample_time_sec, looping);
                 }
-                if matches!(
-                    self.player.playback_state,
-                    ActionState::Parry {
-                        weapon_clip: None,
-                        ..
-                    }
-                ) || (matches!(self.player.playback_state, ActionState::Attack { .. })
-                    && self.player.left_attack)
+                if (matches!(state, ActionState::GuardRecoil { .. })
+                    && assets
+                        .guard_route
+                        .as_ref()
+                        .and_then(|g| g.recoil.as_ref())
+                        .is_some_and(|s| {
+                            s.path
+                                .iter()
+                                .any(|&i| assets.graph.network.nodes[i as usize].type_id == 135)
+                        }))
+                    || (matches!(state, ActionState::Parry { .. })
+                        && assets.parry_left
+                        && !assets.kit.loadout.two_handed())
+                    || (matches!(self.player.playback_state, ActionState::Attack { .. })
+                        && self.player.left_attack)
                     || (matches!(
                         state,
                         ActionState::Attack { .. } | ActionState::Parry { .. }
@@ -878,7 +906,6 @@ impl ViewerApp {
                     assets.mirror_parry(&mut target);
                 }
                 if let Some(rig) = &assets.rig {
-                    let loadout = &assets.kit.loadout;
                     let free = ds2_core::defense::free(self.player.playback_state);
                     if free || matches!(state, ActionState::StanceSwitch { .. }) {
                         let current = [
@@ -949,20 +976,11 @@ impl ViewerApp {
                         let clock = &mut self.blender.guard;
                         clock.advance(self.encounter.blocking, dt, route);
                         if clock.weight > 0. {
-                            let layer = clock.layer(r, route, rig, &target, |id, time| {
-                                assets.sample_pose(
-                                    assets.clips_by_id.get(&(id as i32)).map(String::as_str),
-                                    time,
-                                    false,
-                                )
+                            clock.advance_gait(self.player.movement_speed() > 0., dt, route);
+                            let layer = clock.layer(r, route, rig, &target, |s, time| {
+                                assets.guard_sample(s, time)
                             });
-                            ds2_core::animation::guard_body(
-                                rig,
-                                &mut target,
-                                layer,
-                                clock.weight,
-                                loadout.two_handed(),
-                            );
+                            ds2_core::animation::guard_body(rig, &mut target, layer, clock.weight);
                             let holding = clock.elapsed >= route.start.seconds;
                             let sel = if holding { &route.hold } else { &route.start };
                             let t = if holding {
@@ -1127,13 +1145,73 @@ impl ViewerApp {
         self.menu.capture_gameplay(&mut input);
         let rising = input.block && !self.last_block;
         self.last_block = input.block;
-        if let Some(a) = &self.scene.player_assets {
-            if a.kit.loadout.two_handed() {
-                if self.player.parry_spec.is_none() {
-                    input.shield_bash_pressed |= std::mem::take(&mut input.parry_pressed);
+        if let Some(a) = &mut self.scene.player_assets {
+            use ds2_core::morpheme_runtime::{ActionKind, HandButton};
+            let l = &a.kit.loadout;
+            let edges = [
+                input.attack_pressed,
+                input.heavy_attack_pressed,
+                rising,
+                input.parry_pressed,
+            ];
+            let block = input.block;
+            input.block = false;
+            input.attack_pressed = false;
+            input.heavy_attack_pressed = false;
+            input.parry_pressed = false;
+            for (i, pressed) in edges.into_iter().enumerate() {
+                let Some(d) = &a.dispatch[i] else { continue };
+                let held = if i == 2 {
+                    block
+                } else {
+                    self.held_buttons[i] || self.pad_buttons[i] || (i == 1 && self.shifted_mouse)
+                };
+                if !pressed && !(held && !self.menu.captures() && d.kind == ActionKind::Guard) {
+                    continue;
                 }
-            } else {
-                a.kit.loadout.route_left(&mut input, rising);
+                let item = if d.left {
+                    l.combat_left()
+                } else {
+                    l.combat_primary()
+                };
+                HandButton::ALL[i].apply(l.stance(), d.kind, &mut input);
+                match d.kind {
+                    ActionKind::Guard => {
+                        self.encounter.shield = item.guard;
+                        if a.guard_left != d.left
+                            || a.guard_route
+                                .as_ref()
+                                .is_none_or(|g| g.hold.clip != d.clip as u32)
+                        {
+                            a.guard_left = d.left;
+                            a.guard_route = d.guard.clone();
+                            a.graph.set_guard(d.motion.0, d.left);
+                            self.blender.guard = Default::default();
+                        }
+                    }
+                    ActionKind::Parry => {
+                        a.parry_left = d.left;
+                        self.player.shield_clip = d.clip;
+                        let mut spec = item.guard;
+                        if (if d.left { l.left[0] } else { l.right[0] }).is_none() {
+                            spec.stamina_cost = item.stamina;
+                        }
+                        spec.weapon_parry_clip = l.two_handed().then_some(d.clip);
+                        if let Some(t) = a.timelines.get(&d.clip) {
+                            self.player.parry_clock =
+                                ds2_core::timeact::TimeActRunner(t).playback(d.motion.1);
+                            let frames = self
+                                .player
+                                .parry_clock
+                                .map_or((t.duration * 60.).ceil() as u32, |clock| {
+                                    clock.ticks(t.duration)
+                                });
+                            spec.recovery = frames.saturating_sub(spec.startup + spec.active);
+                        }
+                        self.player.parry_spec = Some(spec);
+                    }
+                    ActionKind::Attack => {}
+                }
             }
         }
         self.encounter.prepare(&mut self.player, &mut input);
@@ -1174,12 +1252,14 @@ impl ViewerApp {
             && ds2_core::defense::free(self.player.playback_state))
             || matches!(self.player.playback_state, ActionState::Parry { .. })
         {
-            if self
-                .scene
-                .player_assets
-                .as_ref()
-                .is_some_and(|a| a.kit.loadout.two_handed())
-            {
+            if self.scene.player_assets.as_ref().is_some_and(|a| {
+                a.kit.loadout.two_handed()
+                    || if matches!(self.player.playback_state, ActionState::Parry { .. }) {
+                        !a.parry_left
+                    } else {
+                        !a.guard_left
+                    }
+            }) {
                 primary
             } else {
                 secondary
@@ -1480,6 +1560,9 @@ impl ApplicationHandler for ViewerApp {
                 self.right_mouse_held = false;
                 self.space_held = false;
                 self.gamepad_east_held = false;
+                self.shifted_mouse = false;
+                self.held_buttons = [false; 4];
+                self.pad_buttons = [false; 4];
                 self.key_block = false;
                 self.queued = LocomotionInput::default();
                 self.player.reset_buttons();
@@ -1506,6 +1589,13 @@ impl ApplicationHandler for ViewerApp {
                 MouseButton::Left | MouseButton::Right
                     if self.camera_mode == CameraMode::ThirdPerson =>
                 {
+                    let down = state == ElementState::Pressed;
+                    if button == MouseButton::Left {
+                        self.shifted_mouse = down && self.input.sprint;
+                        self.held_buttons[0] = down && !self.shifted_mouse;
+                    } else {
+                        self.held_buttons[1] = down;
+                    }
                     if state == ElementState::Pressed {
                         if button == MouseButton::Right || self.input.sprint {
                             self.queued.heavy_attack_pressed = true;
@@ -1548,8 +1638,10 @@ impl ApplicationHandler for ViewerApp {
                                 && !event.repeat
                                 && self.camera_mode == CameraMode::ThirdPerson =>
                         {
+                            self.held_buttons[3] = true;
                             self.queued.parry_pressed = true
                         }
+                        KeyCode::KeyV => self.held_buttons[3] = pressed,
                         KeyCode::KeyW => self.input.forward = pressed,
                         KeyCode::KeyS => self.input.backward = pressed,
                         KeyCode::KeyA => self.input.left = pressed,
@@ -1613,6 +1705,9 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::KeyC if pressed && !event.repeat => {
                             self.player.reset_buttons();
+                            self.shifted_mouse = false;
+                            self.held_buttons = [false; 4];
+                            self.pad_buttons = [false; 4];
                             self.key_block = false;
                             self.queued = LocomotionInput::default();
                             self.right_mouse_held = false;
