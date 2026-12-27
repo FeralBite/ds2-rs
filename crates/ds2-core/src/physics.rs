@@ -750,6 +750,10 @@ pub struct PlayerCharacterController {
 }
 
 impl PlayerCharacterController {
+    pub fn movement_speed(&self) -> f32 {
+        self.speed
+    }
+
     /// Creates a new player controller at `spawn_position` (capsule center).
     pub fn new(spawn_position: Vec3, max_stamina: f32, equip_load: EquipLoadState) -> Self {
         let moveset = MovesetSpec::default();
@@ -1665,16 +1669,16 @@ mod tests {
     #[test]
     fn motion_rates_align_contact_and_buffered_handoffs() {
         use AttackKind::*;
-        for (id, duration, startup, active, rates, total, link) in [
-            (389, 90, 16, 10, [1.1, 1.2], 77, 36),
-            (214, 120, 26, 11, [0.95, 1.], 122, 42),
-            (383, 140, 35, 13, [1.2, 1.4], 106, 52),
+        for (handoff, duration, startup, active, rates, total, link) in [
+            (40, 90, 16, 10, [1.1, 1.2], 77, 36),
+            (40, 120, 26, 11, [0.95, 1.], 122, 42),
+            (64, 140, 35, 13, [1.2, 1.4], 106, 52),
         ] {
             let (world, mut p) = grounded_player();
             let m = &mut p.moveset;
             m.r1_chain[0].startup = startup;
             m.r1_chain[0].active = active;
-            m.bind_handoffs(Light(0), id, duration);
+            m.set_handoffs(Light(0), duration, [handoff; 6]);
             m.apply_playback(Light(0), rates);
             let step = m.r1_chain[0];
             assert_eq!(
@@ -1959,7 +1963,8 @@ mod tests {
             (Command::Roll, 46),
         ] {
             let (world, mut p) = grounded_player();
-            p.moveset.bind_handoffs(AttackKind::Light(0), 228, 90);
+            p.moveset
+                .set_handoffs(AttackKind::Light(0), 90, [42, 48, 28, 36, 46, 58]);
             p.try_attack().unwrap();
             for frame in 0..=end {
                 let press = frame == end - 4;

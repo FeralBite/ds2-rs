@@ -32,6 +32,7 @@ pub enum PoseKind {
 #[derive(Default)]
 pub struct PoseBlender {
     pub durations: BlendDurations,
+    pub transition_seconds: Option<f32>,
     guard: GuardPhase,
     pub(crate) guard_frame: Option<u32>,
     clip: Option<String>,
@@ -78,7 +79,7 @@ impl PoseBlender {
         locomotion: bool,
         rig: &ds2_formats::MorphemeRig,
         base: &mut [LocalPose],
-        sample: impl FnOnce(f32) -> Vec<LocalPose>,
+        sample: impl FnOnce(f32, &[LocalPose]) -> Vec<LocalPose>,
     ) {
         self.guard_frame = None;
         if !locomotion {
@@ -91,7 +92,7 @@ impl PoseBlender {
         }
         self.guard_frame = Some(frame);
         let weight = (frame as f32 / 5.).min(1.);
-        ds2_core::animation::guard_body(rig, base, sample(frame as f32 / 60.), weight, both);
+        ds2_core::animation::guard_body(rig, base, sample(frame as f32 / 60., base), weight, both);
     }
 
     /// A one-shot can restart during its cancel window with the same clip key.
@@ -109,6 +110,11 @@ impl PoseBlender {
         if changed || self.current.len() != target.len() {
             self.duration = if self.current.len() != target.len() {
                 0.
+            } else if let Some(duration) = self
+                .transition_seconds
+                .filter(|t| t.is_finite() && *t >= 0.)
+            {
+                duration
             } else if kind == PoseKind::Attack && self.kind == PoseKind::Attack {
                 self.durations.combo
             } else if kind != PoseKind::Loop {
@@ -247,7 +253,7 @@ fn guard_reverses_without_replacing_gait() {
     rig.parent_indices = vec![-1, 0, -1, 0];
     for tick in 0..=42 {
         let mut pose = [LocalPose::at(Vec3::ZERO); 4];
-        b.guard_layer(tick < 22, false, true, &rig, &mut pose, |t| {
+        b.guard_layer(tick < 22, false, true, &rig, &mut pose, |t, _| {
             vec![LocalPose::at(Vec3::X * t); 4]
         });
         assert_eq!(pose[2], LocalPose::at(Vec3::ZERO));
@@ -276,7 +282,7 @@ fn two_hand_stance_and_guard_preserve_the_gait() {
     for tick in 0..44 {
         let mut pose = [LocalPose::at(Vec3::ZERO); 4];
         ds2_core::animation::upper_body(&rig, &mut pose, vec![LocalPose::at(Vec3::X); 4], 1.);
-        blender.guard_layer(tick < 22, false, true, &rig, &mut pose, |_| {
+        blender.guard_layer(tick < 22, false, true, &rig, &mut pose, |_, _| {
             vec![LocalPose::at(Vec3::Y); 4]
         });
         assert_eq!(pose[0], pose[1]);

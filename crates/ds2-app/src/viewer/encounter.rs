@@ -12,6 +12,8 @@ use glam::Quat;
 
 pub(super) struct Enemy {
     pub id: usize,
+    pub graph: Option<ds2_core::morpheme_runtime::MorphemeRuntime>,
+    hit_active: bool,
     foot: Vec3,
     yaw: f32,
     body: OpponentCollider,
@@ -48,9 +50,17 @@ fn fighter() -> Combatant {
     )
 }
 impl Enemy {
+    pub(super) fn attacking(&self) -> bool {
+        matches!(
+            self.ai.state,
+            AiState::Windup | AiState::Attack | AiState::Recover
+        )
+    }
     fn new(id: usize, foot: Vec3, world: &mut CollisionWorld) -> Self {
         Self {
             id,
+            graph: None,
+            hit_active: false,
             foot,
             yaw: std::f32::consts::PI,
             body: world.add_opponent(foot),
@@ -253,6 +263,24 @@ impl Enemy {
             _ => (&assets.idle, seconds, PoseKind::Loop),
         };
         let world = self.world();
+        let graph = self.graph.get_or_insert_with(|| assets.graph.clone());
+        let playback = clip
+            .clip_id
+            .and_then(|id| assets.routes.get(&id))
+            .and_then(|route| graph.play_motion(route, time));
+        self.blender.transition_seconds = playback.and_then(|p| p.transition_seconds);
+        let time = playback.map_or(time, |p| p.elapsed);
+        self.hit_active = kind == PoseKind::Attack
+            && clip
+                .clip_id
+                .and_then(|id| assets.timelines.get(&id))
+                .is_none_or(|action| {
+                    ds2_core::timeact::TimeActRunner(action)
+                        .sample((time - FIXED_DT_60HZ).max(0.), time)
+                        .hits()
+                        .next()
+                        .is_some()
+                });
         let pose = assets.sample(clip, time, kind == PoseKind::Loop);
         let current = self
             .blender
@@ -569,7 +597,11 @@ impl Encounter {
             };
             let foot = origin - Vec3::Y * distance;
             let mut enemy = Enemy::new(index + 1, foot, world);
-            if let Some(action) = assets.timelines.get(&105) {
+            if let Some(action) = assets
+                .attack
+                .clip_id
+                .and_then(|id| assets.timelines.get(&id))
+            {
                 enemy.ai.spec.bind_timeact(action);
             }
             enemy.pose(assets);
@@ -598,6 +630,7 @@ impl Encounter {
             e.travel = 0.;
             world.place_opponent(e.body, e.home);
             e.blender = Default::default();
+            e.graph = None;
             e.pose(assets);
             world.set_opponent_alive(e.body, true);
         }
@@ -875,7 +908,7 @@ impl Encounter {
             e.steer(world, nav, foot, &player.tuning);
             let hand = e.hand;
             e.pose(assets);
-            if e.ai.state == AiState::Attack {
+            if e.ai.state == AiState::Attack && e.hit_active {
                 let attack = Sweep {
                     start: hand,
                     end: e.hand,
@@ -1046,7 +1079,7 @@ impl Encounter {
         for e in &self.enemies {
             scene.update_actor(e.id, renderer, e.world(), &[&e.palette], &[]);
             if e.fighter.hp > 0 {
-                if e.ai.state == AiState::Attack {
+                if e.ai.state == AiState::Attack && e.hit_active {
                     shapes.push((e.hand, 0.15, [1., 0.5, 0., 1.]));
                 }
                 if matches!(e.ai.state, AiState::Parried | AiState::GuardBroken) {

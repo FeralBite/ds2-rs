@@ -4,6 +4,8 @@ use glam::Vec3;
 /// Immutable skeleton resources shared by all c1000 instances.
 #[derive(Debug, Clone)]
 pub struct EnemyAssets {
+    pub graph: ds2_core::morpheme_runtime::MorphemeRuntime,
+    pub routes: HashMap<i32, ds2_core::morpheme_runtime::MotionRoute>,
     pub timelines: ds2_core::timeact::Timelines,
     pub mesh: Flver2,
     pub textures: HashMap<String, DdsImage>,
@@ -55,6 +57,9 @@ impl EnemyAssets {
         let binder = Bnd4Archive::parse(&animations)?;
         let raw = binder.entry_bytes_by_path("c1000.nmb")?;
         let bundle = MorphemeBundle::parse_simple_bundle(&raw)?;
+        let network = ds2_formats::morpheme_network::MorphemeNetwork::parse(&bundle, &raw)?;
+        let graph = ds2_core::morpheme_runtime::MorphemeRuntime::new(network);
+        let mut routes = HashMap::new();
         let timelines = load_timelines(vfs, "timeact/chr/c100000_pl.tae", &bundle, &raw, &binder);
         let channels = full_channel_map(&bundle)
             .context("missing c1000 channel map")?
@@ -75,12 +80,26 @@ impl EnemyAssets {
             index,
             mesh.compute_bind_pose_matrices()[index].w_axis.truncate(),
         );
-        let clip = |id, role: &str| -> anyhow::Result<_> {
+        let mut clip = |role: &str| -> anyhow::Result<_> {
+            let mut matches = graph
+                .network
+                .clips
+                .iter()
+                .filter(|(_, name)| name.contains(role));
+            let (&key, source) = matches
+                .next()
+                .with_context(|| format!("missing motion {role}"))?;
+            anyhow::ensure!(matches.next().is_none(), "ambiguous motion {role}");
+            let id = i32::try_from(key)?;
+            let route = graph
+                .motion_route(key)
+                .with_context(|| format!("missing state for {role}"))?;
+            routes.insert(id, route);
             let entry = binder.find_entry_by_id(id).context("missing c1000 clip")?;
             let name = entry
                 .name
                 .as_deref()
-                .filter(|n| n.contains(role))
+                .filter(|n| n.ends_with(source))
                 .with_context(|| format!("expected c1000 {role} at {id}"))?;
             let clip = NsaAnimationClip::parse(name, &binder.entry_bytes(entry.index)?)?;
             anyhow::ensure!(
@@ -91,24 +110,26 @@ impl EnemyAssets {
         };
         Ok(Self {
             timelines,
-            run: clip(92, "0010_Jog_")?,
-            walk: clip(93, "0010_Walk_")?,
-            attack: clip(105, "Attack_10_")?,
+            run: clip("0010_Jog_")?,
+            walk: clip("0010_Walk_")?,
+            attack: clip("Attack_10_")?,
             hand: rig
                 .bone_names
                 .iter()
                 .position(|n| n == "R_Hand")
                 .context("missing c1000 hand")?,
-            idle: clip(94, "0000_Idle")?,
-            stagger: clip(26, "DmgStagger_B")?,
-            parried: clip(34, "DmgParryBreak_Sta")?,
-            stunned: clip(29, "DmgParryBreak_Loo")?,
-            backstab: clip(24, "CatchBackStabSlas")?,
-            riposte: clip(35, "CatchParryBreakSl")?,
-            guard_riposte: clip(27, "CatchGuardBreakSl")?,
-            face_up: clip(7, "DmgDownFaceUpEnd")?,
-            face_down: clip(8, "DmgDownFaceDownEn")?,
-            death: clip(19, "DieNormalSlash_F")?,
+            idle: clip("0000_Idle")?,
+            stagger: clip("DmgStagger_B")?,
+            parried: clip("DmgParryBreak_Sta")?,
+            stunned: clip("DmgParryBreak_Loo")?,
+            backstab: clip("CatchBackStabSlas")?,
+            riposte: clip("CatchParryBreakSl")?,
+            guard_riposte: clip("CatchGuardBreakSl")?,
+            face_up: clip("DmgDownFaceUpEnd")?,
+            face_down: clip("DmgDownFaceDownEn")?,
+            death: clip("DieNormalSlash_F")?,
+            routes,
+            graph,
             mesh,
             textures,
             rig,
@@ -142,4 +163,37 @@ impl EnemyAssets {
         let chest = palette[self.chest.0].transform_point3(self.chest.1);
         (palette, chest)
     }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR"]
+fn retail_enemy_routes() {
+    let v = VirtualFileSystem::from_env(None).unwrap();
+    let a = EnemyAssets::load(&v).unwrap();
+    let mut graph = a.graph.clone();
+    for clip in [
+        &a.idle,
+        &a.walk,
+        &a.run,
+        &a.attack,
+        &a.stagger,
+        &a.parried,
+        &a.stunned,
+        &a.backstab,
+        &a.riposte,
+        &a.guard_riposte,
+        &a.face_up,
+        &a.face_down,
+        &a.death,
+    ] {
+        let id = clip.clip_id.unwrap();
+        let route = &a.routes[&id];
+        let p = graph.play_motion(route, 0.1).unwrap();
+        assert_eq!(p.selection.clip, id as u32);
+        assert_eq!(
+            a.sample(clip, p.elapsed, p.selection.looping).len(),
+            a.rig.bone_names.len()
+        );
+    }
+    assert!(!a.timelines[&a.attack.clip_id.unwrap()].hits.is_empty());
 }

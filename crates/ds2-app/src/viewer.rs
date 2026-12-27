@@ -178,6 +178,7 @@ struct ViewerApp {
     active_loop_clip: Option<String>,
     blender: crate::pose::PoseBlender,
     loop_anim_time_sec: f32,
+    gait_phase: f32,
     queued: LocomotionInput,
     space_held: bool,
     gamepad_east_held: bool,
@@ -251,6 +252,7 @@ impl ViewerApp {
             active_loop_clip: None,
             blender: Default::default(),
             loop_anim_time_sec: 0.0,
+            gait_phase: 0.,
             queued: LocomotionInput::default(),
             space_held: false,
             gamepad_east_held: false,
@@ -326,7 +328,19 @@ impl ViewerApp {
                 {
                     return;
                 }
-                let action = a.kit.loadout.switch_action(change);
+                let mut action = a.kit.loadout.switch_action(change);
+                if a.use_graph
+                    && matches!(change, GearChange::Toggle { hold: true })
+                    && a.kit.loadout.eligible()
+                    && a.kit.loadout.stance() != ds2_core::equipment::WeaponStance::Powerstance
+                    && let Some(entry) = a.graph.as_ref().and_then(|r| r.stance(57))
+                    && let Ok(id) = i32::try_from(entry.clip)
+                    && a.clips_by_id.contains_key(&id)
+                    && a.timelines.contains_key(&id)
+                    && let ActionState::StanceSwitch { clip, .. } = &mut action
+                {
+                    *clip = id;
+                }
                 let _ = self.player.state_machine.transition(action);
                 return;
             }
@@ -549,6 +563,14 @@ impl ViewerApp {
         let dt = FIXED_DT_60HZ;
         if let Some(assets) = &mut self.scene.player_assets {
             let state = self.player.playback_state;
+            assets.pose_summary = None;
+            if assets.use_graph
+                && let Some(r) = &mut assets.graph
+            {
+                use ds2_formats::morpheme_network::Value;
+                r.set(1, Value::Float(self.player.movement_speed()));
+                r.set(5, Value::Float(stick.x.atan2(stick.y).to_degrees()));
+            }
             let live = if let Some(r) = assets.graph.as_mut() {
                 if let ActionState::Attack { frame, .. } | ActionState::Parry { frame, .. } = state
                     && let Some(sample) = self.player.bound_sample(state)
@@ -712,6 +734,37 @@ impl ViewerApp {
                     }
                 };
                 let mut target = assets.sample_pose(clip_name, sample_time_sec, looping);
+                let mut layers = 0;
+                let gait = match self.player.gait {
+                    LocomotionGait::Walk | LocomotionGait::Jog | LocomotionGait::Sprint => {
+                        assets.gait_trees[0]
+                    }
+                    LocomotionGait::Strafe => assets.gait_trees[1],
+                    _ => None,
+                };
+                if looping
+                    && let Some(root) = gait
+                    && let Some(r) = &assets.graph
+                    && let Some(base) = clip_name.and_then(|key| assets.clips.get(key))
+                {
+                    self.gait_phase = (self.gait_phase + dt / base.duration).fract();
+                    if let Some((pose, count)) =
+                        r.evaluate(root, self.gait_phase, |id, time, mirror| {
+                            let key = assets.clips_by_id.get(&(id as i32))?;
+                            let mut p = assets.sample_pose(Some(key), time, true);
+                            if mirror {
+                                assets.mirror_parry(&mut p);
+                            }
+                            Some(p)
+                        })
+                    {
+                        target = pose;
+                        layers = count;
+                        assets.pose_summary = Some((root, count, base.clip_id.unwrap_or_default()));
+                    }
+                } else if !looping {
+                    self.gait_phase = 0.;
+                }
                 if matches!(
                     self.player.playback_state,
                     ActionState::Parry {
@@ -745,7 +798,26 @@ impl ViewerApp {
                                 if pose.mirror {
                                     assets.mirror_parry(&mut layer);
                                 }
-                                ds2_core::animation::arm_stance(rig, &mut target, layer, side == 1);
+                                if let Some(mask) =
+                                    pose.filter.and_then(|i| assets.graph.as_ref()?.mask(i))
+                                {
+                                    ds2_core::morpheme_runtime::blend_layer(
+                                        &mut target,
+                                        &layer,
+                                        1.,
+                                        Some(mask),
+                                        false,
+                                    );
+                                    layers += 1;
+                                    assets.pose_summary = Some((pose.node, layers, pose.clip));
+                                } else {
+                                    ds2_core::animation::arm_stance(
+                                        rig,
+                                        &mut target,
+                                        layer,
+                                        side == 1,
+                                    );
+                                }
                             }
                         }
                     }
@@ -761,7 +833,21 @@ impl ViewerApp {
                         // entire entry, so hold its final sample over the gait.
                         let stance =
                             assets.sample_pose(Some(key), assets.clips[key].duration, false);
-                        ds2_core::animation::upper_body(rig, &mut target, stance, 1.);
+                        if let Some(pose) = assets.graph_pose
+                            && let Some(mask) =
+                                pose.filter.and_then(|i| assets.graph.as_ref()?.mask(i))
+                        {
+                            ds2_core::morpheme_runtime::blend_layer(
+                                &mut target,
+                                &stance,
+                                1.,
+                                Some(mask),
+                                false,
+                            );
+                            assets.pose_summary = Some((pose.node, layers + 1, pose.clip));
+                        } else {
+                            ds2_core::animation::upper_body(rig, &mut target, stance, 1.);
+                        }
                     }
                     if let ActionState::StanceSwitch {
                         frame,
@@ -776,7 +862,20 @@ impl ViewerApp {
                             assets.mirror_parry(&mut layer);
                         }
                         let weight = ((frame + 1).min(duration - frame) as f32 / 4.).min(1.);
-                        ds2_core::animation::upper_body(rig, &mut target, layer, weight);
+                        if let Some(pose) = assets.graph_pose.filter(|pose| pose.clip == clip)
+                            && let Some(mask) =
+                                pose.filter.and_then(|i| assets.graph.as_ref()?.mask(i))
+                        {
+                            ds2_core::morpheme_runtime::blend_layer(
+                                &mut target,
+                                &layer,
+                                weight,
+                                Some(mask),
+                                false,
+                            );
+                        } else {
+                            ds2_core::animation::upper_body(rig, &mut target, layer, weight);
+                        }
                     }
                     self.blender.guard_layer(
                         self.encounter.blocking,
@@ -784,7 +883,14 @@ impl ViewerApp {
                         free && loadout.guard().is_some(),
                         rig,
                         &mut target,
-                        |time| assets.sample_pose(assets.guard_clip(), time, false),
+                        |time, base| {
+                            let layer = assets.sample_pose(assets.guard_clip(), time, false);
+                            let mask = assets
+                                .graph_guard
+                                .and_then(|p| p[0].filter)
+                                .and_then(|i| assets.graph.as_ref()?.mask(i));
+                            ds2_core::animation::guard_layer_pose(base, layer, mask)
+                        },
                     );
                 }
                 let kind = if looping {
@@ -794,6 +900,8 @@ impl ViewerApp {
                 } else {
                     PoseKind::Action
                 };
+                self.blender.transition_seconds =
+                    live.and_then(|_| assets.graph.as_ref()?.playback.as_ref()?.transition_seconds);
                 let pose = self
                     .blender
                     .update(clip_name, kind, sample_time_sec, dt, target);

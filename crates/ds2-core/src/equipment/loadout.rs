@@ -408,11 +408,20 @@ impl PlayerLoadout {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
             return self.right[0].is_none() && self.left[0].is_none();
         };
-        !r.class.is_shield()
-            && r.class == l.class
-            && (!matches!(r.class, WeaponClass::Other(_))
-                || (r.motions[2][0] != 0 && l.motions[2][0] != 0))
-            && self.powerstance_shortfall() == (0, 0)
+        if r.class.is_shield() || l.class.is_shield() || self.powerstance_shortfall() != (0, 0) {
+            return false;
+        }
+        if r.graph.category == 0 && l.graph.category == 0 {
+            return r.class == l.class && !matches!(r.class, WeaponClass::Other(_));
+        }
+        // The two hand-specific switches must agree on the pose family.
+        // Both action categories must supply dual light and heavy motions.
+        let right = r.graph.poses[6];
+        let left = l.graph.poses[7];
+        (r.class == l.class || (right != 0 && right == left))
+            && [r, l]
+                .iter()
+                .all(|w| w.motions[2][..3].iter().all(|&x| x != 0))
     }
     pub fn stance(&self) -> WeaponStance {
         match self.stance {
@@ -667,6 +676,7 @@ mod tests {
             root: 0,
             nodes: vec![],
             messages: Default::default(),
+            contacts: Default::default(),
             clips: Default::default(),
         });
         for (stance, pose, code) in [
@@ -685,6 +695,45 @@ mod tests {
             assert_eq!(r.control(28), Some(Value::Float((code / 1000000) as f32)));
             assert_eq!(r.control(29), Some(Value::Float((code % 1000000) as f32)));
         }
+    }
+
+    #[test]
+    fn cross_class_requires_shared_pose_and_dual_actions() {
+        use crate::morpheme_runtime::{MorphemeRuntime, WeaponGraphControlBridge};
+        use ds2_formats::morpheme_network::*;
+        let mut l = PlayerLoadout::default();
+        l.attrs.strength = 99;
+        l.attrs.dexterity = 99;
+        let mut right = weapon(WeaponClass::StraightSword, 10.);
+        let mut left = weapon(WeaponClass::Knife, 10.);
+        right.graph.category = 1;
+        left.graph.category = 2;
+        right.graph.poses[6] = 42;
+        left.graph.poses[7] = 42;
+        for w in [&mut right, &mut left] {
+            w.motions[2][..3].copy_from_slice(&[1, 2, 3]);
+        }
+        l.right[0] = Some(right);
+        l.left[0] = Some(left);
+        l.toggle(true);
+        assert_eq!(l.stance(), Powerstance);
+        let mut runtime = MorphemeRuntime::new(MorphemeNetwork {
+            root: 0,
+            nodes: vec![],
+            clips: Default::default(),
+            messages: Default::default(),
+            contacts: Default::default(),
+        });
+        WeaponGraphControlBridge::apply(&mut runtime, &l);
+        for cp in [57, 58] {
+            assert_eq!(runtime.control(cp), Some(Value::Float(42.)));
+        }
+        assert_eq!(runtime.control(172), Some(Value::Float(1.)));
+        l.left[0].as_mut().unwrap().graph.poses[7] = 43;
+        assert!(!l.eligible());
+        l.left[0] = Some(left);
+        l.right[0].as_mut().unwrap().motions[2][2] = 0;
+        assert!(!l.eligible());
     }
 
     #[test]
@@ -1314,7 +1363,7 @@ mod tests {
                     let mut moves = w.moveset(stance);
                     for kind in [crate::AttackKind::Light(0), crate::AttackKind::Heavy(0)] {
                         moves.fit_clip(kind, 100, 36);
-                        moves.bind_handoffs(kind, -1, 100);
+                        moves.bind_handoffs(kind, None, 100);
                         moves.apply_playback(kind, [0.9, 1.1]);
                         let s = moves.step(kind).unwrap();
                         assert!(

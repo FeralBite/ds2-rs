@@ -171,6 +171,7 @@ impl LoadedMapScene {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GraphPose {
+    pub filter: Option<u16>,
     pub clip: i32,
     pub switch: u16,
     pub node: u16,
@@ -187,6 +188,8 @@ pub struct LoadedPlayerAssets {
     pub(crate) graph_guard: Option<[GraphPose; 2]>,
     pub(crate) graph_parry: Option<i32>,
     pub(crate) graph_pose: Option<GraphPose>,
+    pub(crate) gait_trees: [Option<u16>; 2],
+    pub(crate) pose_summary: Option<(u16, usize, i32)>,
     pub(crate) graph_arms: [Option<GraphPose>; 2],
     pub timelines: ds2_core::timeact::Timelines,
     pub(crate) kit: gear::Kit,
@@ -912,6 +915,8 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         graph_guard: None,
         graph_parry: None,
         graph_pose: None,
+        gait_trees: [None; 2],
+        pose_summary: None,
         graph_arms: [None; 2],
         timelines,
         skeleton_slots,
