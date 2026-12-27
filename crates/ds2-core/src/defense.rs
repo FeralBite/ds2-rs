@@ -48,22 +48,20 @@ pub fn free(state: ActionState) -> bool {
 }
 impl ShieldSpec {
     pub fn parry(self, fsm: &mut CharacterStateMachine, stamina: &mut f32) -> bool {
-        if !free(fsm.state()) || *stamina < self.stamina_cost {
+        if *stamina < self.stamina_cost {
             return false;
         }
-        *fsm = CharacterStateMachine::for_playback(ActionState::Parry {
-            frame: 0,
-            weapon_clip: self.weapon_parry_clip,
-            startup: self.startup,
-            active: self.active,
-            recovery: self.recovery,
-        });
-        if self.weapon_parry_clip.is_none() {
-            fsm.set_windows(crate::state_machine::CancelFrames {
-                combo: 50,
-                dodge: 60,
-                movement: 66,
-            });
+        if fsm
+            .transition(ActionState::Parry {
+                frame: 0,
+                weapon_clip: self.weapon_parry_clip,
+                startup: self.startup,
+                active: self.active,
+                recovery: self.recovery,
+            })
+            .is_err()
+        {
+            return false;
         }
         *stamina -= self.stamina_cost.max(0.);
         true
@@ -204,11 +202,11 @@ impl CriticalSpec {
         let confirming = self.kind == CriticalKind::Backstab
             && matches!(player.state(), ActionState::BackstabAttempt { frame, confirm } if (confirm..=GRAB_END).contains(&frame));
         let follow_up = self.kind == CriticalKind::Riposte
+            && player.combo_released()
             && matches!(
                 player.state(),
                 ActionState::Parry {
                     weapon_clip: None,
-                    frame: 50..,
                     ..
                 }
             );

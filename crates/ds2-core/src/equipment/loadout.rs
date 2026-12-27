@@ -370,61 +370,19 @@ impl PlayerLoadout {
     }
 }
 
-/// Dummy 20's +Z points inward in the right-hand gait. Keep the plate
-/// vertical on the outer (-X) side, rotating it clear of the forearm.
-/// Two-hand poses already use the frontal basis shared by both hands.
-pub fn right_shield_transform(
-    socket: glam::Mat4,
+/// Express a right-authored grip in the opposite socket's bind basis.
+/// Reflect both character and model X so the result remains a proper rotation.
+/// The two palms have independent offsets. Seat the handle at the actual socket.
+pub fn mirrored_grip(
+    right: glam::Mat4,
+    left: glam::Mat4,
     inverse_handle: glam::Mat4,
-    elbow: Option<glam::Vec3>,
-    both: bool,
 ) -> glam::Mat4 {
-    use glam::Vec3;
-    if both {
-        return shield_transform(socket, inverse_handle, None, true);
-    }
-    let mut frame = socket;
-    // Wrist roll during lock-on can point the palm almost straight back.
-    // Start from the lateral normal and use the elbow for clearance.
-    frame.z_axis = Vec3::NEG_X.extend(0.);
-    let horizontal = elbow.map(|e| e.with_y(socket.w_axis.y));
-    shield_transform(frame, inverse_handle, horizontal, false)
-}
-
-/// Both shield meshes have a -Z face and a +Y crest. Dummy 1's axes
-/// include a quarter turn and ten degrees of tilt. Anchor its origin but
-/// resolve the plate in character space, independent of wrist pronation.
-/// Dummy 21 points out of the palm. The two-hand grip on 20 points down.
-pub fn shield_transform(
-    socket: glam::Mat4,
-    inverse_handle: glam::Mat4,
-    elbow: Option<glam::Vec3>,
-    two_handed: bool,
-) -> glam::Mat4 {
-    use glam::{Mat4, Vec3};
-    let outward = if two_handed {
-        Vec3::NEG_Z
-    } else {
-        socket.z_axis.truncate().with_y(0.).normalize_or(Vec3::X)
-    };
-    // Sprint swings the wrist inward. Keep the elbow behind the grip
-    // plane without sliding the handle away from the palm.
-    let mut back = -outward;
-    if let Some(elbow) = elbow {
-        let arm = (elbow - socket.w_axis.truncate()).normalize_or_zero();
-        if back.dot(arm) < 0.0 {
-            back = back.reject_from_normalized(arm).normalize_or(back);
-        }
-    }
-    let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
-    let basis = Mat4::from_cols(
-        right.extend(0.),
-        back.cross(right).extend(0.),
-        back.extend(0.),
-        socket.w_axis,
-    );
-    let grip = inverse_handle.inverse().w_axis.truncate();
-    basis * Mat4::from_translation(-grip)
+    use glam::{Mat4, Vec3, Vec4};
+    let reflect = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+    let mut grip = left.inverse() * reflect * right * inverse_handle * reflect;
+    grip.w_axis = Vec4::W;
+    grip * Mat4::from_translation(-inverse_handle.inverse().w_axis.truncate())
 }
 
 #[cfg(test)]
@@ -1026,61 +984,42 @@ mod tests {
     }
 
     #[test]
-    fn right_plate_faces_out_and_keeps_crest_upright() {
+    fn mirrored_sockets_propagate_pitch_and_roll_without_moving_the_grip() {
         use glam::{Mat4, Vec3};
-        let socket = Mat4::from_translation(Vec3::NEG_X * 0.3)
-            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)
-            * Mat4::from_rotation_z(1.1);
-        for (ty, motion, sign) in [
-            (410, 44_320_010, -1.),
-            (430, 45_320_010, -1.),
-            (460, 46_320_010, 1.),
-        ] {
-            assert!(WeaponClass::from_motion(ty, motion).is_shield());
-            let handle = Mat4::from_translation(Vec3::Y * 0.03)
-                * Mat4::from_rotation_x(0.17)
-                * Mat4::from_rotation_z(sign * std::f32::consts::FRAC_PI_2);
-            for both in [false, true] {
-                let plate = right_shield_transform(socket, handle.inverse(), Some(Vec3::Y), both);
-                assert!((plate * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
-                assert!(plate.y_axis.truncate().abs_diff_eq(Vec3::Y, 1e-5));
-                let face = if both { Vec3::NEG_Z } else { Vec3::NEG_X };
-                assert!(plate.transform_vector3(Vec3::NEG_Z).abs_diff_eq(face, 1e-5));
+        let reflect = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+        let right = Mat4::from_translation(Vec3::NEG_X) * Mat4::from_rotation_z(0.6);
+        let left = Mat4::from_translation(Vec3::X) * Mat4::from_rotation_y(1.2);
+        let handle = Mat4::from_translation(Vec3::Y * 0.03) * Mat4::from_rotation_x(0.17);
+        let grip = mirrored_grip(right, left, handle.inverse());
+        let mut rig = ds2_formats::MorphemeRig::from_bone_names(
+            ["R_Hand", "R_Weapon", "L_Hand", "L_Weapon"]
+                .map(String::from)
+                .into(),
+        );
+        rig.parent_indices = vec![-1, 0, -1, 2];
+        let mut pose = vec![ds2_formats::morpheme::LocalPose::at(Vec3::ZERO); 4];
+        for angle in [0., 0.3, -0.7] {
+            pose[0].rotation = glam::Quat::from_rotation_x(angle);
+            pose[1].rotation = glam::Quat::from_rotation_z(angle);
+            pose[2].rotation = pose[0].rotation;
+            pose[3].rotation = glam::Quat::from_rotation_z(-angle);
+            let world = rig.world(&pose).unwrap();
+            let motion = Mat4::from_rotation_x(angle) * Mat4::from_rotation_z(angle);
+            let r = world[1] * right * handle.inverse();
+            assert!(r.abs_diff_eq(motion * right * handle.inverse(), 1e-5));
+            let socket = world[3] * left;
+            let l = socket * grip;
+            assert!((l * handle).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
+            assert!((l.determinant() - 1.).abs() < 1e-5);
+            for axis in [Vec3::NEG_Z, Vec3::Y] {
+                assert!(
+                    l.transform_vector3(axis)
+                        .abs_diff_eq((reflect * r).transform_vector3(axis), 1e-5)
+                );
             }
         }
     }
 
-    #[test]
-    fn shield_axes_and_guard_tracks_follow_the_equipped_class() {
-        use glam::{Mat4, Vec3};
-        for model in [1010, 1230] {
-            let mut l = PlayerLoadout::default();
-            let mut shield = weapon(WeaponClass::Shield, 10.);
-            shield.model = model;
-            l.left[0] = Some(shield);
-            let grip = Mat4::from_translation(Vec3::Y * 0.01)
-                * Mat4::from_rotation_x(-10f32.to_radians())
-                * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2);
-            for (both, axis) in [(false, Vec3::X), (false, Vec3::NEG_Z), (true, Vec3::NEG_Z)] {
-                if both {
-                    l.toggle(true);
-                }
-                assert_eq!(l.left_melee().is_some(), !both);
-                let socket = Mat4::from_translation(Vec3::X * 0.3)
-                    * Mat4::from_rotation_y(if axis == Vec3::X {
-                        std::f32::consts::FRAC_PI_2
-                    } else {
-                        std::f32::consts::PI
-                    })
-                    * Mat4::from_rotation_x(0.23)
-                    * Mat4::from_rotation_z(1.2);
-                let item = shield_transform(socket, grip.inverse(), None, both);
-                assert!((item * grip).w_axis.abs_diff_eq(socket.w_axis, 1e-5));
-                assert!(item.transform_vector3(Vec3::NEG_Z).abs_diff_eq(axis, 1e-5));
-                assert!(item.transform_vector3(Vec3::Y).abs_diff_eq(Vec3::Y, 1e-5));
-            }
-        }
-    }
     #[test]
     fn two_hand_controls_keep_the_selected_side() {
         use crate::morpheme_runtime::WeaponGraphControlBridge;

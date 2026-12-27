@@ -666,15 +666,8 @@ impl Encounter {
         }
         // A confirmed parry can reserve its contextual riposte, but cannot
         // skip the shield recovery. Recheck range and victim at handoff.
-        if let ActionState::Parry {
-            frame, weapon_clip, ..
-        } = state
-        {
-            if weapon_clip.is_none()
-                && player.timeact_sample(state).map_or(frame >= 50, |s| {
-                    s.allows(ds2_core::timeact::CancelKind::Combo(0))
-                })
-            {
+        if let ActionState::Parry { weapon_clip, .. } = state {
+            if weapon_clip.is_none() && player.combo_allowed(false, false) == Some(true) {
                 input.attack_pressed |= std::mem::take(&mut self.riposte_requested);
             } else if input.attack_pressed
                 && self.enemies.iter().any(|e| e.ai.state == AiState::Parried)
@@ -1581,16 +1574,13 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         }
         let (bones, _, _) = assets.skin_pose(&pose);
         let socket = assets.skeleton.socket_world_matrix(21, &bones).unwrap();
-        let shield_pose = assets.item_transform(socket, true, &bones);
+        let shield_pose = assets.item_transform(socket, true);
         assert!(
             (shield_pose * handle)
                 .w_axis
                 .abs_diff_eq(socket.w_axis, 1e-5)
         );
-        assert!(
-            (-shield_pose.z_axis.truncate()).dot(socket.z_axis.truncate().with_y(0.).normalize())
-                > 0.99
-        );
+        assert!((shield_pose * assets.shield_grip.inverse()).abs_diff_eq(socket, 1e-5));
         if id == 5 {
             assert!(-shield_pose.z_axis.x > 0.8);
         }
@@ -1747,6 +1737,46 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
             ..
         }
     ));
+
+    // Exercise the viewer's raw L2/R2 edges, including the displayed and
+    // collision hand on ticks when the FSM refuses the new request.
+    let a = app.scene.player_assets.as_mut().unwrap();
+    a.kit.loadout.toggle(false);
+    a.kit.loadout.right[0] = a.kit.loadout.left[0];
+    a.bind_gear();
+    let d = a.dispatch[3].as_ref().unwrap();
+    let t = &a.timelines[&d.clip];
+    let release = t.release(ds2_core::timeact::CancelKind::Combo(3)).unwrap();
+    let handoff = ds2_core::timeact::TimeActRunner(t)
+        .playback(d.motion.1)
+        .unwrap()
+        .ticks(release);
+    for left in [true, false] {
+        app.respawn();
+        for e in &mut app.encounter.enemies {
+            e.ai.spec.aggro = 0.;
+        }
+        for _ in 0..40 {
+            app.tick(Vec2::ZERO);
+        }
+        for frame in 0..=handoff {
+            let first = frame == 0;
+            if first || frame == 2 || frame == 20 || frame == handoff - 3 {
+                app.queued.parry_pressed = left == first;
+                app.queued.heavy_attack_pressed = left != first;
+            }
+            app.tick(Vec2::ZERO);
+            let active_left = left ^ (frame == handoff);
+            assert_eq!(app.player.parry_left, active_left);
+            assert_eq!(
+                app.encounter.guard_item,
+                if active_left { app.shield } else { app.weapon }
+            );
+            assert!(
+                matches!(app.player.playback_state,ActionState::Parry{frame:f,..} if f==frame%handoff)
+            );
+        }
+    }
     Ok(())
 }
 
