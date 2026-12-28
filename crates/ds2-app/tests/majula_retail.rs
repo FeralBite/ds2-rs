@@ -166,6 +166,8 @@ fn verify_retail_majula_friendly_npc_models() {
     let mut active = 0;
     let mut genders = HashSet::new();
     let mut humans = HashSet::new();
+    let mut conversations = HashSet::new();
+    let mut smiths = HashSet::new();
     let mut bespoke = std::collections::HashMap::new();
     assert_eq!(scene.friendly_npcs.len(), 24);
     for npc in &scene.friendly_npcs {
@@ -184,9 +186,121 @@ fn verify_retail_majula_friendly_npc_models() {
             "startup failed for {:?}",
             spec.visual
         );
-        let pose = npc.visual.step(Some(&mut runtime), world, dt);
+        let pose = npc.step(Some(&mut runtime), world, dt);
         assert!(pose.animated, "missing motion for {:?}", spec.visual);
-        let next = npc.visual.step(Some(&mut runtime), world, dt);
+        let parts: Vec<_> = npc
+            .visual
+            .parts
+            .iter()
+            .chain(npc.visual.items.iter().map(|a| &a.part))
+            .map(|part| ds2_render::SkinnedMeshInput {
+                name: &part.name,
+                flver: &part.mesh,
+                skin_matrices: &[],
+            })
+            .collect();
+        let missing =
+            ds2_render::pipeline::unresolved_actor_diffuses(&parts, &npc.visual.textures());
+        let gen_id = spec.generator_id;
+        assert!(missing.is_empty(), "{gen_id}: {missing:?}");
+        if let NpcVisualSpec::HumanoidParts {
+            hide_face,
+            head_armor_set,
+            face_hair_display_mask: mask,
+            ..
+        } = spec.visual
+        {
+            // The installed regulation assigns the hat to the other merchant.
+            if spec.enemy_id == 766000 {
+                assert!(!hide_face && head_armor_set.is_none());
+                assert!(parts.iter().any(|p| p.name == "fc_7660_m.flv"));
+                for g in [29, 61, 63] {
+                    assert_ne!(mask & (1u64 << g), 0);
+                }
+            }
+            if gen_id == 105 {
+                assert!(!hide_face && head_armor_set.is_some());
+                assert!(parts.iter().any(|p| p.name.starts_with("hd_")));
+                assert!(parts.iter().any(|p| p.name == "fc_7610_m.flv"));
+                assert_eq!(mask & (1 << 57), 0);
+                for g in [29, 61, 63] {
+                    assert_ne!(mask & (1u64 << g), 0);
+                }
+            }
+            for (part, &visible) in parts.iter().zip(&pose.part_display_masks) {
+                assert_eq!(
+                    visible,
+                    if part.name.starts_with("fc_") || part.name.starts_with("fg_") {
+                        mask
+                    } else {
+                        u64::MAX
+                    }
+                );
+            }
+        }
+        if matches!(gen_id, 120 | 122) {
+            smiths.insert(gen_id);
+            let mask = pose.part_display_masks[0];
+            assert_eq!(mask & (1 | (1 << 22)), 1);
+            assert_eq!(mask & (3 << 20), if gen_id == 122 { 3 << 20 } else { 0 });
+            assert!(!pose.can_turn);
+        }
+        if matches!(gen_id, 100 | 105 | 120 | 135 | 205) {
+            conversations.insert(gen_id);
+            let mut talk = EzStateRuntime::new(&scripts);
+            if gen_id == 135 {
+                let t = ds2_formats::ParamFile::parse(
+                    &vfs.read(&format!("param/generatorparam_{DEFAULT_MAP_ID}.param"))
+                        .unwrap(),
+                )
+                .unwrap();
+                let row = t.table().row_bytes(t.as_bytes(), gen_id, 44).unwrap();
+                // Satisfy the gated placement using its own GeneratorParam operands.
+                for i in 0..3 {
+                    let j = 16 + 4 * i;
+                    let flag = u32::from_le_bytes(row[j..j + 4].try_into().unwrap());
+                    match row[13 + i] {
+                        7 => talk.world.flags.write(flag, 1),
+                        13 => {
+                            talk.world.completed.insert(flag);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for _ in 0..6 {
+                talk.step(dt, pos, Default::default());
+            }
+            talk.step(
+                dt,
+                pos,
+                ds2_core::ezstate::Input {
+                    confirm: true,
+                    ..Default::default()
+                },
+            );
+            let d = talk.world.dialogue.as_ref().expect("missing conversation");
+            assert_eq!(d.speaker, gen_id);
+            let line = d.line_id.expect("missing talk row");
+            assert_eq!(d.talk_anim_id, scripts.talk_animations.get(&line).copied());
+            if gen_id == 135 {
+                assert!(d.talk_anim_id.is_some());
+            }
+            let mut rt = runtime.clone();
+            let startup = runtime.playback.as_ref().unwrap().selection.clip;
+            let changed = rt.trigger_talk_action(d.talk_anim_id);
+            // The seated smith has no outgoing idle edge for his first line.
+            assert_eq!(changed, gen_id != 120);
+            let clip = rt.playback.as_ref().unwrap().selection.clip;
+            assert_eq!(clip != startup, changed);
+            assert!(!rt.network.clips[&clip].is_empty());
+            assert!(npc.step(Some(&mut rt), world, dt).animated);
+            assert_eq!(rt.playback.as_ref().unwrap().selection.clip, clip);
+            rt.return_to_startup_idle(spec.start_up_state_type);
+            assert_eq!(rt.playback.as_ref().unwrap().selection.clip, startup);
+            assert!(npc.step(Some(&mut rt), world, dt).animated);
+        }
+        let next = npc.step(Some(&mut runtime), world, dt);
         assert!(next.animated && runtime.playback.as_ref().unwrap().elapsed > 0.);
         assert!(!npc.visual.parts.is_empty());
         assert_eq!(pose.palettes.len(), npc.visual.parts.len());
@@ -227,6 +341,8 @@ fn verify_retail_majula_friendly_npc_models() {
             }
         }
     }
+    assert_eq!(conversations, HashSet::from([100, 105, 120, 135, 205]));
+    assert_eq!(smiths, HashSet::from([120, 122]));
     assert!(active > 0);
     assert!(humans.len() >= 4 && genders.contains(&0) && genders.contains(&1));
     assert!(bespoke.len() >= 8);

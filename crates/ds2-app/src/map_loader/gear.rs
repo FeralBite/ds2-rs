@@ -10,6 +10,7 @@ type Mesh = (String, Flver2);
 #[derive(Clone, Debug)]
 pub(crate) struct Kit {
     pub loadout: PlayerLoadout,
+    face_masks: HashMap<u32, u64>,
     armor: [Option<ArmorPiece>; 4],
     ring: EquippedRing,
     hidden_body: Vec<(u32, Mesh)>,
@@ -60,9 +61,49 @@ pub(super) fn part_path_for_gender(
         .find(|path| vfs.resolve_layer(path).is_ok())
 }
 
+pub(super) fn equip_interfere_group_masks(row: &[u8]) -> (u64, u64) {
+    let (mut cull, mut show) = (0, 0);
+    if let Some(actions) = row.get(8..72) {
+        for (group, action) in actions.iter().enumerate() {
+            match action {
+                1 => cull |= 1 << group,
+                2 => show |= 1 << group,
+                _ => {}
+            }
+        }
+    }
+    (cull, show)
+}
+pub(super) fn helmet_face_hair_display_mask(row: &[u8]) -> u64 {
+    let (cull, show) = equip_interfere_group_masks(row);
+    !cull | show
+}
 pub(super) fn helmet_mask(mask: &[u8]) -> (bool, bool) {
-    let face = mask[63] != 0 || (mask[64] != 0 && mask[67] == 0 && mask[24] != 0);
-    (face, face || mask[64] != 0)
+    let visible = helmet_face_hair_display_mask(mask);
+    let hidden = |a: u32, b: u32| visible & ((1u64 << a) | (1u64 << b)) == 0;
+    let face = hidden(28, 29);
+    (face, face || hidden(51, 55))
+}
+
+#[test]
+fn helmet_group_actions() {
+    let mut row = [0; 72];
+    for g in [51, 55, 57] {
+        row[8 + g] = 1;
+    }
+    row[8 + 63] = 2;
+    assert_eq!(helmet_mask(&row), (false, true));
+    assert_eq!(equip_interfere_group_masks(&row).1, 1 << 63);
+    let vis = helmet_face_hair_display_mask(&row);
+    for g in [28, 29, 61, 63] {
+        assert_ne!(vis & (1u64 << g), 0);
+    }
+    for g in [51, 55, 57] {
+        assert_eq!(vis & (1u64 << g), 0);
+    }
+    row[36..38].fill(1);
+    row[59..68].fill(1);
+    assert_eq!(helmet_mask(&row), (true, true));
 }
 
 pub(super) fn item_grip(mesh: &Flver2) -> Mat4 {
@@ -223,17 +264,23 @@ impl Kit {
                 ..Default::default()
             }
         };
-        let decorate = |mut piece: ArmorParamRecord, d: &ds2_formats::DecodedParamRow| {
+        let mut face_masks = HashMap::new();
+        let decorate = |mut piece: ArmorParamRecord,
+                        d: &ds2_formats::DecodedParamRow,
+                        face_masks: &mut HashMap<u32, u64>| {
             piece.effect = passive(&armor_events, piece.id + 10_000_000);
             if piece.slot_category == 1
                 && let Ok(key) = d.req_u32("Equip Interfere ID")
                 && let Ok(mask) = row(&masks, key, 72)
             {
                 (piece.hide_face, piece.hide_hair) = helmet_mask(mask);
+                face_masks.insert(piece.id, helmet_face_hair_display_mask(mask));
             }
             piece
         };
-        let set = |base: u32| -> Result<[Option<ArmorPiece>; 4]> {
+        let set = |base: u32,
+                   face_masks: &mut HashMap<u32, u64>|
+         -> Result<[Option<ArmorPiece>; 4]> {
             let mut out = [None; 4];
             for (i, slot) in out.iter_mut().enumerate() {
                 let decoded =
@@ -247,7 +294,7 @@ impl Kit {
                 let defense = ArmorReinforceRecord::from_param_row(
                     &ar.decode_row(piece.reinforce_id, &ArmorReinforceRecord::sotfs_paramdef())?,
                 )?;
-                *slot = Some((decorate(piece, &decoded), defense));
+                *slot = Some((decorate(piece, &decoded, face_masks), defense));
             }
             Ok(out)
         };
@@ -271,7 +318,7 @@ impl Kit {
             Some(knife),
             Some(weapon(11010000, "Small Leather Shield")?),
         ];
-        loadout.armor = set(11100100)?;
+        loadout.armor = set(11100100, &mut face_masks)?;
         let mut text = ds2_formats::FmgCatalog::new();
         let english = |path: &str| -> Result<_> {
             Ok(ds2_formats::FmgTable::parse(
@@ -324,7 +371,11 @@ impl Kit {
                     localized,
                 )
             {
-                add(Gear::Armor((decorate(piece, &d), def)), model, r.id);
+                add(
+                    Gear::Armor((decorate(piece, &d, &mut face_masks), def)),
+                    model,
+                    r.id,
+                );
             }
         }
 
@@ -373,7 +424,8 @@ impl Kit {
         );
         Ok(Self {
             loadout,
-            armor: set(11160100)?,
+            armor: set(11160100, &mut face_masks)?,
+            face_masks,
             ring: (ring, passive(&effects, ring.id)),
             catalog,
             hidden_body: vec![],
@@ -506,6 +558,24 @@ impl LoadedPlayerAssets {
             }
         }
         result
+    }
+    pub(crate) fn player_display_masks(&self) -> Vec<u64> {
+        let mask = self.kit.loadout.armor[0]
+            .and_then(|(piece, _)| self.kit.face_masks.get(&piece.id).copied())
+            .unwrap_or(u64::MAX);
+        self.loaded_part_ids
+            .iter()
+            .map(|(_, id)| {
+                if BASE_PARTS
+                    .iter()
+                    .any(|(_, key, path)| key == id && path.starts_with("model/parts/face/"))
+                {
+                    mask
+                } else {
+                    u64::MAX
+                }
+            })
+            .collect()
     }
     pub(super) fn sync_body(&mut self) {
         let visible = self.kit.loadout.bare_parts();

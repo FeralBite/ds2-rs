@@ -35,6 +35,7 @@ pub enum NpcVisualSpec {
         body_armor_set: Option<u32>,
         arm_armor_set: Option<u32>,
         leg_armor_set: Option<u32>,
+        face_hair_display_mask: u64,
         hide_face: bool,
         hide_hair: bool,
         right_weapon: Option<NpcHandEquipSpec>,
@@ -43,6 +44,7 @@ pub enum NpcVisualSpec {
     BespokeRig {
         model_id: u32,
         anim_id: u32,
+        base_display_mask: u64,
     },
 }
 
@@ -56,6 +58,7 @@ pub struct NpcHandEquipSpec {
 pub struct NpcTables<'a> {
     pub generators: &'a ParamFile,
     pub registrations: &'a ParamFile,
+    pub enemy_culling: Option<&'a ParamFile>,
     pub enemies: &'a ParamFile,
     pub status: &'a ParamFile,
     pub armor: &'a ParamFile,
@@ -114,7 +117,9 @@ pub fn resolve_friendly_npc_specs(
                 return None;
             }
             let enemy_id = int(reg, 0).try_into().ok()?;
-            let enemy = row(t.enemies, enemy_id, 0x24).ok()?;
+            let enemy = row(t.enemies, enemy_id, 0x69)
+                .or_else(|_| row(t.enemies, enemy_id, 0x24))
+                .ok()?;
             let model_id = u32::try_from(int(enemy, 0)).ok()?;
             if model_id == 0 || int(enemy, 20) == 1 {
                 return None;
@@ -123,11 +128,12 @@ pub fn resolve_friendly_npc_specs(
                 let npc_status_id = int(enemy, 16) as u32;
                 let s = row(t.status, npc_status_id, 0x94).ok()?;
                 let head = armor(int(s, 0x84));
-                let (hide_face, hide_hair) = head
+                let mask = head
                     .and_then(|(_, key)| row(t.masks, key?, 72).ok())
-                    .map(gear::helmet_mask)
                     .unwrap_or_default();
+                let (hide_face, hide_hair) = gear::helmet_mask(mask);
                 NpcVisualSpec::HumanoidParts {
+                    face_hair_display_mask: gear::helmet_face_hair_display_mask(mask),
                     npc_status_id,
                     gender: s[0],
                     face_type: s[3],
@@ -143,8 +149,22 @@ pub fn resolve_friendly_npc_specs(
                 }
             } else {
                 let anim = int(enemy, 4);
+                let mut base_display_mask = 1u64;
+                let preset = usize::from(reg[13]) * 8;
+                let groups = enemy
+                    .get(0x2c..0x30)
+                    .and_then(|_| {
+                        row(t.enemy_culling?, int(enemy, 0x2c).try_into().ok()?, 128).ok()
+                    })
+                    .and_then(|r| r.get(preset..preset + 8));
+                for &g in enemy.get(0x64..=0x68).into_iter().chain(groups).flatten() {
+                    if (1..64).contains(&g) {
+                        base_display_mask |= 1 << g;
+                    }
+                }
                 NpcVisualSpec::BespokeRig {
                     model_id,
+                    base_display_mask,
                     anim_id: if anim > 0 { anim as u32 } else { model_id },
                 }
             };
@@ -230,7 +250,67 @@ impl Clips {
 }
 
 #[derive(Debug)]
+struct DrawMaskEvent {
+    start: f32,
+    end: f32,
+    group: u8,
+    visible: bool,
+}
+impl DrawMaskEvent {
+    fn parse(event: &ds2_formats::timeact::TimeActEvent<'_>) -> Option<Self> {
+        let &[group, visible, ..] = event.args.0 else {
+            return None;
+        };
+        (event.kind == 2501 && group < 64).then_some(Self {
+            start: event.start,
+            end: event.end,
+            group,
+            visible: visible != 0,
+        })
+    }
+    fn evaluate(mut mask: u64, events: &[Self], elapsed: f32) -> u64 {
+        for e in events {
+            if e.start <= elapsed && elapsed <= e.end {
+                if e.visible {
+                    mask |= 1 << e.group;
+                } else {
+                    mask &= !(1 << e.group);
+                }
+            }
+        }
+        mask
+    }
+}
+type DrawTracks = HashMap<i32, Vec<DrawMaskEvent>>;
+fn draw_tracks(
+    vfs: &VirtualFileSystem,
+    id: u32,
+    bundle: &MorphemeBundle,
+    raw: &[u8],
+    binder: &Bnd4Archive,
+) -> Result<DrawTracks> {
+    use ds2_formats::timeact::{TimeActBank, clip_tracks, resolve_tracks};
+    let bytes = read(vfs, &format!("timeact/chr/c{id:04}00_pl.tae"))?;
+    let bank = TimeActBank::parse(&bytes)?;
+    let timelines: HashMap<_, _> = bank.timelines.iter().map(|t| (t.id, t)).collect();
+    let tracks = resolve_tracks(&bank, clip_tracks(bundle, raw), binder);
+    Ok(tracks
+        .into_iter()
+        .filter_map(|(clip, b)| {
+            let events: Vec<_> = timelines
+                .get(&b.timeline)?
+                .events
+                .iter()
+                .filter_map(DrawMaskEvent::parse)
+                .collect();
+            (!events.is_empty()).then_some((clip, events))
+        })
+        .collect())
+}
+
+#[derive(Debug)]
 struct Animation {
+    draw_tracks: DrawTracks,
     graph: MorphemeRuntime,
     rig: Arc<MorphemeRig>,
     channels: Option<Vec<u16>>,
@@ -317,6 +397,7 @@ impl Animation {
         let raw = bnd.entry_bytes_by_path(&format!("c{id:04}.nmb"))?;
         let bundle = MorphemeBundle::parse_simple_bundle(&raw)?;
         let network = npc_network(&bundle, &raw)?;
+        let draw_tracks = draw_tracks(vfs, id, &bundle, &raw, &bnd).unwrap_or_default();
         let channels = full_channel_map(&bundle).map(<[u16]>::to_vec);
         let rig = Arc::new(bundle.rigs.into_iter().next().context("missing rig")?);
         let inverse = rig.inverse_bind().context("invalid rig bind pose")?;
@@ -326,6 +407,7 @@ impl Animation {
             .map(|&id| (id, OnceLock::new()))
             .collect();
         Ok(Self {
+            draw_tracks,
             idle: network.nodes.iter().find_map(|node| {
                 if let ds2_formats::morpheme_network::Kind::Leaf {
                     clip,
@@ -366,6 +448,7 @@ impl BaseRig {
                 bind: p.bind_pose.clone(),
                 slots: p.skeleton_slots.clone(),
                 animation: Some(Animation {
+                    draw_tracks: Default::default(),
                     idle: p
                         .resolved_clips
                         .idle
@@ -416,6 +499,54 @@ fn filename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+fn binder_textures(
+    binder: &Bnd4Archive,
+    common: Option<&VirtualFileSystem>,
+) -> HashMap<String, DdsImage> {
+    let mut textures = HashMap::new();
+    for e in binder.entries() {
+        let key = filename(
+            e.virtual_path
+                .as_deref()
+                .or(e.name.as_deref())
+                .unwrap_or_default(),
+        )
+        .to_ascii_lowercase();
+        let Some(stem) = key.trim_end_matches(".dcx").strip_suffix(".tpf") else {
+            continue;
+        };
+        let loose =
+            common.and_then(|vfs| read(vfs, &format!("model/parts/common/{stem}.tpf")).ok());
+        let Some(pkg) = loose
+            .as_deref()
+            .and_then(|b| TpfPackage::parse(b).ok())
+            .or_else(|| TpfPackage::parse(&binder.entry_bytes(e.index).ok()?).ok())
+        else {
+            continue;
+        };
+        for image in pkg.entries {
+            if let Some(name) = ds2_formats::flver::normalized_diffuse_stem(&image.name)
+                && let Ok(dds) = image.parse_dds()
+            {
+                textures.insert(name, dds);
+            }
+        }
+    }
+    textures
+}
+pub(super) fn common_textures(vfs: &VirtualFileSystem) -> HashMap<String, DdsImage> {
+    for path in [
+        "model/parts/common.commonbnd.dcx",
+        "model/parts/common.commonbnd",
+    ] {
+        if let Ok(bytes) = read(vfs, path)
+            && let Ok(binder) = Bnd4Archive::parse(&bytes)
+        {
+            return binder_textures(&binder, Some(vfs));
+        }
+    }
+    HashMap::new()
+}
 impl CachedPartAsset {
     fn load(
         vfs: &VirtualFileSystem,
@@ -458,39 +589,7 @@ impl CachedPartAsset {
             .as_deref()
             .and_then(|b| Bnd4Archive::parse(b).ok())
             .unwrap_or(bnd);
-        let mut textures = HashMap::new();
-        let stems: std::collections::HashSet<_> = mesh
-            .materials
-            .iter()
-            .filter_map(|m| m.diffuse_texture_stem())
-            .collect();
-        for e in binder.entries() {
-            let key = filename(
-                e.virtual_path
-                    .as_deref()
-                    .or(e.name.as_deref())
-                    .unwrap_or_default(),
-            )
-            .to_ascii_lowercase();
-            if let Some(stem) = key.strip_suffix(".tpf")
-                && (!character || stems.contains(stem))
-                && let Ok(raw) = binder.entry_bytes(e.index)
-                && let Ok(pkg) = TpfPackage::parse(&raw)
-            {
-                for image in pkg.entries {
-                    if let Ok(dds) = image.parse_dds() {
-                        textures.insert(image.name.to_ascii_lowercase(), dds);
-                    }
-                }
-            }
-        }
-        if character {
-            for stem in stems {
-                if !textures.contains_key(&stem) {
-                    warn!(%stem,"missing NPC diffuse");
-                }
-            }
-        }
+        let textures = binder_textures(&binder, None);
         let skin = animation
             .map(|a| PartSkin::new(&mesh, &a.rig))
             .unwrap_or_default();
@@ -511,6 +610,8 @@ pub struct Attachment {
 
 #[derive(Debug)]
 pub struct NpcVisual {
+    common: Arc<HashMap<String, DdsImage>>,
+    pub part_display_masks: Vec<u64>,
     base: Arc<BaseRig>,
     pub parts: Vec<Arc<CachedPartAsset>>,
     pub items: Vec<Attachment>,
@@ -581,6 +682,7 @@ fn outfit(vfs: &VirtualFileSystem, spec: &NpcVisualSpec) -> Vec<String> {
 
 #[derive(Default)]
 struct Cache {
+    common: Option<Arc<HashMap<String, DdsImage>>>,
     humanoid: Option<Arc<BaseRig>>,
     parts: HashMap<String, Arc<CachedPartAsset>>,
     visuals: HashMap<NpcVisualSpec, Arc<NpcVisual>>,
@@ -595,7 +697,9 @@ impl Cache {
     ) -> Result<Arc<NpcVisual>> {
         let mut hands = Vec::new();
         match spec {
-            NpcVisualSpec::BespokeRig { model_id, anim_id } => {
+            NpcVisualSpec::BespokeRig {
+                model_id, anim_id, ..
+            } => {
                 if vfs.resolve_layer(&animation_path(*anim_id)).is_err() {
                     *anim_id = *model_id;
                 }
@@ -627,8 +731,20 @@ impl Cache {
         if let Some(visual) = self.visuals.get(spec) {
             return Ok(visual.clone());
         }
+        let common = self
+            .common
+            .get_or_insert_with(|| {
+                player
+                    .map(|p| p.common_textures.clone())
+                    .unwrap_or_else(|| Arc::new(common_textures(vfs)))
+            })
+            .clone();
         let visual = match *spec {
-            NpcVisualSpec::BespokeRig { model_id, anim_id } => {
+            NpcVisualSpec::BespokeRig {
+                model_id,
+                anim_id,
+                base_display_mask,
+            } => {
                 let animation = Animation::load(vfs, anim_id)
                     .map_err(|error| warn!(%error,"using NPC bind pose"))
                     .ok();
@@ -636,12 +752,17 @@ impl Cache {
                 let part = CachedPartAsset::load(vfs, &path, animation.as_ref(), true)?;
                 let base = Arc::new(BaseRig::new(part.mesh.clone(), animation));
                 NpcVisual {
+                    common,
+                    part_display_masks: vec![base_display_mask],
                     base,
                     parts: vec![Arc::new(part)],
                     items: vec![],
                 }
             }
-            NpcVisualSpec::HumanoidParts { .. } => {
+            NpcVisualSpec::HumanoidParts {
+                face_hair_display_mask,
+                ..
+            } => {
                 if self.humanoid.is_none() {
                     self.humanoid = Some(Arc::new(BaseRig::humanoid(vfs, player)?));
                 }
@@ -658,9 +779,22 @@ impl Cache {
                     self.parts.insert(path, p.clone());
                     Some(p)
                 };
+                let mut part_display_masks = vec![];
+                let mut has_helmet = false;
                 let parts: Vec<_> = outfit(vfs, spec)
                     .into_iter()
-                    .filter_map(&mut part)
+                    .filter_map(|path| {
+                        let face = path.starts_with("model/parts/face/");
+                        let helmet = path.starts_with("model/parts/head/");
+                        let loaded = part(path)?;
+                        has_helmet |= helmet;
+                        part_display_masks.push(if face && has_helmet {
+                            face_hair_display_mask
+                        } else {
+                            u64::MAX
+                        });
+                        Some(loaded)
+                    })
                     .collect();
                 ensure!(!parts.is_empty(), "empty NPC outfit");
                 let items = hands
@@ -680,7 +814,13 @@ impl Cache {
                         Some(Attachment { part, socket, grip })
                     })
                     .collect();
-                NpcVisual { base, parts, items }
+                NpcVisual {
+                    common,
+                    part_display_masks,
+                    base,
+                    parts,
+                    items,
+                }
             }
         };
         let visual = Arc::new(visual);
@@ -731,6 +871,7 @@ pub(super) fn load(
         &NpcTables {
             generators: &generators,
             registrations: &local("generatorregistparam")?,
+            enemy_culling: global("EnemyCullingParam").ok().as_ref(),
             enemies: &global("EnemyParam")?,
             status: &global("NpcPlayerStatusParam")?,
             armor: &global("ArmorParam")?,
@@ -757,9 +898,26 @@ pub(super) fn load(
 }
 
 pub struct NpcPose {
+    pub can_turn: bool,
+    pub part_display_masks: Vec<u64>,
     pub palettes: Vec<Vec<Mat4>>,
     pub attached: Vec<Mat4>,
     pub animated: bool,
+}
+
+impl NpcVisual {
+    pub fn textures(&self) -> HashMap<String, DdsImage> {
+        let mut textures = HashMap::new();
+        for part in self.parts.iter().chain(self.items.iter().map(|i| &i.part)) {
+            textures.extend(part.textures.clone());
+        }
+        for (name, image) in self.common.iter() {
+            textures
+                .entry(name.clone())
+                .or_insert_with(|| image.clone());
+        }
+        textures
+    }
 }
 
 impl LoadedFriendlyNpc {
@@ -769,40 +927,62 @@ impl LoadedFriendlyNpc {
         animation.start(&mut graph, self.spec.start_up_state_type);
         Some(graph)
     }
-}
-
-impl NpcVisual {
-    pub(crate) fn textures(&self) -> HashMap<String, DdsImage> {
-        let mut textures = HashMap::new();
-        for part in self.parts.iter().chain(self.items.iter().map(|i| &i.part)) {
-            textures.extend(part.textures.clone());
-        }
-        ensure_skin_diffuse(&mut textures);
-        textures
-    }
 
     pub fn step(&self, runtime: Option<&mut MorphemeRuntime>, world: Mat4, dt: f32) -> NpcPose {
-        let base = &self.base;
+        let base = &self.visual.base;
+        let mut part_display_masks = self.visual.part_display_masks.clone();
+        let mut can_turn = false;
         let sampled = runtime.and_then(|rt| {
             let a = base.animation.as_ref()?;
-            rt.step(rt.network.root, dt, 1., &[]);
+            rt.step_npc(self.spec.start_up_state_type, dt);
             if rt
                 .playback
                 .as_ref()
-                .is_none_or(|p| p.complete || a.clips.get(p.selection.clip).is_none())
+                .is_none_or(|p| a.clips.get(p.selection.clip).is_none())
             {
-                a.start(rt, 0);
+                a.start(rt, self.spec.start_up_state_type);
             }
             let p = rt.playback.as_ref()?;
+            if matches!(self.spec.visual, NpcVisualSpec::BespokeRig { .. })
+                && let Some(events) = a.draw_tracks.get(&(p.selection.clip as i32))
+            {
+                part_display_masks[0] =
+                    DrawMaskEvent::evaluate(part_display_masks[0], events, p.elapsed);
+            }
             let clip = a.clips.get(p.selection.clip)?;
             let pose =
                 a.rig
                     .sample_pose(a.channels.as_deref(), clip, p.elapsed, p.selection.looping);
             let bones = a.rig.world(&pose)?;
+            can_turn = match self.spec.visual {
+                NpcVisualSpec::BespokeRig { .. } => {
+                    !rt.in_machine("SM_StartUp")
+                        && (rt.in_machine("SM_BasicMove") || rt.in_machine("SM_Attack"))
+                }
+                NpcVisualSpec::HumanoidParts { .. } => {
+                    // Standing thighs point down. A horizontal thigh indicates a seated or kneeling pose.
+                    let joint = |name: &str| {
+                        a.rig
+                            .bone_names
+                            .iter()
+                            .position(|n| n == name)
+                            .and_then(|i| bones.get(i))
+                            .map(|b| b.w_axis.truncate())
+                    };
+                    [("L_Thigh", "L_Calf"), ("R_Thigh", "R_Calf")]
+                        .iter()
+                        .all(|(hip, knee)| {
+                            joint(hip).zip(joint(knee)).is_some_and(|(h, k)| {
+                                (h - k).normalize_or_zero().y > std::f32::consts::FRAC_1_SQRT_2
+                            })
+                        })
+                }
+            };
             let delta: Vec<_> = bones.iter().zip(&a.inverse).map(|(b, i)| *b * *i).collect();
             Some((bones, delta))
         });
         let palettes = self
+            .visual
             .parts
             .iter()
             .map(|part| match &sampled {
@@ -811,7 +991,7 @@ impl NpcVisual {
             })
             .collect();
         let mut attached = Vec::new();
-        if !self.items.is_empty() {
+        if !self.visual.items.is_empty() {
             let mut transforms = base.bind.clone();
             if let Some((bones, delta)) = &sampled {
                 for ((m, slot), bone) in transforms
@@ -827,13 +1007,15 @@ impl NpcVisual {
                     }
                 }
             }
-            for item in &self.items {
+            for item in &self.visual.items {
                 if let Some(socket) = base.skeleton.socket_world_matrix(item.socket, &transforms) {
                     attached.push(world * socket * item.grip);
                 }
             }
         }
         NpcPose {
+            can_turn,
+            part_display_masks,
             palettes,
             attached,
             animated: sampled.is_some(),
@@ -908,7 +1090,8 @@ mod tests {
         female[4..6].fill(255);
         female[0x84..0x88].fill(255);
         let mut mask = vec![0; 72];
-        mask[63] = 1;
+        mask[36..38].fill(1);
+        mask[59..68].fill(1);
         let armor = |set| {
             record(
                 ArmorParamRecord::sotfs_paramdef().row_byte_size(),
@@ -926,6 +1109,7 @@ mod tests {
             &NpcTables {
                 generators: &generators,
                 registrations: &table("GENERATOR_REGIST_PARAM", 7, &registrations),
+                enemy_culling: None,
                 enemies: &table("CHR_PARAM", 51, &enemies),
                 status: &table("NPC_PLAYER_STATUS_PARAM", 1, &[(100, male), (101, female)]),
                 armor: &table("ARMOR_PARAM", 7, &[(71, armor(5678)), (72, armor(9999))]),
@@ -953,6 +1137,7 @@ mod tests {
                 body_armor_set: Some(9999),
                 arm_armor_set: None,
                 leg_armor_set: None,
+                face_hair_display_mask: !((3 << 28) | (511 << 51)),
                 hide_face: true,
                 hide_hair: true,
                 right_weapon: Some(NpcHandEquipSpec {
@@ -982,7 +1167,8 @@ mod tests {
             specs[2].visual,
             NpcVisualSpec::BespokeRig {
                 model_id: 7999,
-                anim_id: 7999
+                anim_id: 7999,
+                base_display_mask: 1
             }
         );
         let mut ez = ds2_core::ezstate::EzStateRuntime::new(&scripts);
@@ -1028,6 +1214,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prop_visibility_is_limited_to_authored_window() {
+        use ds2_formats::timeact::{TimeActArg, TimeActEvent};
+        let events = [[21, 1], [22, 0], [64, 1]]
+            .into_iter()
+            .filter_map(|args| {
+                DrawMaskEvent::parse(&TimeActEvent {
+                    kind: 2501,
+                    start: 0.25,
+                    end: 0.75,
+                    args: TimeActArg(&args),
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(DrawMaskEvent::evaluate(1, &[], 0.), 1);
+        for (t, expected) in [
+            (0., 1),
+            (0.25, 1 | (1 << 21)),
+            (0.75, 1 | (1 << 21)),
+            (1., 1),
+        ] {
+            assert_eq!(DrawMaskEvent::evaluate(1, &events, t), expected);
+        }
+        assert_eq!(
+            DrawMaskEvent::evaluate(1 | (1 << 22), &events, 0.5),
+            1 | (1 << 21)
+        );
+    }
+    #[test]
+    fn open_hat_keeps_sculpted_face() {
+        let (_, mut specs) = fixture();
+        let mut source = ds2_vfs::MemorySource::new("hat");
+        let paths = [
+            "model/parts/head/hd_5678_m.bnd",
+            "model/parts/face/fc_0500_m.bnd",
+        ];
+        for path in paths {
+            source.insert(path, vec![0]).unwrap();
+        }
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount(0, source);
+        let spec = &mut specs[0].visual;
+        assert_eq!(outfit(&vfs, spec), paths[..1]);
+        let mut row = [0; 72];
+        for g in [51, 55, 57] {
+            row[8 + g] = 1;
+        }
+        if let NpcVisualSpec::HumanoidParts {
+            hide_face,
+            hide_hair,
+            ..
+        } = spec
+        {
+            (*hide_face, *hide_hair) = gear::helmet_mask(&row);
+        }
+        assert_eq!(outfit(&vfs, spec), paths);
+    }
     #[test]
     fn absent_custom_armor_and_face_use_available_cuts() {
         let (_, mut specs) = fixture();
