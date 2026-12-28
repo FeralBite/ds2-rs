@@ -24,6 +24,7 @@ pub(super) enum Condition {
     Examine(u32),
     Time(f32),
     Region(u32, u32, bool),
+    ItemCount(u32, i32, i32),
     Unsupported,
 }
 impl Host<'_> {
@@ -53,6 +54,18 @@ impl Host<'_> {
     fn check(&self, c: &Condition, depth: usize, budget: &mut usize) -> bool {
         let w = &self.world;
         match *c {
+            Condition::ItemCount(id, n, op) => {
+                let count = w.bag.count(id) as i32;
+                match op {
+                    0 => count == n,
+                    1 => count != n,
+                    2 => count > n,
+                    3 => count < n,
+                    4 => count >= n,
+                    5 => count <= n,
+                    _ => false,
+                }
+            }
             Condition::Group(id) => self.group(id, depth, budget),
             Condition::Flag(id, on) => (w.flags.read(id) != 0) == on,
             Condition::InMap(on) => on,
@@ -122,6 +135,7 @@ impl EsdBindingRegistry {
     }
     pub fn retail() -> Self {
         let mut r = Self::default();
+        r.register_world();
         r.query(0, 3, |h, _| EsdValue::Float(h.local.elapsed));
         r.query(0, 4, |_, a| a.first().cloned().unwrap_or(Int(0)));
         r.query(0, 130031, |h, a| {
@@ -263,7 +277,13 @@ impl EsdBindingRegistry {
                 }
             }
             let d = h.dialogue();
-            d.window = false;
+            d.kind = WindowKind::None;
+            d.max_distance = [a.get(2), a.get(1)]
+                .into_iter()
+                .flatten()
+                .map(number)
+                .find(|&d| d > 0.);
+            d.selected = 0;
             d.choices.clear();
             d.message = lines.pop_front();
             d.lines = lines;
@@ -294,7 +314,7 @@ impl EsdBindingRegistry {
                     speaker,
                     message,
                     choices,
-                    window: true,
+                    kind: WindowKind::Modal,
                     ..Default::default()
                 };
             });
@@ -302,12 +322,9 @@ impl EsdBindingRegistry {
         r.query(0, 130421, |h, _| Int(h.local.result));
         for query in [130422, 130431] {
             r.query(0, query, |h, _| {
-                Int(i32::from(
-                    h.world
-                        .dialogue
-                        .as_ref()
-                        .is_some_and(|d| d.window && d.message.is_some()),
-                ))
+                Int(i32::from(h.world.dialogue.as_ref().is_some_and(|d| {
+                    d.kind == WindowKind::Modal && d.message.is_some()
+                })))
             });
         }
         r.command(1, 130461, |h, a| {
@@ -320,7 +337,8 @@ impl EsdBindingRegistry {
             h.local.result = 0;
             let d = h.dialogue();
             d.message = None;
-            d.window = false;
+            d.kind = WindowKind::None;
+            d.max_distance = None;
             d.choices = choices;
             d.selected = 0;
         });
@@ -421,5 +439,237 @@ impl EsdHost for Host<'_> {
             (7, -1, [v]) => EsdControl::Return(v.clone()),
             _ => EsdControl::Execute,
         })
+    }
+}
+
+impl Local {
+    fn random(&mut self) -> u32 {
+        self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        self.rng
+    }
+}
+
+impl Host<'_> {
+    fn item_label(&self, id: u32) -> Label {
+        self.data
+            .item_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| Label {
+                id,
+                text: format!("Item {id}"),
+            })
+    }
+    fn banner(&mut self, kind: WindowKind, message: Label, max_distance: Option<f32>) {
+        self.world.dialogue = Some(Dialogue {
+            speaker: self.owner(),
+            kind,
+            message: Some(message),
+            max_distance,
+            ..Default::default()
+        });
+    }
+    fn award(&mut self, a: &[EsdValue]) {
+        let id = arg(a, 0) as u32;
+        let times = arg(a, 1).max(1) as u32;
+        let grants = if let Some(lot) = self.data.item_lots.get(&id) {
+            lot.resolve_grants(times, || self.local.random())
+        } else if self.data.items.contains_key(&id) {
+            vec![(id, times)]
+        } else {
+            return;
+        };
+        let mut labels = vec![];
+        for (item, n) in grants {
+            let added = self.world.bag.add(item, n, &self.data.items);
+            if added > 0 {
+                let mut line = self.item_label(item);
+                if added > 1 {
+                    line.text.push_str(&format!(" ×{added}"))
+                }
+                labels.push(line);
+            }
+        }
+        if let Some(mut first) = labels.first().cloned() {
+            for other in &labels[1..] {
+                first.text.push('\n');
+                first.text.push_str(&other.text)
+            }
+            self.banner(WindowKind::ItemAward, first, None);
+        }
+    }
+}
+impl EsdBindingRegistry {
+    fn register_world(&mut self) {
+        self.command(1, 1, |h, a| {
+            let (x, y) = (i64::from(arg(a, 1)), i64::from(arg(a, 2)));
+            let roll = x.min(y) + i64::from(h.local.random()) % (x.abs_diff(y) as i64 + 1);
+            if let Some(v) = h.local.rand_slots.get_mut(arg(a, 0) as usize) {
+                *v = roll as i32
+            }
+        });
+        self.query(0, 1, |h, a| {
+            Int(h
+                .local
+                .rand_slots
+                .get(arg(a, 0) as usize)
+                .copied()
+                .unwrap_or(0))
+        });
+        self.command(1, 131602, |h, a| {
+            h.world.unlock_infos.insert(
+                h.owner(),
+                UnlockInfo {
+                    slot: arg(a, 0),
+                    item_id: arg(a, 1) as u32,
+                    open_text: arg(a, 2) as u32,
+                    locked_text: arg(a, 3) as u32,
+                    flag_id: arg(a, 4) as u32,
+                },
+            );
+        });
+        for id in [131638, 131630] {
+            self.command(1, id, |h, a| {
+                let obj = arg(a, 0) as u32;
+                if arg(a, 1) != 0 {
+                    h.world.disabled_guides.insert(obj);
+                } else {
+                    h.world.disabled_guides.remove(&obj);
+                }
+            });
+        }
+        self.command(1, 131641, |h, a| {
+            h.world
+                .object_attachments
+                .insert(arg(a, 2) as u32, (arg(a, 0) as u32, arg(a, 1)));
+        });
+        self.query(0, 131001, |h, a| {
+            Int(h
+                .data
+                .common_ints
+                .get(&(arg(a, 0) as u32))
+                .copied()
+                .unwrap_or_default())
+        });
+        self.query(0, 131002, |h, a| {
+            EsdValue::Float(
+                h.data
+                    .common_floats
+                    .get(&(arg(a, 0) as u32))
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        });
+        self.query(0, 132251, |h, a| {
+            Int(h
+                .data
+                .npc_info
+                .get(&(arg(a, 0) as u32))
+                .and_then(|r| r.get(arg(a, 1) as usize))
+                .copied()
+                .unwrap_or_default())
+        });
+        self.query(0, 130201, |h, _| {
+            EsdValue::Float(
+                h.data
+                    .origin(h.local.event)
+                    .map_or(0., |p| h.world.player.distance(*p)),
+            )
+        });
+        self.query(0, 132202, |_, _| Int(1));
+        self.query(0, 130301, |_, _| Int(100));
+        self.query(0, 130302, |_, _| EsdValue::Float(1.));
+        for id in [130602, 130311, 130321] {
+            self.query(0, id, |_, _| Int(0));
+        }
+        self.command(1, 130431, |_, _| {});
+        self.query(0, 131401, |h, a| {
+            Int(h.world.bag.count(arg(a, 0) as u32) as i32)
+        });
+        self.query(0, 131402, |h, a| {
+            Int(h
+                .world
+                .bag
+                .can_add(arg(a, 0) as u32, arg(a, 1).max(0) as u32, &h.data.items)
+                as i32)
+        });
+        self.query(0, 131403, |h, a| {
+            Int(h
+                .world
+                .equipped_items
+                .get(&(arg(a, 0) as u32))
+                .copied()
+                .unwrap_or_default() as i32)
+        });
+        self.query(0, 131431, |h, a| {
+            let times = arg(a, 1).max(1) as u32;
+            Int(h
+                .data
+                .item_lots
+                .get(&(arg(a, 0) as u32))
+                .is_some_and(|lot| {
+                    let mut entries = lot.entries().peekable();
+                    entries.peek().is_some()
+                        && entries.all(|(id, n, _)| {
+                            h.world
+                                .bag
+                                .can_add(id, n.saturating_mul(times), &h.data.items)
+                        })
+                }) as i32)
+        });
+        self.command(1, 131401, |h, a| {
+            h.world
+                .bag
+                .remove(arg(a, 0) as u32, arg(a, 1).max(0) as u32);
+        });
+        self.command(1, 140801, |h, a| {
+            h.add(
+                arg(a, 0),
+                Condition::ItemCount(arg(a, 1) as u32, arg(a, 2), arg(a, 3)),
+            )
+        });
+        self.command(1, 131421, |h, _| {
+            h.world.bag.strengthen_flask();
+        });
+        self.query(0, 131421, |h, _| {
+            Int(h.world.bag.flask_at_max_strength() as i32)
+        });
+        self.command(1, 131402, |h, a| h.award(a));
+        self.command(1, 130494, |h, a| {
+            let id = arg(a, 0) as u32;
+            let item = h
+                .data
+                .item_lots
+                .get(&id)
+                .and_then(|lot| lot.entries().next())
+                .map_or(id, |e| e.0);
+            let range = arg(a, 2);
+            let limit = h
+                .data
+                .guides
+                .get(&(range as u32))
+                .map(|g| g.1)
+                .filter(|&r| range > 0 && r > 0.);
+            h.banner(WindowKind::AwardFailed, h.item_label(item), limit)
+        });
+        self.command(1, 130447, |h, a| {
+            if let Some(message) = h.data.windows.get(&(arg(a, 0) as u32)) {
+                h.banner(WindowKind::EventMsg, message.clone(), None)
+            }
+        });
+        for (query, kind) in [
+            (130412, WindowKind::ItemAward),
+            (130413, WindowKind::AwardFailed),
+            (130432, WindowKind::EventMsg),
+        ] {
+            self.query(0, query, move |h, _| {
+                Int(h
+                    .world
+                    .dialogue
+                    .as_ref()
+                    .is_some_and(|d| d.kind == kind && d.message.is_some())
+                    as i32)
+            });
+        }
     }
 }

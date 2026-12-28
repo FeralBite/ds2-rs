@@ -6,6 +6,7 @@ pub enum Gear {
     Hand(EquippedWeapon),
     Armor(ArmorPiece),
     Ring(EquippedRing),
+    Belt(BeltItem),
 }
 impl Gear {
     pub fn id(self) -> u32 {
@@ -13,6 +14,14 @@ impl Gear {
             Self::Hand(w) => w.id,
             Self::Armor((a, _)) => a.id + 10_000_000,
             Self::Ring((r, _)) => r.id,
+            Self::Belt(b) => b.id,
+        }
+    }
+    pub fn icon_id(self) -> u32 {
+        if let Self::Belt(b) = self {
+            b.icon_key()
+        } else {
+            self.id()
         }
     }
     pub fn weight(self) -> f32 {
@@ -20,6 +29,7 @@ impl Gear {
             Self::Hand(w) => w.spec.weight,
             Self::Armor((a, _)) => a.weight,
             Self::Ring((r, _)) => r.weight,
+            Self::Belt(_) => 0.,
         }
     }
     pub fn group(self) -> usize {
@@ -27,6 +37,7 @@ impl Gear {
             Self::Hand(_) => 0,
             Self::Armor((a, _)) => a.slot_category as usize,
             Self::Ring(_) => 5,
+            Self::Belt(_) => 6,
         }
     }
     pub fn requirements(self) -> (u32, u32) {
@@ -45,12 +56,16 @@ pub struct InventoryItem {
     pub model: u32,
 }
 #[derive(Clone, Debug, Default)]
-/// Ascending text IDs within hands, four armor categories, and rings.
-pub struct InventoryCatalog(pub [Vec<InventoryItem>; 6]);
+/// Ascending text IDs within hands, four armor categories, rings and belt goods. The second index covers all ItemParam rows.
+pub struct InventoryCatalog(
+    pub [Vec<InventoryItem>; 7],
+    pub std::collections::BTreeMap<u32, InventoryItem>,
+);
 fn group(slot: usize) -> usize {
     match slot {
         0..6 => 0,
         6..10 => slot - 5,
+        14..24 => 6,
         _ => 5,
     }
 }
@@ -60,6 +75,12 @@ impl InventoryCatalog {
     }
     pub fn items(&self, slot: usize) -> &[InventoryItem] {
         &self.0[group(slot)]
+    }
+    pub fn picker(&self, slot: usize, bag: Option<&ItemBag>) -> Vec<&InventoryItem> {
+        self.items(slot)
+            .iter()
+            .filter(|i| slot < 14 || bag.is_none_or(|b| b.count(i.gear.id()) > 0))
+            .collect()
     }
     pub fn get(&self, gear: Gear) -> Option<&InventoryItem> {
         let items = self.0.get(gear.group())?;
@@ -195,13 +216,33 @@ impl PlayerLoadout {
                 (if left { self.left[i] } else { self.right[i] }).map(Gear::Hand)
             }
             6..10 => self.armor[slot - 6].map(Gear::Armor),
+            14..24 => self.belt[slot - 14].map(Gear::Belt),
             10..14 => self.rings[slot - 10].map(Gear::Ring),
             _ => None,
         }
     }
     pub fn preview(&self, slot: usize, item: Option<Gear>) -> Self {
         let mut l = self.clone();
-        if slot >= 14 || item.is_some_and(|g| g.group() != group(slot)) {
+        if slot >= 24 || item.is_some_and(|g| g.group() != group(slot)) {
+            return l;
+        }
+        if slot >= 14 {
+            let index = slot - 14;
+            let previous = l.active_belt_slot();
+            if let Some(Gear::Belt(b)) = item {
+                if let Some(k) = l
+                    .belt
+                    .iter()
+                    .position(|s| s.is_some_and(|other| other.id == b.id))
+                {
+                    l.belt[k] = l.belt[index];
+                }
+                l.belt[index] = Some(b)
+            } else {
+                l.belt[index] = None
+            }
+            l.active_belt = previous.unwrap_or(index);
+            l.active_belt = l.active_belt_slot().unwrap_or_default();
             return l;
         }
         match item {
@@ -277,14 +318,34 @@ impl PauseMenuState {
         "Options",
         "System",
     ];
-    pub const GROUPS: [&'static str; 4] = ["Weapons", "Shields", "Armor", "Rings"];
+    pub const GROUPS: [&'static str; 5] = ["Weapons", "Shields", "Armor", "Rings", "Items"];
     pub fn browser<'a>(&self, c: &'a InventoryCatalog) -> Vec<&'a InventoryItem> {
+        self.browser_with_bag(c, None)
+    }
+    pub fn browser_with_bag<'a>(
+        &self,
+        c: &'a InventoryCatalog,
+        bag: Option<&ItemBag>,
+    ) -> Vec<&'a InventoryItem> {
+        if self.category == 4
+            && let Some(b) = bag
+        {
+            return b
+                .entries
+                .keys()
+                .filter_map(|id| {
+                    c.1.get(id)
+                        .or_else(|| c.0[6].iter().find(|i| i.gear.id() == *id))
+                })
+                .collect();
+        }
         c.0.iter()
             .flatten()
             .filter(|i| match i.gear {
                 Gear::Hand(w) => self.category == usize::from(w.class.is_shield()),
                 Gear::Armor(_) => self.category == 2,
                 Gear::Ring(_) => self.category == 3,
+                Gear::Belt(_) => self.category == 4,
             })
             .collect()
     }
@@ -306,9 +367,18 @@ impl PauseMenuState {
         c: &InventoryCatalog,
         l: &PlayerLoadout,
     ) -> Option<PlayerLoadout> {
+        self.input_with_bag(key, c, None, l)
+    }
+    pub fn input_with_bag(
+        &mut self,
+        key: MenuInput,
+        c: &InventoryCatalog,
+        bag: Option<&ItemBag>,
+        l: &PlayerLoadout,
+    ) -> Option<PlayerLoadout> {
         use MenuInput::*;
         use MenuMode::*;
-        let items = c.items(self.slot);
+        let items = c.picker(self.slot, bag);
         match (self.mode, key) {
             (Closed, Toggle) => self.mode = TopBar,
             (Closed, _) => {}
@@ -329,10 +399,11 @@ impl PauseMenuState {
             }
             (Inventory, Move(d)) => {
                 if d.unsigned_abs() == 1 {
-                    self.category = (self.category as i32 + d).rem_euclid(4) as usize;
+                    self.category =
+                        (self.category as i32 + d).rem_euclid(Self::GROUPS.len() as i32) as usize;
                     self.cursor = 0;
                 } else {
-                    let len = self.browser(c).len();
+                    let len = self.browser_with_bag(c, bag).len();
                     let step = if d.unsigned_abs() == PAGE as u32 {
                         d
                     } else {
@@ -367,7 +438,7 @@ impl PauseMenuState {
             }
             (_, Move(d)) => {
                 let (i, n) = if self.mode == SlotSelect {
-                    (&mut self.slot, 14)
+                    (&mut self.slot, 24)
                 } else {
                     (&mut self.cursor, items.len())
                 };

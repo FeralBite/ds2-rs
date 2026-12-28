@@ -1,4 +1,5 @@
 use super::*;
+use crate::equipment::param_rows as rows;
 use ds2_formats::{FmgTable, MsbFile, ParamFile, RegulationKeyConfig, unwrap_regulation_ctr};
 
 type LoadResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -7,12 +8,6 @@ fn word(b: &[u8], at: usize) -> u32 {
 }
 fn position(b: &[u8]) -> Vec3 {
     Vec3::from_array([0, 4, 8].map(|i| f32::from_bits(word(b, i))))
-}
-fn rows(p: &ParamFile, size: usize) -> impl Iterator<Item = (u32, &[u8])> {
-    p.table()
-        .rows
-        .iter()
-        .filter_map(move |r| Some((r.id, p.table().row_bytes(p.as_bytes(), r.id, size).ok()?)))
 }
 fn label(t: &FmgTable, id: u32) -> Option<Label> {
     Some(Label {
@@ -45,6 +40,13 @@ pub struct MapScripts {
     pub generators: Map<u32, Vec3>,
     pub objects: Map<u32, Vec3>,
     pub roles: GuideRoles,
+    pub items: Map<u32, ItemParamRecord>,
+    pub item_lots: Map<u32, ItemLotRecord>,
+    pub flask_levels: Vec<u32>,
+    pub(super) common_floats: Map<u32, f32>,
+    pub(super) common_ints: Map<u32, i32>,
+    pub(super) npc_info: Map<u32, [i32; 6]>,
+    pub(super) item_names: Map<u32, Label>,
     pub(super) events: Vec<Event>,
     pub(super) object_guides: Map<u32, u32>,
     pub(super) guides: Map<u32, (Label, f32, f32)>,
@@ -58,6 +60,19 @@ pub struct MapScripts {
     gates: Map<u32, ([u8; 4], [u32; 3])>,
 }
 impl MapScripts {
+    pub(super) fn origin(&self, event: Event) -> Option<&Vec3> {
+        if event.talk {
+            &self.generators
+        } else {
+            &self.objects
+        }
+        .get(&event.owner)
+    }
+    pub(super) fn load_npc_info(&mut self, table: &ParamFile) {
+        self.npc_info = rows(table, 48)
+            .map(|(id, r)| (id, std::array::from_fn(|i| word(r, 24 + i * 4) as i32)))
+            .collect();
+    }
     /// Supply the same decompressed VFS reader used by the map loader.
     pub fn load(
         map: &str,
@@ -84,6 +99,10 @@ impl MapScripts {
                 "menu/text/{language}/{name}.fmg"
             ))?)?)
         };
+        scripts.item_names = text("itemname")?
+            .iter()
+            .map(|(id, t)| (id, Label { id, text: t.into() }))
+            .collect();
         let guide = text("keyguide")?;
         let windows = text("mapevent")?;
         scripts.windows = windows
@@ -136,6 +155,28 @@ impl MapScripts {
             }
             Ok(ParamFile::parse(&regulation.entry_bytes_by_path(&path)?)?)
         };
+        scripts.items = ItemParamRecord::parse(&table("ItemParam")?, &table("ItemTypeParam")?);
+        for name in [
+            "ItemLotParam2_Other",
+            "ItemLotParam2_Chr",
+            "ItemLotParam2_SvrEvent",
+        ] {
+            scripts
+                .item_lots
+                .extend(ItemLotRecord::parse(&table(name)?));
+        }
+        if let Ok(extra) = table("ItemLotParam") {
+            scripts.item_lots.extend(ItemLotRecord::parse(&extra));
+        }
+        scripts.flask_levels =
+            join_flask_levels(&mut scripts.items, &table("EstusFlaskLvDataParam")?);
+        scripts.common_floats = rows(&table("EventCommonParamFloat")?, 4)
+            .map(|(id, r)| (id, f32::from_bits(word(r, 0))))
+            .collect();
+        if let Ok(t) = table("EventCommonParam") {
+            scripts.common_ints = rows(&t, 4).map(|(id, r)| (id, word(r, 0) as i32)).collect();
+        }
+        scripts.load_npc_info(&table("NpcInfoParam")?);
         for (id, r) in rows(&table("KeyGuideParam")?, 12) {
             if let Some(l) = label(&guide, word(r, 0)) {
                 scripts.guides.insert(

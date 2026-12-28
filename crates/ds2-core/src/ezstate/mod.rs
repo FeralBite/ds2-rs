@@ -1,5 +1,6 @@
 //! Map-local EZState host. Parsed files outlive their machines and are shared
 //! by all event instances, including multiple placements of one talk group.
+use crate::equipment::{ItemBag, ItemLotRecord, ItemParamRecord, join_flask_levels};
 use crate::esd_vm::*;
 use ds2_formats::esd::EsdFile;
 use glam::Vec3;
@@ -47,6 +48,23 @@ pub struct Choice {
     pub result: i32,
     pub label: Label,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowKind {
+    #[default]
+    None,
+    Modal,
+    ItemAward,
+    AwardFailed,
+    EventMsg,
+}
+#[derive(Debug)]
+pub struct UnlockInfo {
+    pub slot: i32,
+    pub item_id: u32,
+    pub open_text: u32,
+    pub locked_text: u32,
+    pub flag_id: u32,
+}
 #[derive(Default, Debug)]
 pub struct Dialogue {
     pub speaker: u32,
@@ -54,9 +72,13 @@ pub struct Dialogue {
     pub choices: Vec<Choice>,
     pub selected: usize,
     lines: VecDeque<Label>,
-    window: bool,
+    pub kind: WindowKind,
+    pub max_distance: Option<f32>,
 }
 impl Dialogue {
+    pub fn has_choices(&self) -> bool {
+        !self.choices.is_empty()
+    }
     pub fn waiting_for_confirm(&self) -> bool {
         self.message.is_some()
     }
@@ -89,6 +111,11 @@ pub struct Input {
 }
 #[derive(Default, Debug)]
 pub struct EzStateWorld {
+    pub bag: ItemBag,
+    pub equipped_items: Map<u32, u32>,
+    pub unlock_infos: Map<u32, UnlockInfo>,
+    pub disabled_guides: BTreeSet<u32>,
+    pub object_attachments: Map<u32, (u32, i32)>,
     pub flags: EventFlagStore,
     pub globals: EventFlagStore,
     pub variables: EventFlagStore,
@@ -103,7 +130,22 @@ pub struct EzStateWorld {
 }
 impl EzStateWorld {
     pub fn captures(&self) -> bool {
-        self.dialogue.is_some() || self.bonfire.resting
+        self.has_dialogue() || self.bonfire.resting
+    }
+    pub fn has_dialogue(&self) -> bool {
+        self.dialogue.is_some()
+    }
+    pub fn captures_menu(&self) -> bool {
+        self.bonfire.resting || self.dialogue.as_ref().is_some_and(Dialogue::has_choices)
+    }
+    pub fn capture_gameplay(&self, input: &mut crate::LocomotionInput) {
+        if self.captures_menu() {
+            *input = crate::LocomotionInput {
+                camera_yaw: input.camera_yaw,
+                strafe: input.strafe,
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -136,6 +178,8 @@ struct Event {
 }
 #[derive(Default)]
 struct Local {
+    rand_slots: [i32; 4],
+    rng: u32,
     event: Event,
     background: Option<Dialogue>,
     guide: Option<(u32, u32)>,
@@ -191,7 +235,10 @@ impl<'a> EzStateRuntime<'a> {
         }
         Self {
             registry: EsdBindingRegistry::retail(),
-            world: Default::default(),
+            world: EzStateWorld {
+                bag: ItemBag::new(data.flask_levels.clone()),
+                ..Default::default()
+            },
             debug,
             data,
             instances,
@@ -214,6 +261,13 @@ impl<'a> EzStateRuntime<'a> {
         fire.refill_hp_stamina_estus = false;
         fire.exited = false;
         fire.selected_action = None;
+        let dismiss_banner = (input.confirm || input.cancel)
+            && w.dialogue.as_ref().is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    WindowKind::ItemAward | WindowKind::AwardFailed | WindowKind::EventMsg
+                )
+            });
         if fire.resting {
             fire.menu.navigate(input.movement);
             if input.confirm && !input.cancel {
@@ -228,10 +282,24 @@ impl<'a> EzStateRuntime<'a> {
             && let Some(i) = self.instances.iter_mut().find(|i| i.local.event.id == id)
         {
             let local = &mut i.local;
-            if let Some(d) = &mut w.dialogue {
+            if let Some(limit) = w.dialogue.as_ref().and_then(|d| d.max_distance)
+                && self
+                    .data
+                    .origin(local.event)
+                    .is_some_and(|pos| player.distance(*pos) > limit)
+            {
+                local.restart = true;
+                w.dialogue = None;
+            } else if dismiss_banner {
+                w.dialogue = None;
+            } else if let Some(d) = &mut w.dialogue {
                 d.navigate(input.movement);
                 if input.cancel && !d.choices.is_empty() {
-                    local.result = if d.window { 3 } else { bindings::CANCEL };
+                    local.result = if d.kind == WindowKind::Modal {
+                        3
+                    } else {
+                        bindings::CANCEL
+                    };
                     d.message = None;
                     d.choices.clear();
                 } else if input.cancel {
@@ -248,6 +316,8 @@ impl<'a> EzStateRuntime<'a> {
             } else if input.cancel {
                 local.restart = true;
             }
+        } else if dismiss_banner {
+            w.dialogue = None;
         }
         // Only consume a prompt that is still in range. Ownership is by
         // EventParam row, since several machines may share an owner.
@@ -265,6 +335,7 @@ impl<'a> EzStateRuntime<'a> {
                     i.local.guide
                 };
                 if let Some((entity, key)) = guide
+                    && (e.talk || !w.disabled_guides.contains(&entity))
                     && let Some((distance, label)) = self.data.prompt(e, entity, key, player)
                     && distance < nearest
                 {
@@ -274,6 +345,7 @@ impl<'a> EzStateRuntime<'a> {
             }
         }
         if input.confirm
+            && !dismiss_banner
             && !input.cancel
             && let Some((e, _)) = &candidate
             && self.target == Some(e.id)
@@ -285,6 +357,7 @@ impl<'a> EzStateRuntime<'a> {
                     f.lit.write(id, 1);
                 } else {
                     f.resting = true;
+                    w.bag.recharge_on_rest();
                     f.refill_hp_stamina_estus = true;
                     f.menu = Dialogue {
                         speaker: id,

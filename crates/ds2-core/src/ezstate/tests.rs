@@ -25,6 +25,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
             .ok()
     })
     .unwrap();
+    assert!(!map.items.is_empty() && !map.item_lots.is_empty());
     let mut rt = EzStateRuntime::new(&map);
     assert_eq!(rt.debug.scripts, 2);
     let (&id, &pos) = map.bonfires.first_key_value().unwrap();
@@ -111,6 +112,45 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
         .filter(|i| i.local.event.talk && i.local.guide.is_some())
         .map(|i| i.local.event.owner)
         .collect();
+    // Initial Herald placement and gift lot, which also names an unrelated item.
+    let herald = 205;
+    let p = map.generators[&herald];
+    let flask = map.item_lots[&1700000].item_id[0];
+    assert!(map.items[&flask].special_reset && map.items[&flask].belt_equippable());
+    assert_eq!(rt.world.bag.count(flask), 0);
+    let mut award = false;
+    let mut event = false;
+    for _ in 0..120 {
+        let input = if rt.world.prompt.as_ref().is_some_and(|q| q.entity == herald)
+            || rt.world.has_dialogue()
+        {
+            YES
+        } else {
+            IDLE
+        };
+        rt.step(DT, p, input);
+        if let Some(d) = &rt.world.dialogue {
+            assert_eq!(d.speaker, herald);
+            award |= d.kind == WindowKind::ItemAward;
+            event |= award && d.kind == WindowKind::EventMsg;
+        } else if event && rt.focus.is_none() {
+            break;
+        }
+    }
+    assert!(award && event && rt.focus.is_none() && !rt.world.has_dialogue());
+    assert_eq!(rt.world.bag.count(flask), 1);
+    let entry = rt.world.bag.entries.get_mut(&flask).unwrap();
+    assert_eq!(entry.charges, Some(1));
+    entry.charges = Some(0);
+    let fire = map.bonfires[&id];
+    rt.step(DT, fire, IDLE);
+    rt.step(DT, fire, YES);
+    assert!(rt.world.bonfire.resting);
+    assert_eq!(
+        rt.world.bag.display_count(flask),
+        rt.world.bag.flask_max_charges()
+    );
+    rt.step(DT, fire, BACK);
     let mut reached_menu = false;
     for speaker in speakers {
         let p = map.generators[&speaker];
@@ -125,7 +165,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
                 .world
                 .dialogue
                 .as_ref()
-                .is_some_and(|d| !d.window && d.choices.len() > 1)
+                .is_some_and(|d| d.kind == WindowKind::None && d.choices.len() > 1)
             {
                 reached_menu = true;
                 rt.step(
@@ -148,6 +188,25 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
     }
     assert!(reached_menu);
     assert!(rt.debug.hits.contains_key(&(0, 130452)));
+    for key in [
+        (1, 1),
+        (1, 130494),
+        (1, 131602),
+        (1, 131630),
+        (1, 131638),
+        (1, 131641),
+        (0, 131002),
+        (0, 131401),
+        (0, 131431),
+        (0, 132202),
+        (0, 132251),
+        (1, 131402),
+        (0, 130412),
+        (1, 130447),
+        (0, 130432),
+    ] {
+        assert!(!rt.debug.unhandled.contains_key(&key), "unbound {key:?}");
+    }
     let mut groups: Map<(&str, i32), Vec<String>> = Map::new();
     for (&(bank, id), count) in &rt.debug.hits {
         let status = if rt.debug.unhandled.contains_key(&(bank, id)) {
@@ -394,4 +453,199 @@ fn nested_conditions_are_scoped_and_bounded() {
     rt.step(DT, Vec3::ZERO, IDLE);
     assert_eq!(rt.debug.active[0].1.state, 1);
     assert!(rt.debug.faults.is_empty());
+}
+
+fn param(name: &str, version: u16, rows: &[(u32, Option<&str>, &[u8])]) -> ds2_formats::ParamFile {
+    ds2_formats::ParamFile::parse(&ds2_formats::param::encode_param_table(
+        name, version, true, false, rows,
+    ))
+    .unwrap()
+}
+fn call(id: i32, args: &[i32]) -> Vec<u8> {
+    let mut code = literal(id);
+    for &arg in args {
+        code.extend(literal(arg));
+    }
+    code.push(0x84 + args.len() as u8);
+    code
+}
+fn closed(id: i32) -> Vec<u8> {
+    let mut code = query(id);
+    code.extend(literal(0));
+    code.push(0x95);
+    code
+}
+#[test]
+fn leave_range_rearms_without_completing_line() {
+    let mut start = cmd(1, 132001, &[56, 0, -1]);
+    start.args[1] = call(131002, &[19]);
+    let mut data = fixture(
+        true,
+        vec![
+            state(0, vec![cmd(1, 130408, &[9, 77])], query(132003)),
+            state(1, vec![cmd(1, 130407, &[]), start], query(132002)),
+            state(
+                2,
+                vec![cmd(1, 130101, &[81, 1]), cmd(1, 130001, &[])],
+                vec![],
+            ),
+        ],
+    );
+    data.guides.insert(77, (label(50), 2., 1.));
+    data.generators.insert(42, Vec3::X);
+    data.messages.insert(56, (label(70), false));
+    data.common_floats.insert(19, 3.);
+    let mut rt = EzStateRuntime::new(&data);
+    for input in [IDLE, IDLE, YES] {
+        rt.step(DT, Vec3::X, input);
+    }
+    rt.step(DT, Vec3::X * 4., IDLE);
+    assert!(rt.world.has_dialogue() && !rt.world.captures_menu());
+    rt.step(DT, Vec3::X * 5., YES);
+    assert!(!rt.world.captures() && rt.focus.is_none());
+    assert_eq!(rt.world.flags.read(81), 0);
+    for input in [IDLE, IDLE, YES, YES] {
+        rt.step(DT, Vec3::X, input);
+    }
+    assert_eq!(rt.world.flags.read(81), 1);
+}
+
+#[test]
+fn lot_collision_and_banner_handshakes() {
+    let mut data = fixture(
+        true,
+        vec![
+            state(0, vec![cmd(1, 130408, &[9, 77])], query(132003)),
+            state(1, vec![cmd(1, 130407, &[])], call(131431, &[55, 1])),
+            state(2, vec![cmd(1, 131402, &[55, 1])], query(130412)),
+            state(3, vec![], closed(130412)),
+            state(4, vec![], call(131401, &[66, 0, 0, 0])),
+            state(5, vec![], {
+                let mut check = call(131431, &[55, 1]);
+                check.extend(literal(0));
+                check.push(0x95);
+                check
+            }),
+            state(6, vec![cmd(1, 130494, &[55, 0, 77])], query(130413)),
+            state(7, vec![], closed(130413)),
+            state(8, vec![cmd(1, 130447, &[13, 0, 0, 0])], query(130432)),
+            state(9, vec![], closed(130432)),
+            state(10, vec![cmd(1, 130001, &[])], vec![]),
+        ],
+    );
+    data.guides.insert(77, (label(50), 2., 1.));
+    data.generators.insert(42, Vec3::ZERO);
+    data.windows.insert(13, label(13));
+    data.item_names.insert(66, label(66));
+    let mut ty = [0; 28];
+    ty[24] = 8;
+    ty[27] = 1;
+    let mut item = [0; 84];
+    item[64] = 11;
+    item[74] = 1;
+    item[79] = 8;
+    let mut passive = item;
+    passive[64] = 12;
+    passive[74] = 3;
+    data.items = ItemParamRecord::parse(
+        &param("ITEM_PARAM", 21, &[(55, None, &passive), (66, None, &item)]),
+        &param(
+            "ITEM_TYPE_PARAM",
+            1,
+            &[(11, None, &ty), (12, None, &[0; 28])],
+        ),
+    );
+    assert!(data.items[&66].belt_equippable() && !data.items[&55].belt_equippable());
+    let mut lot = [0; 124];
+    lot[0] = 3;
+    lot[4] = 1;
+    lot[44] = 66;
+    data.item_lots = ItemLotRecord::parse(&param("ITEM_LOT_PARAM2", 2, &[(55, None, &lot)]));
+    data.flask_levels = join_flask_levels(
+        &mut data.items,
+        &param(
+            "ESTUS_FLASK_LV_DATA_PARAM",
+            1,
+            &[
+                (0, None, &[0, 0, 0, 0, 1, 0, 0, 0]),
+                (1, None, &[0, 0, 0, 0, 4, 0, 0, 0]),
+            ],
+        ),
+    );
+    let mut rt = EzStateRuntime::new(&data);
+    for input in [IDLE, IDLE, YES] {
+        rt.step(DT, Vec3::ZERO, input);
+    }
+    for (kind, input) in [
+        (WindowKind::ItemAward, YES),
+        (WindowKind::AwardFailed, BACK),
+        (WindowKind::EventMsg, YES),
+    ] {
+        let d = rt.world.dialogue.as_ref().unwrap();
+        assert_eq!(d.kind, kind);
+        assert!(!rt.world.captures_menu());
+        assert_eq!(
+            d.message.as_ref().unwrap().id,
+            if kind == WindowKind::EventMsg { 13 } else { 66 }
+        );
+        rt.step(DT, Vec3::ZERO, input);
+    }
+    assert!(!rt.world.has_dialogue() && rt.world.completed.contains(&83));
+    let bag = &mut rt.world.bag;
+    assert_eq!(bag.count(55), 0);
+    assert_eq!(bag.count(66), 1);
+    assert_eq!(bag.add(55, 9, &data.items), 3);
+    assert_eq!(bag.display_count(66), 1);
+    bag.entries.get_mut(&66).unwrap().charges = Some(0);
+    bag.recharge_on_rest();
+    assert_eq!(bag.display_count(66), 1);
+    assert!(bag.strengthen_flask() && !bag.strengthen_flask());
+    assert_eq!(bag.display_count(66), 4);
+    assert_eq!(bag.display_count(55), 3);
+    assert!(rt.debug.unhandled.is_empty());
+}
+
+#[test]
+fn object_guide_suppression_and_script_values() {
+    let mut record = cmd(1, 130101, &[93, 0]);
+    record.args[1] = call(132251, &[44, 5]);
+    let mut random = cmd(1, 130101, &[94, 0]);
+    random.args[1] = call(1, &[2]);
+    let mut data = fixture(
+        false,
+        vec![
+            state(
+                0,
+                vec![
+                    cmd(1, 1, &[2, 11, 7]),
+                    random,
+                    record,
+                    cmd(1, 131602, &[1, 9, 8, 7, 6, 0]),
+                    cmd(1, 131641, &[42, 13, 43]),
+                    cmd(1, 131638, &[42, 1]),
+                ],
+                query(132202),
+            ),
+            state(1, vec![cmd(1, 140205, &[1, 42])], vec![]),
+        ],
+    );
+    let mut info = [0; 48];
+    info[44] = 57;
+    data.load_npc_info(&param("NPC_INFO_PARAM", 1, &[(44, None, &info)]));
+    data.objects.insert(42, Vec3::ZERO);
+    data.object_guides.insert(42, 77);
+    data.guides.insert(77, (label(50), 2., 1.));
+    let mut rt = EzStateRuntime::new(&data);
+    for _ in 0..2 {
+        rt.step(DT, Vec3::ZERO, IDLE);
+    }
+    assert_eq!(rt.world.flags.read(93), 57);
+    assert!((7..=11).contains(&rt.world.flags.read(94)));
+    assert_eq!(rt.world.unlock_infos[&42].flag_id, 6);
+    assert_eq!(rt.world.object_attachments[&43], (42, 13));
+    assert!(rt.world.prompt.is_none());
+    assert!(rt.world.disabled_guides.remove(&42));
+    rt.step(DT, Vec3::ZERO, IDLE);
+    assert_eq!(rt.world.prompt.unwrap().entity, 42);
+    assert!(rt.debug.unhandled.is_empty());
 }

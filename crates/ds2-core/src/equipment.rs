@@ -1072,5 +1072,7 @@ pub fn aggregate_armor_and_rings(
 mod loadout;
 pub use loadout::*;
 
+mod items;
+pub use items::*;
 mod inventory;
 pub use inventory::*;

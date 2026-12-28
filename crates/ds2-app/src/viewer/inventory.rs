@@ -10,11 +10,13 @@ const INK: Color = [0.017, 0.015, 0.013, 0.94];
 const PAPER: Color = [0.86, 0.81, 0.68, 1.];
 const BLUE: Color = [0.27, 0.66, 1., 1.];
 const RED: Color = [1., 0.22, 0.14, 1.];
-const LABELS: [&str; 14] = [
+const LABELS: [&str; 24] = [
     "R1", "R2", "R3", "L1", "L2", "L3", "HEAD", "CHEST", "HANDS", "LEGS", "RING 1", "RING 2",
-    "RING 3", "RING 4",
+    "RING 3", "RING 4", "BELT 1", "BELT 2", "BELT 3", "BELT 4", "BELT 5", "BELT 6", "BELT 7",
+    "BELT 8", "BELT 9", "BELT 10",
 ];
 struct Canvas<'a> {
+    bag: &'a ItemBag,
     layout: HudLayout,
     hud: &'a mut Hud,
     gpu: &'a mut GpuScene,
@@ -83,7 +85,16 @@ impl Canvas<'_> {
             self.hud.sprite(id, self.layout.rect(x, y, w, h), dims, src);
         }
     }
-    fn cell(&mut self, x: f32, y: f32, size: f32, id: Option<u32>, selected: bool) {
+    fn gear_cell(&mut self, x: f32, y: f32, size: f32, gear: Option<Gear>, selected: bool) {
+        self.cell(x, y, size, gear.map(|g| (g.icon_id(), g.id())), selected);
+        if let Some(Gear::Belt(b)) = gear {
+            let count = self.bag.display_count(b.id).to_string();
+            let width = count.len() as f32 * 9. + 5.;
+            self.rect(x + size - width, y + size - 15., width, 15., INK);
+            self.text(x + size - width + 3., y + size - 13., 1.5, &count, PAPER);
+        }
+    }
+    fn cell(&mut self, x: f32, y: f32, size: f32, id: Option<(u32, u32)>, selected: bool) {
         self.sprite(2, [x, y, size, size], [81., 4., 75., 94.]);
         self.sprite(2, [x, y, size, size], [1., 0., 79., 104.]);
         if selected {
@@ -93,18 +104,20 @@ impl Canvas<'_> {
                 [159., 4., 95., 120.],
             );
         }
-        if let Some(id) = id {
-            if self
-                .gpu
-                .cache_hud_image(self.renderer, id, || texture(self.vfs, id))
-            {
+        if let Some((icon, item)) = id {
+            if let Some(id) = [icon, item].into_iter().find(|&id| {
+                id > 4
+                    && self
+                        .gpu
+                        .cache_hud_image(self.renderer, id, || texture(self.vfs, id))
+            }) {
                 self.hud.image(
                     id,
                     self.layout.rect(x + 4., y + 2., size - 8., size - 4.),
                     [0., 0., 1., 1.],
                 );
             } else {
-                self.text(x + 6., y + size / 2. - 5., 1.2, &id.to_string(), GOLD);
+                self.text(x + 6., y + size / 2. - 5., 1.2, &item.to_string(), GOLD);
             }
         }
     }
@@ -178,7 +191,7 @@ impl Canvas<'_> {
         self.sprite(4, [x, y, 1216., 642.], [15., 6., 879., 543.]);
         self.text(x + 30., y + 22., 3., EquipmentMenuState::TABS[m.tab], GOLD);
         if m.mode == MenuMode::Inventory {
-            let items = m.browser(c);
+            let items = m.browser_with_bag(c, Some(self.bag));
             self.text(
                 x + 285.,
                 y + 29.,
@@ -193,11 +206,11 @@ impl Canvas<'_> {
             );
             let start = m.cursor / PAGE * PAGE;
             for (i, item) in items.iter().skip(start).take(PAGE).enumerate() {
-                self.cell(
+                self.gear_cell(
                     x + 35. + (i % 6) as f32 * 106.,
                     y + 100. + (i / 6) as f32 * 116.,
                     94.,
-                    Some(item.gear.id()),
+                    Some(item.gear),
                     start + i == m.cursor,
                 );
             }
@@ -337,19 +350,20 @@ impl Canvas<'_> {
             return;
         }
         for (i, label) in LABELS.iter().enumerate() {
-            let u = x + 24. + (i % 7) as f32 * 94.;
-            let v = y + 62. + (i / 7) as f32 * 104.;
-            self.cell(u, v, 78., l.equipped(i).map(Gear::id), i == m.slot);
-            let active = i < 6 && l.active_slot(i >= 3) == i % 3;
+            let u = x + 24. + (i % 8) as f32 * 84.;
+            let v = y + 58. + (i / 8) as f32 * 72.;
+            self.gear_cell(u, v, 56., l.equipped(i), i == m.slot);
+            let active = i < 6 && l.active_slot(i >= 3) == i % 3
+                || i >= 14 && l.active_belt_slot() == Some(i - 14);
             self.text(
                 u + 3.,
-                v + 82.,
-                1.7,
+                v + 58.,
+                1.45,
                 label,
                 if active { GOLD } else { PAPER },
             );
         }
-        let items = c.items(m.slot);
+        let items = c.picker(m.slot, Some(self.bag));
         let picking = m.mode == MenuMode::ItemPicker;
         let current = l.equipped(m.slot);
         let candidate = if picking {
@@ -362,15 +376,15 @@ impl Canvas<'_> {
                 PAPER,
             );
             for (i, item) in items.iter().skip(start).take(PAGE).enumerate() {
-                self.cell(
+                self.gear_cell(
                     x + 26. + (i % 6) as f32 * 110.,
                     y + 278. + (i / 6) as f32 * 82.,
                     76.,
-                    Some(item.gear.id()),
+                    Some(item.gear),
                     start + i == m.cursor,
                 );
             }
-            items.get(m.cursor)
+            items.get(m.cursor).copied()
         } else {
             self.text(
                 x + 26.,
@@ -379,7 +393,13 @@ impl Canvas<'_> {
                 "Choose a slot to browse compatible gear",
                 PAPER,
             );
-            self.text(x + 26., y + 355., 2., "Gold labels mark active hands", GOLD);
+            self.text(
+                x + 26.,
+                y + 355.,
+                2.,
+                "Gold labels mark active hands and belt slot",
+                GOLD,
+            );
             current.and_then(|g| c.get(g))
         };
         self.text(x+22.,y+614.,1.8,"WASD / D-pad   Enter / A select   X remove   Q E / LB RB page   Esc / B back   Tab / Start close",GOLD);
@@ -398,6 +418,7 @@ impl Canvas<'_> {
             Gear::Hand(_) => "Weapon",
             Gear::Armor(_) => LABELS[m.slot],
             Gear::Ring(_) => "Ring",
+            Gear::Belt(_) => "Item",
         };
         self.text(
             u,
@@ -536,6 +557,7 @@ pub(super) fn draw(
     vfs: &VirtualFileSystem,
     assets: &LoadedPlayerAssets,
     m: &EquipmentMenuState,
+    bag: &ItemBag,
     p: &PlayerCharacterController,
     enc: &Encounter,
     guard_frame: Option<u32>,
@@ -544,6 +566,7 @@ pub(super) fn draw(
     let (w, h) = renderer.surface_size().unwrap_or((1280, 720));
     let layout = HudLayout::new(w, h);
     let mut ui = Canvas {
+        bag,
         layout,
         hud,
         gpu,
@@ -573,12 +596,18 @@ pub(super) fn draw(
         (0., -1., l.spell),
         (-1., 0., l.left[0].map(|w| w.id)),
         (1., 0., l.right[0].map(|w| w.id)),
-        (0., 1., l.quick_item),
     ] {
         let x = 99. + dx * 72.;
         let y = h - 183. + dy * 72.;
-        ui.cell(x, y, 68., id, false);
+        ui.cell(x, y, 68., id.map(|id| (id, id)), false);
     }
+    ui.gear_cell(
+        99.,
+        h - 111.,
+        68.,
+        l.active_belt_item().map(Gear::Belt),
+        false,
+    );
     if let Some(item) = l.primary().and_then(|v| catalog.get(Gear::Hand(v))) {
         ui.text(30., h - 32., 2., &item.name, GOLD);
     }
@@ -775,7 +804,23 @@ fn retail_hud_and_picker_render_offscreen() {
     let mut vfs = VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env().unwrap())
         .unwrap();
-    let assets = crate::load_player_assets(&vfs).unwrap();
+    let mut assets = crate::load_player_assets(&vfs).unwrap();
+    let gear = assets.kit.catalog.0[6]
+        .iter()
+        .find(|i| matches!(i.gear,Gear::Belt(b) if b.special_reset))
+        .unwrap()
+        .gear;
+    let mut bag = ItemBag::default();
+    bag.entries.insert(
+        gear.id(),
+        ds2_core::equipment::BagEntry {
+            count: 1,
+            charges: Some(0),
+        },
+    );
+    assets.kit.loadout = assets.kit.loadout.preview(23, Some(gear));
+    assets.kit.loadout.sync_belt_with_bag(&bag);
+    assert_eq!(assets.kit.loadout.active_belt_slot(), Some(9));
     let renderer = Renderer::new_headless(true).unwrap();
     let mut gpu = GpuScene::upload(
         &renderer,
@@ -811,8 +856,11 @@ fn retail_hud_and_picker_render_offscreen() {
             &assets,
             &EquipmentMenuState {
                 mode,
+                slot: 23,
+                category: 4,
                 ..Default::default()
             },
+            &bag,
             &p,
             &enc,
             None,
@@ -838,17 +886,19 @@ pub(super) fn draw_ezstate(hud: &mut Hud, ez: &EzStateRuntime<'_>, debug: bool) 
         .or_else(|| w.bonfire.resting.then_some(&w.bonfire.menu))
     {
         if let Some(line) = &d.message {
-            let mut row = String::new();
-            for word in line.text.split_whitespace() {
-                if row.chars().count() + word.chars().count() > 76 && !row.is_empty() {
-                    rows.push((std::mem::take(&mut row), PAPER));
+            for line in line.text.lines() {
+                let mut row = String::new();
+                for word in line.split_whitespace() {
+                    if row.chars().count() + word.chars().count() > 76 && !row.is_empty() {
+                        rows.push((std::mem::take(&mut row), PAPER));
+                    }
+                    if !row.is_empty() {
+                        row.push(' ');
+                    }
+                    row.push_str(word);
                 }
-                if !row.is_empty() {
-                    row.push(' ');
-                }
-                row.push_str(word);
+                rows.push((row, PAPER));
             }
-            rows.push((row, PAPER));
         }
         for (index, c) in d.choices.iter().enumerate() {
             rows.push((
