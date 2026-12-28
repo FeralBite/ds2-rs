@@ -97,6 +97,18 @@ impl Host<'_> {
         }
         *count += 1;
     }
+    fn set_talk_action(&mut self, action: Option<i32>) {
+        let owner = self.owner();
+        self.local.talk_action = action;
+        if let Some(id) = action {
+            self.world.talk_actions.insert(owner, id);
+        } else {
+            self.world.talk_actions.remove(&owner);
+        }
+        if let Some(d) = self.world.dialogue.as_mut().filter(|d| d.speaker == owner) {
+            d.talk_anim_id = action.or_else(|| self.data.talk_animations.get(&d.line_id?).copied());
+        }
+    }
     fn dialogue(&mut self) -> &mut Dialogue {
         let speaker = self.owner();
         self.world.dialogue.get_or_insert_with(|| Dialogue {
@@ -265,17 +277,27 @@ impl EsdBindingRegistry {
         r.query(0, 132003, |h, _| {
             Int(i32::from(h.world.interaction == Some(h.local.event.id)))
         });
+        r.command(1, 132301, |h, a| {
+            let id = arg(a, 0);
+            h.set_talk_action((id >= 0).then_some(id));
+        });
+        r.command(1, 132303, |h, _| h.set_talk_action(None));
+        r.query(0, 130341, |h, a| {
+            Int(i32::from(h.local.talk_action == Some(arg(a, 0))))
+        });
         r.command(1, 132001, |h, a| {
             let start = arg(a, 0) as u32;
             let mut lines = VecDeque::new();
             if h.data.messages.contains_key(&start) {
-                for (line, next) in h.data.messages.range(start..).map(|(_, v)| v) {
-                    lines.push_back(line.clone());
+                for (&id, (line, next)) in h.data.messages.range(start..) {
+                    lines.push_back((id, line.clone()));
                     if !next {
                         break;
                     }
                 }
             }
+            let action = h.local.talk_action;
+            let data = h.data;
             let d = h.dialogue();
             d.kind = WindowKind::None;
             d.max_distance = [a.get(2), a.get(1)]
@@ -285,12 +307,15 @@ impl EsdBindingRegistry {
                 .find(|&d| d > 0.);
             d.selected = 0;
             d.choices.clear();
-            d.message = lines.pop_front();
             d.lines = lines;
+            d.advance(data, action);
         });
-        r.command(1, 132002, |h, _| {
-            h.world.dialogue = None;
-        });
+        for id in [132002, 130404] {
+            r.command(1, id, |h, _| {
+                h.set_talk_action(None);
+                h.world.dialogue = None;
+            });
+        }
         r.query(0, 132002, |h, _| {
             Int(i32::from(
                 h.world
@@ -337,6 +362,8 @@ impl EsdBindingRegistry {
             h.local.result = 0;
             let d = h.dialogue();
             d.message = None;
+            d.line_id = None;
+            d.talk_anim_id = None;
             d.kind = WindowKind::None;
             d.max_distance = None;
             d.choices = choices;

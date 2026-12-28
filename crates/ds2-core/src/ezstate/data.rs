@@ -66,6 +66,7 @@ pub struct MapScripts {
     pub(super) object_guides: Map<u32, u32>,
     pub(super) guides: Map<u32, (Label, f32, f32)>,
     pub(super) flag_list: Map<u32, u32>,
+    pub talk_animations: Map<u32, i32>,
     pub(super) messages: Map<u32, (Label, bool)>,
     pub(super) menus: Map<u32, Vec<Choice>>,
     pub(super) windows: Map<u32, Label>,
@@ -77,6 +78,20 @@ pub struct MapScripts {
     stop_gates: Map<u32, Gate>,
 }
 impl MapScripts {
+    pub(super) fn read_talk_row(&mut self, id: u32, r: &[u8]) -> u32 {
+        if r.len() >= 12 {
+            let action = word(r, 8) as i32;
+            if action >= 0 {
+                self.talk_animations.insert(id, action);
+            }
+        }
+        if r.len() >= 8 && word(r, 4) != 0 {
+            word(r, 4)
+        } else {
+            word(r, 0)
+        }
+    }
+
     pub(super) fn origin(&self, event: Event) -> Option<&Vec3> {
         if event.talk {
             &self.generators
@@ -251,9 +266,18 @@ impl MapScripts {
             }
         }
         if let Some(lines) = lines {
-            for (id, r) in rows(&param("npctalkparam")?, 14) {
-                if let Some(l) = label(&lines, word(r, 0)) {
-                    scripts.messages.insert(id, (l, r[13] != 0));
+            let table = param("npctalkparam")?;
+            // Use the widest available prefix even for shortened mod rows.
+            let mut talk_rows = Map::new();
+            for size in [4, 8, 12, 14] {
+                talk_rows.extend(rows(&table, size));
+            }
+            for (id, r) in talk_rows {
+                let text = scripts.read_talk_row(id, r);
+                if let Some(l) = label(&lines, text) {
+                    scripts
+                        .messages
+                        .insert(id, (l, r.get(13).is_some_and(|&b| b != 0)));
                 }
             }
             scripts.read_generators(&param("generatorlocation")?, &param("generatorparam")?);

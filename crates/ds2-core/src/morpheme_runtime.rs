@@ -165,6 +165,84 @@ impl MorphemeRuntime {
         self.playback.as_ref()
     }
 
+    /// Probe on a copy so a missing transition cannot displace a posed idle.
+    fn try_message(&mut self, name: &str, control: Option<(&str, f32)>) -> bool {
+        let Some((&message, _)) = self
+            .network
+            .messages
+            .iter()
+            .find(|(_, n)| n.as_str() == name)
+        else {
+            return false;
+        };
+        let mut candidate = self.clone();
+        if let Some((pin, value)) = control {
+            if self.pin(pin).is_none() {
+                return false;
+            }
+            candidate.set_float(pin, value);
+        }
+        candidate.request(message);
+        for _ in 0..4 {
+            candidate.step(self.network.root, 0., 1., &[]);
+        }
+        if let Some(p) = &candidate.playback
+            && self
+                .playback
+                .as_ref()
+                .is_none_or(|old| old.selection.path != p.selection.path)
+        {
+            *self = candidate;
+            return true;
+        }
+        false
+    }
+
+    pub fn in_machine(&self, name: &str) -> bool {
+        self.playback.as_ref().is_some_and(|p| {
+            p.selection.path.iter().any(|&id| {
+                self.node(id)
+                    .is_some_and(|n| n.name.split('|').any(|s| s.eq_ignore_ascii_case(name)))
+            })
+        })
+    }
+
+    pub fn trigger_talk_action(&mut self, action: Option<i32>) -> bool {
+        let action = action.filter(|&a| a >= 0);
+        if self.pin("NPCActionCategory").is_some()
+            && self.network.messages.values().any(|m| m == "NPCAction")
+        {
+            return action.is_some_and(|a| {
+                self.try_message("NPCAction", Some(("NPCActionCategory", a as f32)))
+            }) || self.try_message("NPCAction", Some(("NPCActionCategory", 4.)));
+        }
+        action.is_some_and(|a| self.try_message("Attack", Some(("AttackCategory_Ene", a as f32))))
+            || (self.in_machine("SM_StartUp") && self.try_message("Idle", None))
+    }
+
+    /// Advance a placement without letting an exhausted one-shot strand the actor.
+    pub fn step_npc(&mut self, startup: u8, dt: f32) {
+        self.step(self.network.root, dt, 1., &[]);
+        if self.playback.as_ref().is_some_and(|p| p.complete) {
+            self.enter_startup(startup);
+        }
+    }
+
+    pub fn return_to_startup_idle(&mut self, startup: u8) {
+        self.try_message("NPCAction", Some(("NPCActionCategory", 1.)));
+        let mut idle = self.clone();
+        idle.enter_startup(startup);
+        if self.playback.as_ref().is_none_or(|p| {
+            p.complete
+                || idle
+                    .playback
+                    .as_ref()
+                    .is_none_or(|i| i.selection.path != p.selection.path)
+        }) {
+            *self = idle;
+        }
+    }
+
     /// A layered graph can leave the action branch on a reference pose.
     /// Use the rig's resolved locomotion idle in that case.
     pub fn enter_idle_clip(&mut self, clip: u32) -> Option<&Playback> {
@@ -936,6 +1014,33 @@ mod tests {
         assert_eq!(runtime.enter_startup(0).unwrap().selection.clip, 0);
     }
 
+    #[test]
+    fn talk_returns_to_nonzero_startup() {
+        let mut net = (*synthetic().network).clone();
+        net.root = 1;
+        net.nodes[10].name = "ControlParameters|StartUpCategory".into();
+        net.nodes[11].name = "ControlParameters|NPCActionCategory".into();
+        net.messages.insert(9, "StartUp".into());
+        net.messages.insert(12, "NPCAction".into());
+        let Kind::Machine(m) = &mut net.nodes[0].kind else {
+            unreachable!()
+        };
+        m.conditions[1].test = Test::Message(12);
+        m.states[4].requires = vec![1];
+        m.states[2].exits.clear();
+        let mut rt = MorphemeRuntime::new(net);
+        assert_eq!(rt.enter_startup(3).unwrap().selection.clip, 2);
+        for dt in [0., 1.1] {
+            assert!(rt.trigger_talk_action(Some(87)));
+            assert_eq!(rt.playback.as_ref().unwrap().selection.clip, 3);
+            if dt == 0. {
+                rt.return_to_startup_idle(3);
+            } else {
+                rt.step_npc(3, dt);
+            }
+            assert_eq!(rt.playback.as_ref().unwrap().selection.clip, 2);
+        }
+    }
     #[test]
     fn unmapped_startup_resets_to_idle() {
         let mut net = (*synthetic().network).clone();
