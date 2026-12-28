@@ -670,6 +670,7 @@ mod tests {
                 &textures,
                 char_world,
                 &[SkinnedMeshInput {
+                    skin_tint: [1.; 3],
                     name: "player_body",
                     flver: &dummy_part,
                     skin_matrices: &skin_mats,

@@ -907,6 +907,8 @@ pub struct SceneModelInput<'a> {
 
 /// CPU-side skinned mesh part (e.g. armor piece) bound to a bone palette.
 pub struct SkinnedMeshInput<'a> {
+    /// Linear multiplier for shared human skin only.
+    pub skin_tint: [f32; 3],
     pub name: &'a str,
     pub flver: &'a Flver2,
     pub skin_matrices: &'a [Mat4],
@@ -965,7 +967,7 @@ impl GpuScene {
                 &pipeline,
                 input.name,
                 input.flver,
-                false,
+                None,
                 &mut textures,
                 &mut gpu_textures,
                 &mut material_bind_groups,
@@ -1053,7 +1055,7 @@ impl GpuScene {
                 &self.pipeline,
                 part.name,
                 part.flver,
-                true,
+                Some(part.skin_tint),
                 &mut textures,
                 &mut actor_textures,
                 &mut materials,
@@ -1094,7 +1096,7 @@ impl GpuScene {
                 &self.pipeline,
                 item.name,
                 item.flver,
-                false,
+                None,
                 &mut textures,
                 &mut actor_textures,
                 &mut materials,
@@ -1620,19 +1622,33 @@ impl GpuScene {
     }
 }
 
+/// A sculpted face can contain both baked face and shared scalp submeshes.
+pub fn uses_shared_skin(mat: &FlverMaterial) -> bool {
+    let shader = mat.mtd_path.rsplit(['/', '\\']).next().unwrap_or_default();
+    shader.to_ascii_lowercase().starts_with("human[skin]")
+        && mat
+            .diffuse_texture_stem()
+            .is_some_and(|stem| !stem.starts_with("fc_"))
+}
+
+pub fn material_skin_tint(mat: &FlverMaterial, tint: [f32; 3]) -> [f32; 3] {
+    if uses_shared_skin(mat) { tint } else { [1.; 3] }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_flver_submeshes(
     renderer: &Renderer,
     pipeline: &ScenePipeline,
     label: &str,
     flver: &Flver2,
-    skinned: bool,
+    skinned_tint: Option<[f32; 3]>,
     textures: &mut TextureIndex<'_>,
     gpu_textures: &mut Vec<GpuTexture>,
     material_bind_groups: &mut Vec<wgpu::BindGroup>,
     mat_bg_cache: &mut HashMap<MaterialKey, usize>,
 ) -> Result<Vec<GpuSubmesh>, RenderError> {
     let device = renderer.device();
+    let skinned = skinned_tint.is_some();
     let mut submeshes = Vec::new();
     for mesh in &flver.meshes {
         if mesh.vertices.is_empty() {
@@ -1693,6 +1709,12 @@ fn upload_flver_submeshes(
             continue;
         }
 
+        // Fold the constant linear factor into the existing per-actor vertex
+        // colors. No texture copies or changes to shared FLVER vertices.
+        let tint = skinned_tint
+            .zip(mat)
+            .map_or([1.; 3], |(t, m)| material_skin_tint(m, t));
+        let tint = Vec3::from_array(tint).extend(1.);
         let secondary_uv = secondary_uv_mapper(mat.filter(|_| secondary.is_some()));
         let gpu_verts: Vec<GpuVertex> = mesh
             .vertices
@@ -1717,7 +1739,7 @@ fn upload_flver_submeshes(
                     normal: v.normal.to_array(),
                     uv0: v.uv0.to_array(),
                     secondary_uv: secondary_uv(v),
-                    color: v.color.to_array(),
+                    color: (v.color * tint).to_array(),
                     bone_indices,
                     bone_weights,
                 }
@@ -2187,6 +2209,7 @@ mod tests {
         .unwrap();
         let body = crate::tests::synthetic_map();
         let parts = [SkinnedMeshInput {
+            skin_tint: [1.; 3],
             name: "body",
             flver: &body,
             skin_matrices: &[],
@@ -2247,6 +2270,7 @@ mod tests {
         let mut empty = body.clone();
         empty.meshes.clear();
         let parts = [("empty", &empty), ("body", &body)].map(|(name, flver)| SkinnedMeshInput {
+            skin_tint: [1.; 3],
             name,
             flver,
             skin_matrices: &[],
@@ -2361,6 +2385,7 @@ mod tests {
         let map = crate::tests::synthetic_map();
         let parts =
             ["hd_1010_m.flv", "fg_1001_m.flv", "bd_1010_m.flv"].map(|name| SkinnedMeshInput {
+                skin_tint: [1.; 3],
                 name,
                 flver: &map,
                 skin_matrices: &[],
@@ -2401,7 +2426,7 @@ mod tests {
                 &pipeline,
                 "model",
                 &map,
-                skinned,
+                skinned.then_some([1.; 3]),
                 &mut TextureIndex::new(&sources, false),
                 &mut gpu,
                 &mut vec![],

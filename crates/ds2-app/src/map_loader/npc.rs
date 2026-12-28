@@ -24,10 +24,11 @@ pub struct NpcPlacementSpec {
     pub visual: NpcVisualSpec,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NpcVisualSpec {
     HumanoidParts {
         npc_status_id: u32,
+        skin_tint: [f32; 3],
         gender: u8,
         face_type: u8,
         face_id: Option<u16>,
@@ -135,6 +136,7 @@ pub fn resolve_friendly_npc_specs(
                 NpcVisualSpec::HumanoidParts {
                     face_hair_display_mask: gear::helmet_face_hair_display_mask(mask),
                     npc_status_id,
+                    skin_tint: [1.; 3],
                     gender: s[0],
                     face_type: s[3],
                     face_id: i16::from_le_bytes([s[4], s[5]]).try_into().ok(),
@@ -178,6 +180,136 @@ pub fn resolve_friendly_npc_specs(
             })
         })
         .collect()
+}
+
+impl NpcVisualSpec {
+    fn resolve_skin_tint(
+        &mut self,
+        skins: Option<&ParamFile>,
+        sample: impl FnOnce(Vec3) -> Option<[f32; 3]>,
+    ) {
+        if let NpcVisualSpec::HumanoidParts {
+            npc_status_id,
+            skin_tint,
+            ..
+        } = self
+            && let Some(offset) = skins.and_then(|s| skin_offsets(s, *npc_status_id))
+            && let Some(tint) = sample(offset)
+        {
+            *skin_tint = tint;
+        }
+    }
+
+    pub fn skin_tint(&self) -> [f32; 3] {
+        match self {
+            Self::HumanoidParts { skin_tint, .. } => *skin_tint,
+            Self::BespokeRig { .. } => [1.; 3],
+        }
+    }
+}
+
+// NpcPlayerSkinParam is keyed by status row, independently of the face model.
+// The three signed floats follow a four-byte header.
+fn skin_offsets(skins: &ParamFile, id: u32) -> Option<Vec3> {
+    let bytes = row(skins, id, 16).ok()?;
+    let rgb = Vec3::from_array(
+        [4, 8, 12].map(|i| f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())),
+    );
+    rgb.is_finite().then_some(rgb)
+}
+
+// Sample a small mip at the actual mesh UVs. A channel median limits the
+// influence of eyes, lips, shadows and unused atlas space.
+fn diffuse_median(dds: &DdsImage, uvs: impl Iterator<Item = glam::Vec2>) -> Option<Vec3> {
+    let index = dds
+        .mips
+        .iter()
+        .position(|m| m.width.max(m.height) <= 128)
+        .unwrap_or(0);
+    let mip = dds.mips.get(index)?;
+    let pixels = dds.decode_mip_to_rgba8(index).ok()?;
+    let mut channels = [vec![], vec![], vec![]];
+    for uv in uvs.filter(|uv| uv.is_finite()) {
+        let coord = |u: f32, size: u32| {
+            ((u.rem_euclid(1.) * size as f32) as usize).min(size.saturating_sub(1) as usize)
+        };
+        let i = 4 * (coord(uv.y, mip.height) * mip.width as usize + coord(uv.x, mip.width));
+        for (channel, &value) in channels.iter_mut().zip(pixels.get(i..i + 3)?) {
+            channel.push(value);
+        }
+    }
+    if channels[0].is_empty() {
+        return None;
+    }
+    Some(Vec3::from_array(channels.map(|mut c| {
+        let mid = c.len() / 2;
+        f32::from(*c.select_nth_unstable(mid).1) / 255.
+    })))
+}
+
+fn linear_tint(base: Vec3, offset: Vec3, face: Option<Vec3>) -> [f32; 3] {
+    let linear = |s: f32| {
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    // Estimate the signed adjustment in diffuse (sRGB) space, then scale
+    // linear albedo so local texture detail survives the correction.
+    let target = if offset == Vec3::ZERO {
+        face.unwrap_or(base)
+    } else {
+        (base + offset).clamp(Vec3::ZERO, Vec3::ONE)
+    };
+    std::array::from_fn(|i| {
+        if base[i] > 0. {
+            linear(target[i]) / linear(base[i])
+        } else {
+            1.
+        }
+    })
+}
+
+impl NpcVisual {
+    fn skin_tint(&self, offset: Vec3) -> Option<[f32; 3]> {
+        let sample = |face: bool| {
+            self.parts
+                .iter()
+                .flat_map(|part| {
+                    part.mesh.meshes.iter().filter_map(move |mesh| {
+                        let mat = part.mesh.materials.get(mesh.material_index)?;
+                        let matches = if face {
+                            filename(&mat.mtd_path)
+                                .to_ascii_lowercase()
+                                .starts_with("npcface[")
+                        } else {
+                            ds2_render::pipeline::uses_shared_skin(mat)
+                        };
+                        if !matches {
+                            return None;
+                        }
+                        let (stem, scale) = mat.diffuse_layer(false)?;
+                        let dds = part
+                            .textures
+                            .get(&stem)
+                            .or_else(|| self.common.get(&stem))?;
+                        Some((mesh, scale, dds))
+                    })
+                })
+                .max_by_key(|(mesh, _, _)| mesh.vertices.len())
+                .and_then(|(mesh, scale, dds)| {
+                    diffuse_median(dds, mesh.vertices.iter().map(|v| v.uv0 * scale))
+                })
+        };
+        let base = sample(false)?;
+        let face = if offset == Vec3::ZERO {
+            sample(true)
+        } else {
+            None
+        };
+        Some(linear_tint(base, offset, face))
+    }
 }
 
 impl NpcPlacementSpec {
@@ -685,7 +817,7 @@ struct Cache {
     common: Option<Arc<HashMap<String, DdsImage>>>,
     humanoid: Option<Arc<BaseRig>>,
     parts: HashMap<String, Arc<CachedPartAsset>>,
-    visuals: HashMap<NpcVisualSpec, Arc<NpcVisual>>,
+    visuals: Vec<(NpcVisualSpec, Arc<NpcVisual>)>,
 }
 
 impl Cache {
@@ -728,7 +860,7 @@ impl Cache {
                 }
             }
         }
-        if let Some(visual) = self.visuals.get(spec) {
+        if let Some((_, visual)) = self.visuals.iter().find(|(key, _)| key == spec) {
             return Ok(visual.clone());
         }
         let common = self
@@ -824,7 +956,7 @@ impl Cache {
             }
         };
         let visual = Arc::new(visual);
-        self.visuals.insert(spec.clone(), visual.clone());
+        self.visuals.push((spec.clone(), visual.clone()));
         Ok(visual)
     }
 }
@@ -866,6 +998,7 @@ pub(super) fn load(
                 .entry_bytes_by_path(&path)?,
         )?)
     };
+    let skins = global("NpcPlayerSkinParam").ok();
     let specs = resolve_friendly_npc_specs(
         &scripts,
         &NpcTables {
@@ -888,6 +1021,8 @@ pub(super) fn load(
                 .visual(vfs, player, &mut spec.visual)
                 .map_err(|error| warn!(%error,generator=spec.generator_id,"skipping NPC"))
                 .ok()?;
+            spec.visual
+                .resolve_skin_tint(skins.as_ref(), |offset| visual.skin_tint(offset));
             Some(LoadedFriendlyNpc {
                 default_enabled: scripts.enabled(spec.generator_id, &world),
                 spec,
@@ -1120,6 +1255,70 @@ mod tests {
         (scripts, specs)
     }
     #[test]
+    fn status_rows_select_independent_skin_adjustments() {
+        use ds2_formats::{DdsMipLevel, DdsPixelFormat, FlverMaterial, FlverTextureSlot};
+        use ds2_render::pipeline::material_skin_tint;
+        let (_, mut specs) = fixture();
+        let skin_row = |rgb: [f32; 3]| {
+            let mut bytes = vec![1, 0, 0, 0];
+            bytes.extend(rgb.into_iter().flat_map(f32::to_le_bytes));
+            bytes
+        };
+        let skins = table(
+            "NPC_PLAYER_SKIN_PARAM",
+            1,
+            &[
+                (100, skin_row([-0.25, 0., 0.125])),
+                (101, skin_row([0., -0.125, 0.])),
+                (102, vec![0; 8]),
+            ],
+        );
+        assert_eq!(skin_offsets(&skins, 102), None);
+        let shared = DdsImage {
+            width: 1,
+            height: 1,
+            array_layers: 1,
+            format: DdsPixelFormat::Rgba8Unorm { srgb: true },
+            mips: vec![DdsMipLevel {
+                level: 0,
+                width: 1,
+                height: 1,
+                data: vec![128, 128, 128, 255],
+            }],
+        };
+        let original = shared.clone();
+        let material = |shader: &str, path: &str| FlverMaterial {
+            name: String::new(),
+            flags: 0,
+            display_mask: None,
+            mtd_path: shader.into(),
+            textures: vec![FlverTextureSlot {
+                slot_type: "g_DiffuseTexture".into(),
+                path: path.into(),
+                scale: glam::Vec2::ONE,
+            }],
+        };
+        let skin = material(r"custom\Human[Skin][AO].mtd", "shared_d.dds");
+        let armor = material("P[Cloth].mtd", "shared_d.dds");
+        let baked = material("Human[Skin].mtd", "FC_custom_d.dds");
+        for spec in &mut specs[..2] {
+            spec.visual.resolve_skin_tint(Some(&skins), |offset| {
+                let base = diffuse_median(&shared, std::iter::once(glam::Vec2::ZERO))?;
+                Some(linear_tint(base, offset, None))
+            });
+            let tint = spec.visual.skin_tint();
+            assert_eq!(material_skin_tint(&skin, tint), tint);
+            assert_eq!(material_skin_tint(&armor, tint), [1.; 3]);
+            assert_eq!(material_skin_tint(&baked, tint), [1.; 3]);
+        }
+        let [a, b] = [0, 1].map(|i| specs[i].visual.skin_tint());
+        assert!(a[0] < 0.3 && a[1] == 1. && a[2] > 1.);
+        assert!(b[0] == 1. && b[1] < 0.6 && b[2] == 1.);
+        assert_eq!(specs[2].visual.skin_tint(), [1.; 3]);
+        assert_eq!(shared, original);
+    }
+
+    #[test]
     fn talk_owners_resolve_equipment_and_shared_gates() {
         let (scripts, specs) = fixture();
         assert_eq!(
@@ -1130,6 +1329,7 @@ mod tests {
             specs[0].visual,
             NpcVisualSpec::HumanoidParts {
                 npc_status_id: 100,
+                skin_tint: [1.; 3],
                 gender: 0,
                 face_type: 0,
                 face_id: Some(500),
