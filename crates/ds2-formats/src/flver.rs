@@ -249,13 +249,38 @@ pub fn normalized_diffuse_stem(path: &str) -> Option<String> {
 /// Material descriptor resolved with its texture slot bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlverMaterial {
+    pub display_mask: Option<u8>,
     pub name: String,
     pub mtd_path: String,
     pub flags: i32,
     pub textures: Vec<FlverTextureSlot>,
 }
 
+fn gx_group(data: &[u8], offset: i32) -> Option<u8> {
+    if offset <= 0 {
+        return None;
+    }
+    let mut items = data.get(offset as usize..)?;
+    while items.len() >= 12 {
+        let word = |i: usize| i32::from_le_bytes(items[i..i + 4].try_into().unwrap());
+        let id = word(0);
+        let size = usize::try_from(word(8)).ok()?;
+        if id == -1 || id == i32::MAX || size < 12 || size > items.len() {
+            break;
+        }
+        if id == 1 && size >= 16 && (0..64).contains(&word(12)) {
+            return Some(word(12) as u8);
+        }
+        items = &items[size..];
+    }
+    None
+}
+
 impl FlverMaterial {
+    pub fn effective_display_group(&self) -> u8 {
+        self.display_mask.unwrap_or(0)
+    }
+
     /// Returns the lowercase texture stem for the first matching slot name (case-insensitive).
     pub fn texture_stem_for_slot(&self, slot: &str) -> Option<String> {
         self.textures
@@ -313,7 +338,7 @@ impl FlverMaterial {
             .next()
             .unwrap_or(&self.mtd_path)
             .to_ascii_lowercase();
-        file.contains("_alp") || file.contains("_edge")
+        file.contains("_alp") || file.contains("_edge") || file.contains("[decal]")
     }
 }
 
@@ -470,6 +495,7 @@ pub struct Flver2 {
 
 #[derive(Debug, Clone, Copy)]
 struct RawMaterial {
+    display_mask: Option<u8>,
     name_offset: u32,
     mtd_offset: u32,
     texture_count: i32,
@@ -586,10 +612,11 @@ impl Flver2 {
             let tex_count = cursor.read_i32_le("FLVER2 mat texture_count")?;
             let tex_index = cursor.read_i32_le("FLVER2 mat texture_index")?;
             let flags = cursor.read_i32_le("FLVER2 mat flags")?;
-            let _gx_offset = cursor.read_i32_le("FLVER2 mat gx_offset")?;
+            let gx_offset = cursor.read_i32_le("FLVER2 mat gx_offset")?;
             let _unk18 = cursor.read_i32_le("FLVER2 mat unk18")?;
             let _unk1c = cursor.read_i32_le("FLVER2 mat unk1c")?;
             raw_materials.push(RawMaterial {
+                display_mask: gx_group(&data, gx_offset),
                 name_offset,
                 mtd_offset,
                 texture_count: tex_count,
@@ -798,6 +825,7 @@ impl Flver2 {
                 Vec::new()
             };
             materials.push(FlverMaterial {
+                display_mask: rm.display_mask,
                 name,
                 mtd_path,
                 flags: rm.flags,
@@ -1609,6 +1637,7 @@ mod tests {
             scale: Vec2::ONE,
         };
         let mut mat = FlverMaterial {
+            display_mask: None,
             name: String::new(),
             mtd_path: String::new(),
             flags: 0,
@@ -1628,6 +1657,29 @@ mod tests {
         assert_eq!(mat.diffuse_texture_stem().as_deref(), Some("candle_d"));
     }
 
+    #[test]
+    fn material_groups_from_gx() {
+        let mut b = vec![0u8; 0xc0];
+        b[..8].copy_from_slice(b"FLVER\0L\0");
+        b[8..12].copy_from_slice(&0x20010u32.to_le_bytes());
+        b[24] = 2;
+        for (i, g) in [0i32, 22].into_iter().enumerate() {
+            b[0x94 + i * 32] = b.len() as u8;
+            for w in [7, 0, 12, 1, 0, 16, g] {
+                b.extend(w.to_le_bytes());
+            }
+        }
+        let f = Flver2::parse(&b).unwrap();
+        assert_eq!(
+            f.materials
+                .iter()
+                .map(FlverMaterial::effective_display_group)
+                .collect::<Vec<_>>(),
+            [0, 22]
+        );
+        assert_eq!(f.materials[0].display_mask, Some(0));
+        assert_eq!(gx_group(&b[..b.len() - 1], 0xdc), None);
+    }
     #[test]
     fn parses_flver_header() {
         let mut buf = Vec::new();

@@ -372,6 +372,7 @@ mod tests {
                 }],
             });
             part.materials.push(FlverMaterial {
+                display_mask: None,
                 name: name.into(),
                 mtd_path: String::new(),
                 flags: 0,

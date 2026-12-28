@@ -68,14 +68,21 @@ pub struct UnlockInfo {
 #[derive(Default, Debug)]
 pub struct Dialogue {
     pub speaker: u32,
+    pub line_id: Option<u32>,
+    pub talk_anim_id: Option<i32>,
     pub message: Option<Label>,
     pub choices: Vec<Choice>,
     pub selected: usize,
-    lines: VecDeque<Label>,
+    lines: VecDeque<(u32, Label)>,
     pub kind: WindowKind,
     pub max_distance: Option<f32>,
 }
 impl Dialogue {
+    fn advance(&mut self, data: &MapScripts, action: Option<i32>) {
+        (self.line_id, self.message) = self.lines.pop_front().unzip();
+        self.talk_anim_id = action.or_else(|| data.talk_animations.get(&self.line_id?).copied());
+    }
+
     pub fn has_choices(&self) -> bool {
         !self.choices.is_empty()
     }
@@ -122,6 +129,7 @@ pub struct EzStateWorld {
     pub object_states: Map<u32, i32>,
     pub prompt: Option<Prompt>,
     pub dialogue: Option<Dialogue>,
+    pub talk_actions: Map<u32, i32>,
     pub bonfire: BonfireState,
     pub completed: BTreeSet<u32>,
     pub activated: BTreeSet<u32>,
@@ -178,6 +186,7 @@ struct Event {
 }
 #[derive(Default)]
 struct Local {
+    talk_action: Option<i32>,
     rand_slots: [i32; 4],
     rng: u32,
     event: Event,
@@ -310,7 +319,7 @@ impl<'a> EzStateRuntime<'a> {
                     local.restart = true;
                 } else if input.confirm {
                     if d.message.is_some() && d.choices.is_empty() {
-                        d.message = d.lines.pop_front();
+                        d.advance(self.data, local.talk_action);
                     } else if let Some(choice) = d.choices.get(d.selected) {
                         local.result = choice.result;
                         d.message = None;
@@ -437,6 +446,9 @@ impl<'a> EzStateRuntime<'a> {
                         .as_ref()
                         .is_none_or(|d| d.message.is_none() && d.choices.is_empty()))
             {
+                if i.local.talk_action.take().is_some() {
+                    w.talk_actions.remove(&e.owner);
+                }
                 if self.focus == Some(e.id) {
                     self.focus = None;
                     w.dialogue = None;

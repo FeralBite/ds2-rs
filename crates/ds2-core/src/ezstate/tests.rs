@@ -379,6 +379,55 @@ fn bonfire_rest_runs_reset_script_once() {
     assert_eq!(rt.active_spawn(), Some(Vec3::X));
 }
 #[test]
+fn talk_action_overrides_line_until_cleared() {
+    let mut data = fixture(
+        true,
+        vec![
+            state(0, vec![cmd(1, 130408, &[9, 77])], query(132003)),
+            state(
+                1,
+                vec![cmd(1, 130407, &[]), cmd(1, 132001, &[56])],
+                query(132002),
+            ),
+            state(2, vec![cmd(1, 132301, &[93])], call(130341, &[93])),
+            state(3, vec![cmd(1, 132001, &[56])], query(132002)),
+            state(
+                4,
+                vec![cmd(1, 132303, &[]), cmd(1, 132001, &[56])],
+                query(132002),
+            ),
+        ],
+    );
+    data.guides.insert(77, (label(50), 2., 1.));
+    data.generators.insert(42, Vec3::ZERO);
+    let mut row = [0u8; 12];
+    row[0] = 66;
+    row[4] = 70;
+    row[8] = 84;
+    assert_eq!(data.read_talk_row(56, &row), 70);
+    data.messages.insert(56, (label(70), true));
+    row[4] = 0;
+    row[8] = 85;
+    assert_eq!(data.read_talk_row(57, &row), 66);
+    data.messages.insert(57, (label(66), false));
+    let mut rt = EzStateRuntime::new(&data);
+    for input in [IDLE, IDLE] {
+        rt.step(DT, Vec3::ZERO, input);
+    }
+    for (line, anim, explicit) in [
+        (56, 84, None),
+        (57, 85, None),
+        (56, 93, Some(93)),
+        (57, 93, Some(93)),
+        (56, 84, None),
+    ] {
+        rt.step(DT, Vec3::ZERO, YES);
+        let d = rt.world.dialogue.as_ref().unwrap();
+        assert_eq!((d.line_id, d.talk_anim_id), (Some(line), Some(anim)));
+        assert_eq!(rt.world.talk_actions.get(&42).copied(), explicit);
+    }
+}
+#[test]
 fn npc_choice_drives_branch() {
     let mut selected = query(130452);
     selected.extend(literal(73));

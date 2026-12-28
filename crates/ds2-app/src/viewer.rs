@@ -205,6 +205,9 @@ pub fn combat_actor_ids(scene: &LoadedMapScene, world: &mut CollisionWorld) -> V
 }
 
 struct NpcActorInstance {
+    authored_world: Mat4,
+    yaw_offset: f32,
+    talk: Option<(Option<u32>, Option<i32>)>,
     actor_id: usize,
     world: Mat4,
     runtime: Option<ds2_core::morpheme_runtime::MorphemeRuntime>,
@@ -282,6 +285,9 @@ impl ViewerApp<'_> {
             .enumerate()
             .map(|(index, npc)| NpcActorInstance {
                 actor_id: NPC_ACTOR_ID_BASE + index,
+                authored_world: npc.spec.world_matrix(&collision_world),
+                yaw_offset: 0.,
+                talk: None,
                 world: npc.spec.world_matrix(&collision_world),
                 runtime: npc.startup(),
             })
@@ -1453,10 +1459,58 @@ impl ViewerApp<'_> {
             if !active {
                 if gpu.remove_actor(id) {
                     actor.runtime = npc.startup();
+                    actor.world = actor.authored_world;
+                    actor.yaw_offset = 0.;
+                    actor.talk = None;
                 }
                 continue;
             }
-            let pose = npc.visual.step(actor.runtime.as_mut(), actor.world, dt);
+            let signal = self.ez.as_ref().and_then(|ez| {
+                let owner = npc.spec.generator_id;
+                let explicit = ez.world.talk_actions.get(&owner).copied();
+                let line = ez.world.dialogue.as_ref().filter(|d| d.speaker == owner);
+                if line.is_some() || explicit.is_some() {
+                    Some((
+                        line.and_then(|d| d.line_id),
+                        explicit.or_else(|| line.and_then(|d| d.talk_anim_id)),
+                    ))
+                } else {
+                    None
+                }
+            });
+            if actor.talk != signal {
+                if let Some(rt) = &mut actor.runtime {
+                    if let Some((_, action)) = signal {
+                        rt.trigger_talk_action(action);
+                    } else {
+                        rt.return_to_startup_idle(npc.spec.start_up_state_type);
+                    }
+                }
+                actor.talk = signal;
+            }
+            let mut pose = npc.step(actor.runtime.as_mut(), actor.world, dt);
+            let delta = self.player.foot_position() - actor.world.w_axis.truncate();
+            let target =
+                if pose.can_turn && signal.is_some() && delta.x.hypot(delta.z) > f32::EPSILON {
+                    delta.x.atan2(delta.z) - npc.spec.location.rotation_deg.y.to_radians()
+                } else {
+                    0.
+                };
+            let angle = target - actor.yaw_offset;
+            let step = angle.sin().atan2(angle.cos()).clamp(-6. * dt, 6. * dt);
+            if step.abs() > 1e-6 {
+                actor.yaw_offset += step;
+                let origin = actor.authored_world.w_axis.truncate();
+                let yaw = Mat4::from_translation(origin)
+                    * Mat4::from_rotation_y(actor.yaw_offset)
+                    * Mat4::from_translation(-origin);
+                let world = yaw * actor.authored_world;
+                let change = world * actor.world.inverse();
+                for item in &mut pose.attached {
+                    *item = change * *item;
+                }
+                actor.world = world;
+            }
             // The scene owns upload state, including after surface recreation.
             if gpu.has_actor(id) {
                 let palettes: Vec<_> = pose.palettes.iter().map(Vec::as_slice).collect();
@@ -1495,6 +1549,7 @@ impl ViewerApp<'_> {
                     warn!(%error,id,"failed to upload friendly NPC");
                 }
             }
+            gpu.set_actor_display_masks(id, &pose.part_display_masks);
         }
     }
 
@@ -1550,6 +1605,7 @@ impl ViewerApp<'_> {
                 &skinned_inputs,
                 &attached_inputs,
             )?;
+            gpu_scene.set_actor_display_masks(0, &assets.player_display_masks());
         }
 
         Ok(())

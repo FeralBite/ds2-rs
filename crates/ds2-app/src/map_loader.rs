@@ -185,6 +185,7 @@ pub(crate) struct GraphPose {
 /// Loaded player master skeleton, armor parts, right-hand weapon, Morpheme rig, and `.nsa` clips.
 #[derive(Debug, Clone)]
 pub struct LoadedPlayerAssets {
+    common_textures: Arc<HashMap<String, DdsImage>>,
     pub(crate) graph: ds2_core::morpheme_runtime::MorphemeRuntime,
     pub(crate) scripted: HashMap<u32, i32>,
     pub(crate) motions: HashMap<i32, ds2_core::morpheme_runtime::MotionRoute>,
@@ -805,18 +806,11 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             == 4,
         "incomplete Imported Set"
     );
-    // Human[Skin][AO_0] on the Imported Manchettes uses a shared body
-    // diffuse. Allow a loose common TPF override before using a neutral skin tone.
-    if let Ok(bytes) =
-        vfs.read_decompressed(&VfsPath::parse("model/parts/common/bd_1001_m_1_d.tpf")?)
-        && let Ok(pkg) = TpfPackage::parse(&bytes)
-        && let Some(entry) = pkg
-            .entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case("bd_1001_m_1_d"))
-        && let Ok(dds) = entry.parse_dds()
-    {
-        textures.insert("bd_1001_m_1_d".into(), dds);
+    let common_textures = Arc::new(npc::common_textures(vfs));
+    for (stem, image) in common_textures.iter() {
+        textures
+            .entry(stem.clone())
+            .or_insert_with(|| image.clone());
     }
     ensure_skin_diffuse(&mut textures);
 
@@ -916,6 +910,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         .collect();
     anyhow::ensure!(!timelines.is_empty(), "missing c0001 graph or TimeAct bank");
     let mut assets = LoadedPlayerAssets {
+        common_textures,
         graph: graph.context("missing c0001 NetworkDef")?,
         scripted: HashMap::new(),
         motions: HashMap::new(),

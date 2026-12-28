@@ -389,6 +389,7 @@ mod tests {
             dummies: vec![],
             materials: vec![
                 FlverMaterial {
+                    display_mask: None,
                     name: "OpaqueMat".to_owned(),
                     mtd_path: "GI_M[DB].mtd".to_owned(),
                     flags: 0,
@@ -399,6 +400,7 @@ mod tests {
                     }],
                 },
                 FlverMaterial {
+                    display_mask: None,
                     name: "FoliageMat".to_owned(),
                     mtd_path: "GI_Grass[D]_Alp_1bit.mtd".to_owned(),
                     flags: 0,
@@ -610,6 +612,7 @@ mod tests {
             unicode: true,
             dummies: vec![],
             materials: vec![FlverMaterial {
+                display_mask: None,
                 name: "Body".to_owned(),
                 mtd_path: "C_M.mtd".to_owned(),
                 flags: 0,

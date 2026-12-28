@@ -509,45 +509,49 @@ fn native_bc_format(format: DdsPixelFormat, srgb_diffuse: bool) -> wgpu::Texture
     }
 }
 
-fn create_fallback_white_texture(renderer: &Renderer) -> GpuTexture {
-    let extent = wgpu::Extent3d {
-        width: 4,
-        height: 4,
-        depth_or_array_layers: 1,
-    };
-    let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("ds2-fallback-white-tex"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        texture_binding_view_dimension: None,
-        view_formats: &[],
-    });
-    let white = [255u8; 4 * 4 * 4];
-    renderer.queue().write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &white,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(16),
-            rows_per_image: Some(4),
-        },
-        extent,
-    );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    GpuTexture {
-        texture,
-        view,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-    }
+fn fallback_textures(renderer: &Renderer) -> Vec<GpuTexture> {
+    [255, 0]
+        .map(|value| {
+            let extent = wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            };
+            let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("ds2-fallback-tex"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            let pixel = [value; 4];
+            renderer.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixel,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                extent,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            GpuTexture {
+                texture,
+                view,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            }
+        })
+        .into()
 }
 
 /// Shared `wgpu` render pipelines and bind group layouts for `FLVER2` scenes.
@@ -857,6 +861,7 @@ impl ScenePipeline {
 }
 
 struct GpuSubmesh {
+    display_group: u8,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -873,6 +878,7 @@ struct GpuModel {
 }
 
 struct GpuSkinnedPart {
+    display_mask: u64,
     palette_index: usize,
     submeshes: Vec<GpuSubmesh>,
     bone_buffer: wgpu::Buffer,
@@ -942,8 +948,7 @@ impl GpuScene {
         let pipeline = ScenePipeline::new(renderer, color_format);
         let device = renderer.device();
 
-        let fallback = create_fallback_white_texture(renderer);
-        let mut gpu_textures = vec![fallback];
+        let mut gpu_textures = fallback_textures(renderer);
         let mut textures = TextureIndex::new(textures_by_stem, false);
 
         let mut material_bind_groups = Vec::new();
@@ -1030,7 +1035,7 @@ impl GpuScene {
         let device = renderer.device();
         let mut textures = TextureIndex::new(textures_by_stem, true);
         textures.scope_armor(parts_input);
-        let mut actor_textures = vec![create_fallback_white_texture(renderer)];
+        let mut actor_textures = fallback_textures(renderer);
         let mut materials = Vec::new();
         let mut mat_bg_cache = HashMap::new();
 
@@ -1074,6 +1079,7 @@ impl GpuScene {
                 }],
             });
             parts.push(GpuSkinnedPart {
+                display_mask: u64::MAX,
                 palette_index,
                 submeshes,
                 bone_buffer,
@@ -1120,6 +1126,14 @@ impl GpuScene {
             },
         );
         Ok(())
+    }
+
+    pub fn set_actor_display_masks(&mut self, id: usize, masks: &[u64]) {
+        if let Some(actor) = self.actors.get_mut(&id) {
+            for part in &mut actor.parts {
+                part.display_mask = masks.get(part.palette_index).copied().unwrap_or(u64::MAX);
+            }
+        }
     }
 
     /// Updates the character's world matrix, per-part bone palettes, and attached item
@@ -1435,12 +1449,16 @@ impl GpuScene {
             pass.set_bind_group(0, &self.pipeline.global_bind_group, &[]);
             // Finish all depth writers (including the actor) before translucent draws.
             for blended in [false, true] {
-                let mut draw = |subs: &[GpuSubmesh],
+                let mut draw = |mask: u64,
+                                subs: &[GpuSubmesh],
                                 instances: &wgpu::Buffer,
                                 range: std::ops::Range<u32>,
                                 bones: &wgpu::BindGroup,
                                 materials: &[wgpu::BindGroup]| {
-                    for sub in subs.iter().filter(|s| s.blended == blended) {
+                    for sub in subs
+                        .iter()
+                        .filter(|s| s.blended == blended && mask & (1 << s.display_group) != 0)
+                    {
                         let pipe = match (blended, sub.cull_backfaces) {
                             (false, true) => &self.pipeline.pipeline_culled,
                             (false, false) => &self.pipeline.pipeline_double_sided,
@@ -1475,6 +1493,7 @@ impl GpuScene {
                     draws.sort_by(|a, b| b.0.total_cmp(&a.0));
                     for (_, sub, buffer, i) in draws {
                         draw(
+                            u64::MAX,
                             std::slice::from_ref(sub),
                             buffer,
                             i..i + 1,
@@ -1485,6 +1504,7 @@ impl GpuScene {
                 } else {
                     for model in &self.models {
                         draw(
+                            u64::MAX,
                             &model.submeshes,
                             &model.instance_buffer,
                             0..model.transforms.len() as u32,
@@ -1496,6 +1516,7 @@ impl GpuScene {
                 for actor in self.actors.values() {
                     for part in &actor.parts {
                         draw(
+                            part.display_mask,
                             &part.submeshes,
                             &actor.instance_buffer,
                             0..1,
@@ -1505,6 +1526,7 @@ impl GpuScene {
                     }
                     for item in &actor.attached_items {
                         draw(
+                            u64::MAX,
                             &item.submeshes,
                             &item.instance_buffer,
                             0..1,
@@ -1636,7 +1658,7 @@ fn upload_flver_submeshes(
         };
         // Index zero is reserved exclusively for the generated neutral texture.
         let primary = primary.unwrap_or(Layer {
-            index: 0,
+            index: usize::from(mode != AlphaMode::Opaque),
             scale: [1.0f32.to_bits(); 2],
         });
         let key = MaterialKey {
@@ -1718,6 +1740,7 @@ fn upload_flver_submeshes(
                 usage: wgpu::BufferUsages::INDEX,
             });
             submeshes.push(GpuSubmesh {
+                display_group: mat.map_or(0, FlverMaterial::effective_display_group),
                 vertex_buffer: vertex_buffer.clone(),
                 index_buffer,
                 index_count: indices.len() as u32,
@@ -1816,7 +1839,8 @@ fn material_properties(mat: Option<&FlverMaterial>) -> (AlphaMode, bool) {
         || [&file, &name]
             .iter()
             .any(|s| s.starts_with("sky_") || s.contains("skybox") || s.contains("cloud"));
-    let mode = if file == "nolit[d]_alp.mtd"
+    let mode = if file.contains("_add")
+        || (file.contains("_alp") && !file.contains("_1bit"))
         || [&file, &name].iter().any(|s| {
             s.contains("cloud")
                 || s.contains("skybox")
@@ -1890,15 +1914,47 @@ struct TextureSource<'a> {
     uploaded: Option<usize>,
 }
 
+/// Uses the same scope and material rules as actor upload, without a GPU.
+pub fn unresolved_actor_diffuses(
+    parts: &[SkinnedMeshInput<'_>],
+    textures: &HashMap<String, DdsImage>,
+) -> Vec<String> {
+    let mut index = TextureIndex::new(textures, true);
+    index.scope_armor(parts);
+    let mut missing = vec![];
+    for part in parts {
+        for mat in &part.flver.materials {
+            if material_properties(Some(mat)).0 != AlphaMode::Blend
+                && mat
+                    .diffuse_texture_stem()
+                    .is_none_or(|stem| index.resolve(part.name, stem).is_none())
+            {
+                missing.push(format!(
+                    "{}: {:?} {}",
+                    part.name,
+                    mat.diffuse_texture_stem(),
+                    mat.mtd_path
+                ));
+            }
+        }
+    }
+    missing
+}
+
+type TextureKey = (Option<&'static str>, String);
 struct TextureIndex<'a> {
     // Multiple entries with the same normalized name in one scope are ambiguous.
-    entries: HashMap<(Option<&'static str>, String), Option<TextureSource<'a>>>,
+    entries: HashMap<TextureKey, Option<usize>>,
+    prefixes: HashMap<TextureKey, Option<usize>>,
+    sources: Vec<TextureSource<'a>>,
     player: bool,
 }
 
 impl<'a> TextureIndex<'a> {
     fn new(textures: &'a HashMap<String, DdsImage>, player: bool) -> Self {
         let mut entries = HashMap::new();
+        let mut prefixes = HashMap::new();
+        let mut sources = Vec::new();
         for (path, dds) in textures {
             let Some(stem) = normalized_diffuse_stem(path) else {
                 continue;
@@ -1908,15 +1964,31 @@ impl<'a> TextureIndex<'a> {
             } else {
                 None
             };
-            entries
-                .entry((part, stem))
-                .and_modify(|e| *e = None)
-                .or_insert(Some(TextureSource {
-                    dds,
-                    uploaded: None,
-                }));
+            let index = sources.len();
+            sources.push(TextureSource {
+                dds,
+                uploaded: None,
+            });
+            for scope in std::iter::once(None).chain(part.map(Some)) {
+                entries
+                    .entry((scope, stem.clone()))
+                    .and_modify(|e| *e = None)
+                    .or_insert(Some(index));
+                // Dotted TPF variants may share a base name. Only accept a unique match.
+                if player && let Some((prefix, _)) = stem.split_once('.') {
+                    prefixes
+                        .entry((scope, prefix.to_owned()))
+                        .and_modify(|e| *e = None)
+                        .or_insert(Some(index));
+                }
+            }
         }
-        Self { entries, player }
+        Self {
+            entries,
+            prefixes,
+            sources,
+            player,
+        }
     }
 
     // The app can flatten multiple TPFs into one map. Assign a bare stem only
@@ -1933,7 +2005,9 @@ impl<'a> TextureIndex<'a> {
                 .iter()
                 .filter_map(FlverMaterial::diffuse_texture_stem)
             {
-                if self.entries.contains_key(&(Some(scope), stem.clone())) {
+                if armor_part(&stem).is_some()
+                    || self.entries.contains_key(&(Some(scope), stem.clone()))
+                {
                     continue;
                 }
                 owners
@@ -1947,24 +2021,24 @@ impl<'a> TextureIndex<'a> {
             }
         }
         for (stem, owner) in owners {
-            if let Some(source) = self.entries.remove(&(None, stem.clone()))
-                && owner.is_some()
-            {
-                self.entries.insert((owner, stem), source);
+            if owner.is_none() {
+                self.entries.remove(&(None, stem));
             }
         }
     }
 
     fn resolve(&mut self, label: &str, stem: String) -> Option<&mut TextureSource<'a>> {
-        // This Common texture is shared across armor scopes, including AM hands.
-        let part = if self.player && matches!(stem.as_str(), "bd_1001_m_1_d" | "bd_1001_f_1_d") {
-            Some("bd")
-        } else if self.player {
-            armor_part(label)
-        } else {
-            None
+        let part = self.player.then(|| armor_part(label)).flatten();
+        let lower = stem.to_ascii_lowercase();
+        let lookup = |scope| {
+            let key = (scope, lower.clone());
+            self.entries
+                .get(&key)
+                .or_else(|| self.prefixes.get(&key))
+                .copied()
         };
-        self.entries.get_mut(&(part, stem))?.as_mut()
+        let index = lookup(part).or_else(|| lookup(None))??;
+        self.sources.get_mut(index)
     }
 
     fn upload(
@@ -2168,7 +2242,8 @@ mod tests {
             &[],
         )
         .unwrap();
-        let body = crate::tests::synthetic_map();
+        let mut body = crate::tests::synthetic_map();
+        body.materials[0].display_mask = Some(63);
         let mut empty = body.clone();
         empty.meshes.clear();
         let parts = [("empty", &empty), ("body", &body)].map(|(name, flver)| SkinnedMeshInput {
@@ -2179,9 +2254,14 @@ mod tests {
         scene
             .set_actor(0, &renderer, &textures, Mat4::IDENTITY, &parts, &[])
             .unwrap();
+        scene.set_actor_display_masks(0, &[0, 1 << 63]);
         let uploaded = &scene.actors[&0].parts;
         assert_eq!(uploaded.len(), 1);
         assert_eq!(uploaded[0].palette_index, 1);
+        assert_eq!(uploaded[0].display_mask, 1 << 63);
+        assert_eq!(uploaded[0].submeshes[0].display_group, 63);
+        scene.set_actor_display_masks(0, &[]);
+        assert_eq!(scene.actors[&0].parts[0].display_mask, u64::MAX);
     }
 
     #[test]
@@ -2209,7 +2289,7 @@ mod tests {
             assert!(std::ptr::eq(source.dds, &sources[path]));
         }
         assert!(index.resolve("am_1010_m.flv", "cloth".into()).is_none());
-        assert!(index.resolve("lg_1010_m.flv", "am_1010_d".into()).is_none());
+        assert!(index.resolve("lg_1010_m.flv", "am_1010_d".into()).is_some());
         let mut map = TextureIndex::new(&sources, false);
         for miss in ["candle", "candle_n", "candle_s", "cloth", "missing"] {
             assert!(map.resolve("prop", miss.into()).is_none());
@@ -2265,22 +2345,15 @@ mod tests {
     }
 
     #[test]
-    fn manchette_resolves_common_body_skin_only() {
-        let sources = HashMap::from([
-            ("bd_1001_m_1_d".into(), synthetic_bc1_dds_4x4()),
-            ("bd_1100_m_1_d".into(), synthetic_bc1_dds_4x4()),
-        ]);
+    fn bespoke_resolves_unscoped_diffuses() {
+        let stems = ["bd_custom_1_d", "fc_custom_d", "hr_custom_d", "wp_custom_d"];
+        let mut sources = HashMap::from(stems.map(|s| (s.into(), synthetic_bc1_dds_4x4())));
+        sources.insert("bd_custom_d.variant".into(), synthetic_bc1_dds_4x4());
         let mut index = TextureIndex::new(&sources, true);
-        assert!(
-            index
-                .resolve("AM_1100_M.flv", "bd_1001_m_1_d".into())
-                .is_some()
-        );
-        assert!(
-            index
-                .resolve("AM_1100_M.flv", "bd_1100_m_1_d".into())
-                .is_none()
-        );
+        assert!(index.resolve("c9999.flv", "BD_CUSTOM_D".into()).is_some());
+        for stem in stems {
+            assert!(index.resolve("c9999.flv", stem.into()).is_some());
+        }
     }
 
     #[test]
@@ -2322,7 +2395,7 @@ mod tests {
                 sources.insert("terrain/ring.02_d".into(), synthetic_bc1_dds_4x4());
             }
             let mut cache = HashMap::new();
-            let mut gpu = vec![create_fallback_white_texture(&renderer)];
+            let mut gpu = fallback_textures(&renderer);
             let subs = upload_flver_submeshes(
                 &renderer,
                 &pipeline,
@@ -2362,12 +2435,15 @@ mod tests {
     #[test]
     fn cloud_blending_overrides_cutout_but_preserves_foliage() {
         for (file, mode) in [
+            ("Human[Hair][Ibl][decal].mtd", AlphaMode::Cutout),
+            ("C[Ibl][DSB]_Add.mtd", AlphaMode::Blend),
             ("Sky_Cloud_Alp.mtd", AlphaMode::Blend),
             ("Translucent.mtd", AlphaMode::Blend),
             ("Grass_Alp_1bit.mtd", AlphaMode::Cutout),
             ("Terrain_Blend.mtd", AlphaMode::Opaque),
         ] {
             let mat = FlverMaterial {
+                display_mask: None,
                 name: String::new(),
                 mtd_path: file.into(),
                 flags: 0,
