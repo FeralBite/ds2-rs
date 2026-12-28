@@ -51,6 +51,7 @@ pub struct MorphemeRuntime {
     pub attack_entry: Option<(u16, u16)>,
     pins: Arc<BTreeMap<String, u16>>,
     attack_machines: Arc<[u16]>,
+    startup_root: Option<u16>,
 }
 fn number(v: Value) -> Option<f64> {
     Some(match v {
@@ -68,6 +69,10 @@ enum Branch {
 }
 impl MorphemeRuntime {
     pub fn new(network: MorphemeNetwork) -> Self {
+        Self::from_shared(Arc::new(network))
+    }
+
+    pub fn from_shared(network: Arc<MorphemeNetwork>) -> Self {
         let controls = network
             .nodes
             .iter()
@@ -99,9 +104,10 @@ impl MorphemeRuntime {
             .collect();
         Self {
             attack_entry: None,
+            startup_root: None,
             pins: Arc::new(pins),
             attack_machines,
-            network: Arc::new(network),
+            network,
             controls,
             messages: BTreeSet::new(),
             states: BTreeMap::new(),
@@ -110,6 +116,67 @@ impl MorphemeRuntime {
             outgoing: None,
         }
     }
+    /// Resolve nested startup dispatchers without advancing animation time.
+    pub fn enter_startup(&mut self, startup: u8) -> Option<&Playback> {
+        for value in [startup, 0] {
+            self.startup_root = None;
+            self.states.clear();
+            self.timers.clear();
+            self.messages.clear();
+            self.playback = None;
+            self.outgoing = None;
+            for name in ["StartupType", "StartUpCategory"] {
+                if let Some(pin) = self.pin(name) {
+                    self.set(pin, Value::Int(value.into()));
+                }
+            }
+            if value != 0
+                && self.pin("StartUpCategory").is_some()
+                && let Some((&id, _)) = self
+                    .network
+                    .messages
+                    .iter()
+                    .find(|(_, name)| name.as_str() == "StartUp")
+            {
+                self.request(id);
+                // A layered humanoid graph can put the startup receiver on a
+                // parallel branch, outside the default action traversal.
+                let mut path = Vec::new();
+                if let Some(selection) =
+                    self.trace_selection(self.network.root, Branch::Action, &mut path)
+                {
+                    path = selection.path;
+                }
+                let receiver = self.network.nodes.iter().find_map(|node| {
+                    let Kind::Machine(m) = &node.kind else {
+                        return None;
+                    };
+                    self.next(m, m.initial, &[], Some(id)).map(|_| node.id)
+                });
+                self.startup_root = receiver.filter(|n| !path.contains(n));
+            }
+            for _ in 0..4 {
+                self.step(self.network.root, 0., 1., &[]);
+            }
+            if self.playback.is_some() || value == 0 {
+                break;
+            }
+        }
+        self.playback.as_ref()
+    }
+
+    /// A layered graph can leave the action branch on a reference pose.
+    /// Use the rig's resolved locomotion idle in that case.
+    pub fn enter_idle_clip(&mut self, clip: u32) -> Option<&Playback> {
+        let leaf = self
+            .network
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind,Kind::Leaf{clip:id,looping:true,..} if id==clip))?;
+        self.startup_root = Some(leaf.id);
+        self.step(self.network.root, 0., 1., &[])
+    }
+
     pub fn pin(&self, name: &str) -> Option<u16> {
         self.pins.get(name).copied()
     }
@@ -158,8 +225,15 @@ impl MorphemeRuntime {
     fn node(&self, id: u16) -> Option<&NodeDef> {
         self.network.nodes.get(id as usize)
     }
-    fn select(&self, mut id: u16, branch: Branch) -> Option<Selection> {
-        let mut path = Vec::new();
+    fn select(&self, id: u16, branch: Branch) -> Option<Selection> {
+        self.trace_selection(id, branch, &mut Vec::new())
+    }
+    fn trace_selection(
+        &self,
+        mut id: u16,
+        branch: Branch,
+        path: &mut Vec<u16>,
+    ) -> Option<Selection> {
         while path.len() < 64 && !path.contains(&id) {
             let n = self.node(id)?;
             path.push(id);
@@ -170,7 +244,7 @@ impl MorphemeRuntime {
                     looping,
                 } if seconds.is_finite() && *seconds > 0. => {
                     return Some(Selection {
-                        path,
+                        path: std::mem::take(path),
                         clip: *clip,
                         seconds: *seconds,
                         looping: *looping,
@@ -204,7 +278,10 @@ impl MorphemeRuntime {
                 }
                 Kind::Blend(_) | Kind::Filter(_) => *n.children.first()?,
                 Kind::Opaque(_)
-                    if matches!(n.type_id, 109 | 121 | 125 | 134 | 135 | 138 | 153 | 500) =>
+                    if matches!(
+                        n.type_id,
+                        109 | 114 | 121 | 125 | 129 | 134 | 135 | 138 | 153 | 500
+                    ) =>
                 {
                     *n.children.first()?
                 }
@@ -283,6 +360,11 @@ impl MorphemeRuntime {
     /// Step a machine in exit priority order. Event IDs are supplied by the
     /// caller for the current frame only, including TimeAct handoff windows.
     pub fn step(&mut self, root: u16, dt: f32, speed: f32, events: &[u32]) -> Option<&Playback> {
+        let root = if root == self.network.root {
+            self.startup_root.unwrap_or(root)
+        } else {
+            root
+        };
         if !dt.is_finite() || !speed.is_finite() || dt < 0. || speed < 0. {
             return None;
         }
@@ -307,8 +389,12 @@ impl MorphemeRuntime {
                 *time = time.min(old.seconds)
             }
         }
-        let route = self.select(root, Branch::Action);
-        let machines = route.map_or_else(|| vec![root], |s| s.path);
+        // Startup dispatchers can initially end at a reference pose. Keep
+        // the enclosing machines eligible even before a clip is selected.
+        let mut machines = Vec::new();
+        if let Some(selection) = self.trace_selection(root, Branch::Action, &mut machines) {
+            machines = selection.path;
+        }
         for id in machines {
             let Some(NodeDef {
                 kind: Kind::Machine(m),
@@ -834,6 +920,34 @@ mod tests {
             contacts: Default::default(),
             clips: Default::default(),
         })
+    }
+    #[test]
+    fn startup_message_reaches_parallel_machine_and_advances() {
+        let mut net = (*synthetic().network).clone();
+        net.root = 1;
+        net.nodes[10].name = "ControlParameters|StartUpCategory".into();
+        net.messages.insert(9, "StartUp".into());
+        let mut runtime = MorphemeRuntime::new(net);
+        let root = runtime.network.root;
+        let pose = runtime.enter_startup(3).unwrap();
+        assert_eq!(pose.selection.clip, 2);
+        assert_eq!(pose.elapsed, 0.);
+        assert_eq!(runtime.step(root, 0.125, 1., &[]).unwrap().elapsed, 0.125);
+        assert_eq!(runtime.enter_startup(0).unwrap().selection.clip, 0);
+    }
+
+    #[test]
+    fn unmapped_startup_resets_to_idle() {
+        let mut net = (*synthetic().network).clone();
+        net.nodes[10].name = "ControlParameters|StartupType".into();
+        net.nodes[0].kind = Kind::Switch(vec![0., 250.]);
+        net.nodes[0].children = vec![1, 2];
+        net.nodes[2].children.clear();
+        let mut runtime = MorphemeRuntime::new(net);
+        let idle = runtime.enter_startup(250).unwrap();
+        assert_eq!(idle.selection.clip, 0);
+        assert_eq!(idle.elapsed, 0.);
+        assert!(matches!(runtime.control(28), Some(Value::Int(0))));
     }
     #[test]
     fn empty_hands_dispatch_attacks_and_parry_on_the_authored_clock() {

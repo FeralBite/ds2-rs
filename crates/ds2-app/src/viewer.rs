@@ -193,7 +193,25 @@ pub fn run_with_vfs(
     Ok(())
 }
 
+pub const NPC_ACTOR_ID_BASE: usize = 10_000;
+
+/// Inspect combat registrations without opening a window.
+pub fn combat_actor_ids(scene: &LoadedMapScene, world: &mut CollisionWorld) -> Vec<usize> {
+    Encounter::spawn(scene, world)
+        .enemies
+        .iter()
+        .map(|e| e.id)
+        .collect()
+}
+
+struct NpcActorInstance {
+    actor_id: usize,
+    world: Mat4,
+    runtime: Option<ds2_core::morpheme_runtime::MorphemeRuntime>,
+}
+
 struct ViewerApp<'a> {
+    npcs: Vec<NpcActorInstance>,
     ez: Option<EzStateRuntime<'a>>,
     bag: ItemBag,
     ez_input: EzInput,
@@ -258,6 +276,16 @@ impl ViewerApp<'_> {
     }
     fn with_gamepad(scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
         let mut collision_world = scene.build_collision_world();
+        let npcs = scene
+            .friendly_npcs
+            .iter()
+            .enumerate()
+            .map(|(index, npc)| NpcActorInstance {
+                actor_id: NPC_ACTOR_ID_BASE + index,
+                world: npc.spec.world_matrix(&collision_world),
+                runtime: npc.startup(),
+            })
+            .collect();
         let mut encounter = Encounter::spawn(&scene, &mut collision_world);
         let equip_load = scene
             .player_assets
@@ -274,6 +302,7 @@ impl ViewerApp<'_> {
         }
 
         Self {
+            npcs,
             ez: None,
             bag: Default::default(),
             ez_input: Default::default(),
@@ -1216,6 +1245,7 @@ impl ViewerApp<'_> {
                 self.player.stamina_delay_frames = 0;
             }
         }
+        self.sync_and_step_npcs(FIXED_DT_60HZ);
         let ez_menu = ez_menu_before || self.ez_captures_menu();
         if !ez_menu_before && ez_menu {
             self.reset_gameplay_input();
@@ -1408,6 +1438,63 @@ impl ViewerApp<'_> {
                 self.scene.navmesh.as_ref(),
                 sweeps,
             );
+        }
+    }
+
+    fn sync_and_step_npcs(&mut self, dt: f32) {
+        let (Some(renderer), Some(gpu)) = (&self.renderer, &mut self.gpu_scene) else {
+            return;
+        };
+        for (actor, npc) in self.npcs.iter_mut().zip(&self.scene.friendly_npcs) {
+            let id = actor.actor_id;
+            let active = self.ez.as_ref().map_or(npc.default_enabled, |ez| {
+                ez.is_generator_enabled(npc.spec.generator_id)
+            });
+            if !active {
+                if gpu.remove_actor(id) {
+                    actor.runtime = npc.startup();
+                }
+                continue;
+            }
+            let pose = npc.visual.step(actor.runtime.as_mut(), actor.world, dt);
+            // The scene owns upload state, including after surface recreation.
+            if gpu.has_actor(id) {
+                let palettes: Vec<_> = pose.palettes.iter().map(Vec::as_slice).collect();
+                gpu.update_actor(id, renderer, actor.world, &palettes, &pose.attached);
+            } else {
+                let parts: Vec<_> = npc
+                    .visual
+                    .parts
+                    .iter()
+                    .zip(&pose.palettes)
+                    .map(|(part, skin_matrices)| SkinnedMeshInput {
+                        name: &part.name,
+                        flver: &part.mesh,
+                        skin_matrices,
+                    })
+                    .collect();
+                let items: Vec<_> = npc
+                    .visual
+                    .items
+                    .iter()
+                    .zip(&pose.attached)
+                    .map(|(item, &world_matrix)| AttachedItemInput {
+                        name: &item.part.name,
+                        flver: &item.part.mesh,
+                        world_matrix,
+                    })
+                    .collect();
+                if let Err(error) = gpu.set_actor(
+                    id,
+                    renderer,
+                    &npc.visual.textures(),
+                    actor.world,
+                    &parts,
+                    &items,
+                ) {
+                    warn!(%error,id,"failed to upload friendly NPC");
+                }
+            }
         }
     }
 
@@ -2083,4 +2170,34 @@ fn ezstate_captures_keyboard_and_mapped_pad_buttons() {
     app.tick(Vec2::ZERO);
     assert!(!app.ez_captures_menu());
     assert!(!app.menu.captures());
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and DS2_REGULATION_AES_KEY"]
+fn retail_friendly_gpu_lifecycle() {
+    let vfs = VirtualFileSystem::from_env(None).unwrap();
+    let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID).unwrap();
+    let mut app = ViewerApp::with_gamepad(scene, false, None);
+    let renderer = Renderer::new_headless(true).unwrap();
+    app.gpu_scene = Some(
+        GpuScene::upload(
+            &renderer,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &Default::default(),
+            &[],
+        )
+        .unwrap(),
+    );
+    app.renderer = Some(renderer);
+    assert!(!app.npcs.is_empty());
+    let combat_count = app.encounter.enemies.len();
+    for active in [true, true, false, true] {
+        for npc in &mut app.scene.friendly_npcs {
+            npc.default_enabled = active;
+        }
+        app.sync_and_step_npcs(FIXED_DT_60HZ);
+        let gpu = app.gpu_scene.as_ref().unwrap();
+        assert!(app.npcs.iter().all(|a| gpu.has_actor(a.actor_id) == active));
+        assert_eq!(app.encounter.enemies.len(), combat_count);
+    }
 }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap as Map, BTreeSet, VecDeque};
 mod bindings;
 mod data;
 pub use bindings::{EsdBindingRegistry, Host};
-pub use data::{GuideRoles, MapScripts};
+pub use data::{GeneratorLocation, GuideRoles, MapScripts};
 #[cfg(test)]
 mod tests;
 
@@ -249,6 +249,10 @@ impl<'a> EzStateRuntime<'a> {
     pub fn active_spawn(&self) -> Option<Vec3> {
         self.data.bonfires.get(&self.world.bonfire.active?).copied()
     }
+    pub fn is_generator_enabled(&self, id: u32) -> bool {
+        self.data.enabled(id, &self.world)
+    }
+
     pub fn step(&mut self, dt: f32, player: Vec3, input: Input) {
         self.process_input(player, input);
         self.run_scripts(dt);

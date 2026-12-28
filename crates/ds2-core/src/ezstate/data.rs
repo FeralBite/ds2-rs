@@ -32,6 +32,21 @@ impl Default for GuideRoles {
     }
 }
 pub(super) const LEAVE: i32 = 8;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeneratorLocation {
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+    pub inherit_instance_id: u32,
+}
+
+type Gate = ([u8; 4], [u32; 3]);
+fn gate(r: &[u8]) -> Gate {
+    (
+        [r[0], r[1], r[2], r[3]],
+        [word(r, 4), word(r, 8), word(r, 12)],
+    )
+}
+
 #[derive(Default)]
 pub struct MapScripts {
     pub event: Option<EsdFile>,
@@ -57,7 +72,9 @@ pub struct MapScripts {
     pub(super) answers: Vec<Choice>,
     pub(super) fire_menu: Vec<Choice>,
     pub(super) regions: Map<u32, (Vec3, Vec3, f32)>,
-    gates: Map<u32, ([u8; 4], [u32; 3])>,
+    pub locations: Map<u32, GeneratorLocation>,
+    gates: Map<u32, Gate>,
+    stop_gates: Map<u32, Gate>,
 }
 impl MapScripts {
     pub(super) fn origin(&self, event: Event) -> Option<&Vec3> {
@@ -239,18 +256,7 @@ impl MapScripts {
                     scripts.messages.insert(id, (l, r[13] != 0));
                 }
             }
-            scripts.generators = rows(&param("generatorlocation")?, 12)
-                .map(|(id, r)| (id, position(r)))
-                .collect();
-            for (id, r) in rows(&param("generatorparam")?, 28) {
-                scripts.gates.insert(
-                    id,
-                    (
-                        [r[12], r[13], r[14], r[15]],
-                        [word(r, 16), word(r, 20), word(r, 24)],
-                    ),
-                );
-            }
+            scripts.read_generators(&param("generatorlocation")?, &param("generatorparam")?);
         }
         if let Ok(loc) = param("eventlocation") {
             for (id, r) in rows(&loc, 40) {
@@ -266,22 +272,7 @@ impl MapScripts {
                 }
             }
         }
-        for (id, r) in rows(&param("eventparam")?, 13) {
-            let owner = word(r, 4);
-            let talk = r[10] == 1;
-            let fire = (r[11] == 4).then(|| u32::from(u16::from_le_bytes([r[8], r[9]])));
-            if r[10] > 1 || (talk && !scripts.generators.contains_key(&owner)) {
-                continue;
-            }
-            scripts.events.push(Event {
-                id,
-                owner,
-                group: word(r, 0),
-                talk,
-                fire,
-                external: r[11] == 3,
-            });
-        }
+        scripts.read_events(&param("eventparam")?);
         for obj in msb.objects {
             if !scripts.objects.contains_key(&obj.instance_id) {
                 continue;
@@ -302,10 +293,81 @@ impl MapScripts {
             self.event.as_ref()
         }
     }
-    pub(super) fn enabled(&self, id: u32, w: &EzStateWorld) -> bool {
-        let Some((types, args)) = self.gates.get(&id) else {
-            return true;
-        };
+    /// Placement discovery also works without localized text or executable ESDs.
+    pub fn from_generator_tables(
+        locations: &ParamFile,
+        generators: &ParamFile,
+        events: &ParamFile,
+    ) -> Self {
+        let mut scripts = Self::default();
+        scripts.read_generators(locations, generators);
+        scripts.read_events(events);
+        scripts
+    }
+
+    fn read_generators(&mut self, locations: &ParamFile, generators: &ParamFile) {
+        for (id, r) in rows(locations, 12) {
+            let position = position(r);
+            self.generators.insert(id, position);
+            self.locations.insert(
+                id,
+                GeneratorLocation {
+                    position,
+                    rotation_deg: Vec3::ZERO,
+                    inherit_instance_id: 0,
+                },
+            );
+        }
+        for (id, r) in rows(locations, 32) {
+            if let Some(loc) = self.locations.get_mut(&id) {
+                loc.rotation_deg = position(&r[12..]);
+                loc.inherit_instance_id = word(r, 28);
+            }
+        }
+        self.gates = rows(generators, 28)
+            .map(|(id, r)| (id, gate(&r[12..])))
+            .collect();
+        self.stop_gates = rows(generators, 44)
+            .filter(|(_, r)| r[29..32] != [0; 3])
+            .map(|(id, r)| (id, gate(&r[28..])))
+            .collect();
+    }
+
+    fn read_events(&mut self, events: &ParamFile) {
+        for (id, r) in rows(events, 13) {
+            let owner = word(r, 4);
+            let talk = r[10] == 1;
+            let fire = (r[11] == 4).then(|| u32::from(u16::from_le_bytes([r[8], r[9]])));
+            if r[10] > 1 || (talk && !self.generators.contains_key(&owner)) {
+                continue;
+            }
+            self.events.push(Event {
+                id,
+                owner,
+                group: word(r, 0),
+                talk,
+                fire,
+                external: r[11] == 3,
+            });
+        }
+    }
+
+    pub fn talk_generators(&self) -> BTreeSet<u32> {
+        self.events
+            .iter()
+            .filter(|e| e.talk)
+            .map(|e| e.owner)
+            .collect()
+    }
+
+    pub fn enabled(&self, id: u32, w: &EzStateWorld) -> bool {
+        self.gates.get(&id).is_none_or(|g| Self::eval_gate(g, w))
+            && !self
+                .stop_gates
+                .get(&id)
+                .is_some_and(|g| Self::eval_gate(g, w))
+    }
+    fn eval_gate((types, args): &Gate, w: &EzStateWorld) -> bool {
         let [a, b, c] = [0, 1, 2].map(|i| match types[i + 1] {
             1 => true,
             7 => w.flags.read(args[i]) != 0,

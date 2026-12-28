@@ -3,7 +3,9 @@
 
 mod enemy;
 mod gear;
+pub mod npc;
 pub use enemy::EnemyAssets;
+use std::sync::Arc;
 mod rig_debug;
 mod skinning;
 use skinning::PartSkin;
@@ -108,13 +110,13 @@ pub struct LoadedMapScene {
     pub object_collision_parts_loaded: usize,
     pub player_assets: Option<LoadedPlayerAssets>,
     pub navmesh: Option<ds2_core::navmesh::NavMesh>,
+    pub friendly_npcs: Vec<npc::LoadedFriendlyNpc>,
     pub enemy_assets: Option<EnemyAssets>,
 }
 
 fn ensure_skin_diffuse(textures: &mut HashMap<String, DdsImage>) {
-    textures
-        .entry("bd_1001_m_1_d".into())
-        .or_insert_with(|| DdsImage {
+    for stem in ["bd_1001_m_1_d", "bd_1001_f_1_d"] {
+        textures.entry(stem.into()).or_insert_with(|| DdsImage {
             width: 1,
             height: 1,
             array_layers: 1,
@@ -126,6 +128,7 @@ fn ensure_skin_diffuse(textures: &mut HashMap<String, DdsImage>) {
                 data: vec![195, 146, 117, 255],
             }],
         });
+    }
 }
 
 impl LoadedMapScene {
@@ -199,8 +202,8 @@ pub struct LoadedPlayerAssets {
     pub(crate) graph_arms: [Option<GraphPose>; 2],
     pub timelines: ds2_core::timeact::Timelines,
     pub(crate) kit: gear::Kit,
-    pub skeleton: Flver2,
-    pub rig: Option<MorphemeRig>,
+    pub skeleton: Arc<Flver2>,
+    pub rig: Option<Arc<MorphemeRig>>,
     pub anim_to_rig: Option<Vec<u16>>,
     pub parts: Vec<(String, Flver2)>,
     pub loaded_part_ids: Vec<(String, u32)>,
@@ -209,8 +212,8 @@ pub struct LoadedPlayerAssets {
     pub shield_grip: Mat4,
     pub right_weapon: Option<(String, Flver2)>,
     pub textures: HashMap<String, DdsImage>,
-    pub clips: HashMap<String, NsaAnimationClip>,
-    pub clips_by_id: HashMap<i32, String>,
+    pub clips: Arc<HashMap<String, NsaAnimationClip>>,
+    pub clips_by_id: Arc<HashMap<i32, String>>,
     pub resolved_clips: ResolvedPlayerClips,
     pub bind_pose: Vec<Mat4>,
     pub inverse_bind: Vec<Mat4>,
@@ -931,8 +934,8 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         timelines,
         skeleton_slots,
         part_skins,
-        skeleton,
-        rig,
+        skeleton: Arc::new(skeleton),
+        rig: rig.map(Arc::new),
         anim_to_rig,
         parts,
         loaded_part_ids,
@@ -942,8 +945,8 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         shield: None,
         right_weapon: None,
         textures,
-        clips,
-        clips_by_id,
+        clips: Arc::new(clips),
+        clips_by_id: Arc::new(clips_by_id),
         resolved_clips: ResolvedPlayerClips::default(),
         inverse_bind: bind_pose.iter().map(Mat4::inverse).collect(),
         bind_pose,
@@ -1330,7 +1333,12 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
     })()
     .map_err(|error| warn!(%error,"navigation unavailable"))
     .ok();
+    let friendly_npcs = npc::load(vfs, map_id, player_assets.as_ref()).unwrap_or_else(|error| {
+        warn!(%error,"friendly NPC models unavailable");
+        Vec::new()
+    });
     Ok(LoadedMapScene {
+        friendly_npcs,
         navmesh,
         map_id: map_id.to_owned(),
         models,
