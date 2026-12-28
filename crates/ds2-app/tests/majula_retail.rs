@@ -139,3 +139,100 @@ fn loads_majula_collision_and_player_character_with_weapon_from_retail() {
         "expected evaluated right-hand weapon socket transform"
     );
 }
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and DS2_REGULATION_AES_KEY"]
+fn verify_retail_majula_friendly_npc_models() {
+    use ds2_app::{
+        map_loader::npc::NpcVisualSpec,
+        viewer::{NPC_ACTOR_ID_BASE, combat_actor_ids},
+    };
+    use ds2_core::ezstate::{EzStateRuntime, MapScripts};
+    use std::collections::HashSet;
+    let dir = resolve_game_dir(std::env::var_os(DS2_GAME_DIR_ENV)).unwrap();
+    let (vfs, _mods) = mount_vfs_with_mods(&dir).unwrap();
+    let scene = load_map_scene(&vfs, DEFAULT_MAP_ID).unwrap();
+    let scripts = MapScripts::load(DEFAULT_MAP_ID, "english", |path| {
+        vfs.read_decompressed(&ds2_vfs::VfsPath::parse(path).ok()?)
+            .ok()
+    })
+    .unwrap();
+    let mut ez = EzStateRuntime::new(&scripts);
+    let dt = 1. / 60.;
+    for _ in 0..4 {
+        ez.step(dt, Vec3::ZERO, Default::default());
+    }
+    let mut collision = scene.build_collision_world();
+    let mut active = 0;
+    let mut genders = HashSet::new();
+    let mut humans = HashSet::new();
+    let mut bespoke = std::collections::HashMap::new();
+    assert_eq!(scene.friendly_npcs.len(), 24);
+    for npc in &scene.friendly_npcs {
+        let spec = &npc.spec;
+        let world = spec.world_matrix(&collision);
+        let pos = world.w_axis.truncate();
+        if ez.is_generator_enabled(spec.generator_id) {
+            active += 1;
+            let anchor = scripts.generators[&spec.generator_id];
+            assert_eq!((pos.x, pos.z), (anchor.x, anchor.z));
+            assert!((pos.y - anchor.y).abs() <= 0.35);
+        }
+        let mut runtime = npc.startup().expect("missing animation network");
+        assert!(
+            runtime.playback.is_some(),
+            "startup failed for {:?}",
+            spec.visual
+        );
+        let pose = npc.visual.step(Some(&mut runtime), world, dt);
+        assert!(pose.animated, "missing motion for {:?}", spec.visual);
+        let next = npc.visual.step(Some(&mut runtime), world, dt);
+        assert!(next.animated && runtime.playback.as_ref().unwrap().elapsed > 0.);
+        assert!(!npc.visual.parts.is_empty());
+        assert_eq!(pose.palettes.len(), npc.visual.parts.len());
+        assert_eq!(pose.attached.len(), npc.visual.items.len());
+        assert!(pose.attached.iter().all(|m| m.is_finite()));
+        for (part, palette) in npc.visual.parts.iter().zip(pose.palettes) {
+            assert!(!part.name.ends_with("_s.flv"));
+            assert!(part.mesh.meshes.iter().any(|m| !m.vertices.is_empty()));
+            assert!(!palette.is_empty() && palette.iter().all(|m| m.is_finite()));
+        }
+        match spec.visual {
+            NpcVisualSpec::BespokeRig { model_id, .. } => {
+                if let Some(previous) = bespoke.insert(model_id, &npc.visual) {
+                    assert!(std::sync::Arc::ptr_eq(previous, &npc.visual));
+                }
+            }
+            NpcVisualSpec::HumanoidParts {
+                gender,
+                face_type,
+                npc_status_id,
+                hide_face,
+                ..
+            } => {
+                genders.insert(gender);
+                humans.insert(npc_status_id);
+                if !hide_face {
+                    let prefix = match face_type {
+                        0 => "fc_",
+                        1 => "fg_",
+                        2 => continue,
+                        _ => panic!("unexpected face type"),
+                    };
+                    assert!(
+                        npc.visual.parts.iter().any(|p| p.name.starts_with(prefix)),
+                        "missing {prefix} face"
+                    );
+                }
+            }
+        }
+    }
+    assert!(active > 0);
+    assert!(humans.len() >= 4 && genders.contains(&0) && genders.contains(&1));
+    assert!(bespoke.len() >= 8);
+    assert!(
+        combat_actor_ids(&scene, &mut collision)
+            .iter()
+            .all(|&id| id < NPC_ACTOR_ID_BASE)
+    );
+}

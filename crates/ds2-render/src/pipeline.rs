@@ -1008,6 +1008,14 @@ impl GpuScene {
         })
     }
 
+    pub fn has_actor(&self, id: usize) -> bool {
+        self.actors.contains_key(&id)
+    }
+
+    pub fn remove_actor(&mut self, id: usize) -> bool {
+        self.actors.remove(&id).is_some()
+    }
+
     /// Uploads a skinned character (multiple armor/body parts) and rigidly attached items
     /// (weapons/shields) to render alongside static map geometry.
     pub fn set_actor(
@@ -1868,6 +1876,9 @@ impl MaterialKey {
 fn armor_part(path: &str) -> Option<&'static str> {
     path.rsplit(['/', '\\']).find_map(|segment| {
         let prefix = segment.split(['_', '.']).next()?;
+        if prefix.eq_ignore_ascii_case("fc") {
+            return Some("fg");
+        }
         ["hd", "bd", "am", "lg", "fg"]
             .into_iter()
             .find(|p| prefix.eq_ignore_ascii_case(p))
@@ -1946,7 +1957,7 @@ impl<'a> TextureIndex<'a> {
 
     fn resolve(&mut self, label: &str, stem: String) -> Option<&mut TextureSource<'a>> {
         // This Common texture is shared across armor scopes, including AM hands.
-        let part = if self.player && stem == "bd_1001_m_1_d" {
+        let part = if self.player && matches!(stem.as_str(), "bd_1001_m_1_d" | "bd_1001_f_1_d") {
             Some("bd")
         } else if self.player {
             armor_part(label)

@@ -4,7 +4,7 @@ use ds2_core::morpheme_runtime::{ActionDispatchResolver, ActionKind, ExtraMotion
 use ds2_core::{defense::ShieldSpec, equipment::*};
 use ds2_formats::{ParamFile, RegulationKeyConfig, unwrap_regulation_ctr};
 
-const UNARMED: u32 = 3_400_000;
+pub(super) const UNARMED: u32 = 3_400_000;
 
 type Mesh = (String, Flver2);
 #[derive(Clone, Debug)]
@@ -22,7 +22,7 @@ pub(crate) struct Kit {
     dynamic_textures: HashMap<String, Vec<u32>>,
 }
 
-fn row(file: &ParamFile, id: u32, size: usize) -> Result<&[u8]> {
+pub(super) fn row(file: &ParamFile, id: u32, size: usize) -> Result<&[u8]> {
     Ok(file.table().row_bytes(file.as_bytes(), id, size)?)
 }
 fn number(bytes: &[u8], offset: usize) -> Result<f32> {
@@ -41,15 +41,34 @@ fn number(bytes: &[u8], offset: usize) -> Result<f32> {
 
 /// Prefer the player variant, but some armor records only ship the other cut.
 fn part_path(vfs: &VirtualFileSystem, dir: &str, prefix: &str, model: u32, armor: bool) -> String {
-    let path = |variant| format!("model/parts/{dir}/{prefix}_{model:04}_{variant}.bnd");
-    let male = path('m');
-    if armor && vfs.resolve_layer(&male).is_err() {
-        let female = path('f');
-        if vfs.resolve_layer(&female).is_ok() {
-            return female;
-        }
+    if armor && let Some(path) = part_path_for_gender(vfs, dir, prefix, model, 'm') {
+        return path;
     }
-    male
+    format!("model/parts/{dir}/{prefix}_{model:04}_m.bnd")
+}
+
+pub(super) fn part_path_for_gender(
+    vfs: &VirtualFileSystem,
+    dir: &str,
+    prefix: &str,
+    model: u32,
+    preferred: char,
+) -> Option<String> {
+    [preferred, if preferred == 'm' { 'f' } else { 'm' }]
+        .into_iter()
+        .map(|g| format!("model/parts/{dir}/{prefix}_{model:04}_{g}.bnd"))
+        .find(|path| vfs.resolve_layer(path).is_ok())
+}
+
+pub(super) fn helmet_mask(mask: &[u8]) -> (bool, bool) {
+    let face = mask[63] != 0 || (mask[64] != 0 && mask[67] == 0 && mask[24] != 0);
+    (face, face || mask[64] != 0)
+}
+
+pub(super) fn item_grip(mesh: &Flver2) -> Mat4 {
+    mesh.socket_world_matrix(1, &mesh.compute_bind_pose_matrices())
+        .filter(|g| g.is_finite() && g.determinant().abs() > 1e-6)
+        .map_or(Mat4::IDENTITY, |g| g.inverse())
 }
 
 impl Kit {
@@ -210,10 +229,7 @@ impl Kit {
                 && let Ok(key) = d.req_u32("Equip Interfere ID")
                 && let Ok(mask) = row(&masks, key, 72)
             {
-                // Male interference bank. Coverings can suppress hair independently of the face.
-                piece.hide_face =
-                    mask[63] != 0 || (mask[64] != 0 && mask[67] == 0 && mask[24] != 0);
-                piece.hide_hair = piece.hide_face || mask[64] != 0;
+                (piece.hide_face, piece.hide_hair) = helmet_mask(mask);
             }
             piece
         };
@@ -880,12 +896,8 @@ impl LoadedPlayerAssets {
         self.shield = l.left[0]
             .filter(|_| !l.two_handed())
             .and_then(|w| self.kit.mesh(w));
-        let grip = |item: &Option<Mesh>| {
-            item.as_ref()
-                .and_then(|(_, m)| m.socket_world_matrix(1, &m.compute_bind_pose_matrices()))
-                .filter(|g| g.is_finite() && g.determinant().abs() > 1e-6)
-                .map_or(Mat4::IDENTITY, |g| g.inverse())
-        };
+        let grip =
+            |item: &Option<Mesh>| item.as_ref().map_or(Mat4::IDENTITY, |(_, m)| item_grip(m));
         self.weapon_grip = grip(&self.right_weapon);
         self.shield_grip = grip(&self.shield);
         // Only plates need the mirrored face convention. Preserve authored
