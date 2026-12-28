@@ -166,6 +166,7 @@ impl<'a> EsdMachine<'a> {
                 if i + 1 != list.len() {
                     return Err(EsdVmError::InvalidControl);
                 }
+                tick.host.on_control(c.bank, c.id);
                 return Ok((control, args));
             }
             tick.host.exec_command(c.bank, c.id, &args)?;
@@ -199,6 +200,8 @@ impl<'a> EsdMachine<'a> {
         loop {
             let from = self.active.location;
             let state = lookup(self.file, from)?;
+            tick.host
+                .state_context(from, self.active.elapsed, !self.active.entered);
             if !self.active.entered {
                 let (control, args) = self.commands(&state.entry_commands, &mut tick)?;
                 self.active.entered = true;
@@ -224,6 +227,7 @@ impl<'a> EsdMachine<'a> {
                     return Err(EsdVmError::InvalidTime);
                 }
                 self.active.elapsed = elapsed;
+                tick.host.state_context(from, elapsed, false);
                 self.ordinary(&state.while_commands, &mut tick)?;
                 advance = false;
             }

@@ -3,7 +3,8 @@
 mod encounter;
 mod inventory;
 use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
-use ds2_vfs::VirtualFileSystem;
+use ds2_core::ezstate::{EzStateRuntime, Input as EzInput, MapScripts};
+use ds2_vfs::{VfsPath, VirtualFileSystem};
 
 use ds2_core::equipment::GearChange;
 use encounter::Encounter;
@@ -177,7 +178,13 @@ pub fn run_with_vfs(
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let scripts = MapScripts::load(&scene.map_id, "english", |path| {
+        vfs.read_decompressed(&VfsPath::parse(path).ok()?).ok()
+    })
+    .map_err(|e| warn!(%e,"map EZState unavailable"))
+    .ok();
     let mut app = ViewerApp::new(scene, t_pose);
+    app.ez = scripts.as_ref().map(EzStateRuntime::new);
     app.vfs = vfs;
     event_loop.run_app(&mut app)?;
     if let Some(err) = app.fatal_error {
@@ -186,7 +193,9 @@ pub fn run_with_vfs(
     Ok(())
 }
 
-struct ViewerApp {
+struct ViewerApp<'a> {
+    ez: Option<EzStateRuntime<'a>>,
+    ez_input: EzInput,
     vfs: VirtualFileSystem,
     menu: EquipmentMenuState,
     suppress_pad: bool,
@@ -231,7 +240,7 @@ struct ViewerApp {
     fatal_error: Option<anyhow::Error>,
 }
 
-impl ViewerApp {
+impl ViewerApp<'_> {
     fn new(scene: LoadedMapScene, t_pose_enabled: bool) -> Self {
         let gilrs = match Gilrs::new() {
             Ok(g) => {
@@ -264,6 +273,8 @@ impl ViewerApp {
         }
 
         Self {
+            ez: None,
+            ez_input: Default::default(),
             vfs: VirtualFileSystem::new(),
             menu: Default::default(),
             suppress_pad: false,
@@ -427,11 +438,7 @@ impl ViewerApp {
         }
     }
 
-    fn menu_input(&mut self, input: MenuInput) {
-        let Some(a) = &mut self.scene.player_assets else {
-            return;
-        };
-        let next = self.menu.input(input, &a.kit.catalog, &a.kit.loadout);
+    fn reset_gameplay_input(&mut self) {
         self.input = Default::default();
         self.space_held = false;
         self.gamepad_east_held = false;
@@ -444,6 +451,14 @@ impl ViewerApp {
         self.queued = Default::default();
         self.player.reset_buttons();
         self.suppress_pad = true;
+    }
+
+    fn menu_input(&mut self, input: MenuInput) {
+        self.reset_gameplay_input();
+        let Some(a) = &mut self.scene.player_assets else {
+            return;
+        };
+        let next = self.menu.input(input, &a.kit.catalog, &a.kit.loadout);
         if let Some(next) = next {
             if !ds2_core::defense::free(self.player.state_machine.state()) {
                 println!("Gear locked during action");
@@ -458,9 +473,30 @@ impl ViewerApp {
             self.refresh_player_mesh();
         }
     }
+    fn ez_captures(&self) -> bool {
+        self.ez.as_ref().is_some_and(|ez| ez.world.captures()) || self.ez_input.confirm
+    }
+
     fn menu_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         use KeyCode::*;
         let open = self.menu.captures();
+        if !open && self.camera_mode == CameraMode::ThirdPerson && code != F4 {
+            let modal = self.ez_captures();
+            let confirm = matches!(code, KeyE | Enter | NumpadEnter);
+            if modal || (confirm && self.ez.as_ref().is_some_and(|ez| ez.world.prompt.is_some())) {
+                if pressed && !repeat {
+                    match code {
+                        Escape | Backspace => self.ez_input.cancel = true,
+                        ArrowUp | KeyW => self.ez_input.movement = -1,
+                        ArrowDown | KeyS => self.ez_input.movement = 1,
+                        _ if confirm => self.ez_input.confirm = true,
+                        _ => {}
+                    }
+                    self.reset_gameplay_input();
+                }
+                return true;
+            }
+        }
         if !open && !matches!(code, Tab | Escape) {
             return false;
         }
@@ -532,7 +568,7 @@ impl ViewerApp {
                     );
                 }
             }
-            if self.menu.captures() {
+            if self.menu.captures() || self.ez_captures() {
                 continue;
             }
 
@@ -557,7 +593,7 @@ impl ViewerApp {
             }
         }
 
-        if self.menu.captures() {
+        if self.menu.captures() || self.ez_captures() {
             return;
         }
         let Some(gilrs) = &self.gilrs else { return };
@@ -1070,6 +1106,9 @@ impl ViewerApp {
             self.player.max_stamina,
             self.player.equip_load,
         );
+        if let Some(pos) = self.ez.as_ref().and_then(EzStateRuntime::active_spawn) {
+            fresh.position += pos - fresh.foot_position();
+        }
         fresh.clip_frames = self.player.clip_frames;
         if let Some(a) = &self.scene.player_assets {
             self.encounter.equip(a, &mut fresh);
@@ -1108,6 +1147,24 @@ impl ViewerApp {
                 self.update_player_pose(Vec2::ZERO);
                 self.encounter.death_ticks += 1;
             }
+            return;
+        }
+        let modal = self.ez_captures();
+        if let Some(ez) = &mut self.ez {
+            ez.step(
+                FIXED_DT_60HZ,
+                self.player.foot_position(),
+                std::mem::take(&mut self.ez_input),
+            );
+            if ez.world.bonfire.refill_hp_stamina_estus {
+                self.encounter.player.hp = self.encounter.max_hp;
+                self.player.stamina = self.player.max_stamina;
+                self.player.exhausted = false;
+                self.player.stamina_delay_frames = 0;
+            }
+        }
+        if modal || self.ez_captures() {
+            self.queued = Default::default();
             return;
         }
         if let ActionState::StanceSwitch {
@@ -1454,6 +1511,11 @@ impl ViewerApp {
                 self.show_hud,
             );
         }
+        if let Some(ez) = &self.ez
+            && !self.menu.captures()
+        {
+            inventory::draw_ezstate(&mut hud, ez, self.show_hud);
+        }
         gpu_scene.set_hud(renderer, &hud);
         self.encounter.draw(gpu_scene, renderer, &cam_uniform);
         if let Err(err) = gpu_scene.render_surface_frame(renderer, &cam_uniform) {
@@ -1462,7 +1524,7 @@ impl ViewerApp {
     }
 }
 
-impl ApplicationHandler for ViewerApp {
+impl ApplicationHandler for ViewerApp<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -1570,7 +1632,7 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. }
-                if self.menu.captures() => {}
+                if self.menu.captures() || self.ez_captures() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
@@ -1898,4 +1960,26 @@ fn roll_sampling_switches_both_ways_and_plays_overload() {
         p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
         assert_eq!(action_sample(&clips, &p, roll).map(|v| v.0), expected);
     }
+}
+
+#[test]
+fn ezstate_captures_keyboard_and_mapped_pad_buttons() {
+    let data = MapScripts::default();
+    let mut ez = EzStateRuntime::new(&data);
+    ez.world.bonfire.resting = true;
+    let mut app = ViewerApp::with_gamepad(Default::default(), false, None);
+    app.camera_mode = CameraMode::ThirdPerson;
+    app.ez = Some(ez);
+    app.queued.attack_pressed = true;
+    app.queued.dodge_pressed = true;
+    assert!(app.menu_key(KeyCode::ArrowDown, true, false));
+    assert_eq!(app.ez_input.movement, 1);
+    assert!(app.menu_key(KeyCode::Enter, true, false));
+    assert!(app.ez_input.confirm);
+    assert!(!app.queued.attack_pressed && !app.queued.dodge_pressed);
+    app.tick(Vec2::ZERO);
+    assert!(app.menu_key(KeyCode::Backspace, true, false));
+    app.tick(Vec2::ZERO);
+    assert!(!app.ez_captures());
+    assert!(!app.menu.captures());
 }
