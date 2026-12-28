@@ -66,6 +66,9 @@ impl MsbMapPiecePart {
 /// Static `Object` placement from `PARTS_PARAM_ST` (`part_type == 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MsbObjectPart {
+    /// Join key into the map's MapObjectInstanceParam (object type data +0).
+    #[serde(default)]
+    pub instance_id: u32,
     pub name: String,
     pub type_index: u16,
     pub model_index: u32,
@@ -227,7 +230,16 @@ impl MsbFile {
                                 .get(model_index as usize)
                                 .map(|m| m.name.clone())
                                 .unwrap_or_default();
+                            cursor.seek(eo + 0x70, "MSB object type data pointer")?;
+                            let offset = cursor.read_u64_le("MSB object type data")? as usize;
+                            let instance_id = if offset == 0 {
+                                0
+                            } else {
+                                cursor.seek(eo.saturating_add(offset), "MSB object type data")?;
+                                cursor.read_u32_le("MSB object instance ID")?
+                            };
                             objects.push(MsbObjectPart {
+                                instance_id,
                                 name,
                                 type_index,
                                 model_index,
@@ -364,14 +376,19 @@ mod tests {
 
         // Part[1] (Object, should be skipped by map_pieces)
         let part1_off = buf.len();
-        buf.extend_from_slice(&52u64.to_le_bytes());
+        buf.extend_from_slice(&128u64.to_le_bytes());
         buf.extend_from_slice(&1u16.to_le_bytes()); // part_type = 1 (Object)
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
         for f in [0.0f32; 9] {
             buf.extend_from_slice(&f.to_le_bytes());
         }
+        buf.resize(part1_off + 0x70, 0);
+        buf.extend_from_slice(&160u64.to_le_bytes());
+        buf.resize(part1_off + 128, 0);
         push_utf16_le(&mut buf, "o00_0100_0000");
+        buf.resize(part1_off + 160, 0);
+        buf.extend_from_slice(&123456u32.to_le_bytes());
 
         // Patch section 1 header
         buf[sec1_off..sec1_off + 4].copy_from_slice(&5u32.to_le_bytes());
@@ -401,6 +418,7 @@ mod tests {
         assert!((transformed.x - 10.0).abs() < 1e-4);
         assert!((transformed.z - (-6.0)).abs() < 1e-4);
         assert_eq!(msb.objects.len(), 1);
+        assert_eq!(msb.objects[0].instance_id, 123456);
         assert_eq!(msb.objects[0].name, "o00_0100_0000");
     }
 }

@@ -828,3 +828,113 @@ fn retail_hud_and_picker_render_offscreen() {
         );
     }
 }
+
+pub(super) fn draw_ezstate(hud: &mut Hud, ez: &EzStateRuntime<'_>, debug: bool) {
+    let w = &ez.world;
+    let mut rows = vec![];
+    if let Some(d) = w
+        .dialogue
+        .as_ref()
+        .or_else(|| w.bonfire.resting.then_some(&w.bonfire.menu))
+    {
+        if let Some(line) = &d.message {
+            let mut row = String::new();
+            for word in line.text.split_whitespace() {
+                if row.chars().count() + word.chars().count() > 76 && !row.is_empty() {
+                    rows.push((std::mem::take(&mut row), PAPER));
+                }
+                if !row.is_empty() {
+                    row.push(' ');
+                }
+                row.push_str(word);
+            }
+            rows.push((row, PAPER));
+        }
+        for (index, c) in d.choices.iter().enumerate() {
+            rows.push((
+                c.label.text.clone(),
+                if index == d.selected { GOLD } else { PAPER },
+            ));
+        }
+    } else if let Some(prompt) = &w.prompt {
+        let label = &prompt.label.text;
+        rows.push((
+            label
+                .split_once(':')
+                .map_or(label.as_str(), |(_, s)| s)
+                .trim()
+                .to_owned(),
+            GOLD,
+        ));
+    }
+    if !rows.is_empty() {
+        let y = 0.84 - 0.038 * (rows.len().min(12) as f32);
+        hud.bar([0.105, y - 0.017, 0.79, 0.86 - y], 1., INK);
+        for (i, (row, color)) in rows.iter().take(12).enumerate() {
+            let px = 0.00165_f32.min(0.76 / (row.chars().count().max(1) as f32 * 6.));
+            hud.text(
+                [
+                    0.5 - 3. * px * row.chars().count() as f32,
+                    y + i as f32 * 0.038,
+                ],
+                [px, 0.00285],
+                row,
+                *color,
+            );
+        }
+    }
+    if debug {
+        let summary = &ez.debug;
+        let ids = summary
+            .focused
+            .iter()
+            .chain(summary.active.iter().map(|(_, at)| at))
+            .take(3)
+            .map(|at| format!("{}/{}", at.group, at.state))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let unknown = summary
+            .unhandled
+            .keys()
+            .skip((summary.ticks as usize / 180 % summary.unhandled.len().div_ceil(5).max(1)) * 5)
+            .take(5)
+            .map(|(b, id)| format!("{b}/{id}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (i, line) in [
+            format!(
+                "ESD {} files {} event {} talk  {ids}",
+                summary.scripts,
+                summary.active.len() - summary.active_talk,
+                summary.active_talk
+            ),
+            format!(
+                "Prompt {}  Lit {}  Fire {}  Rest {}  Faults {}",
+                w.prompt
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |p| p.label.id.to_string()),
+                summary.lit,
+                w.bonfire
+                    .active
+                    .map_or_else(|| "-".into(), |id| id.to_string()),
+                w.bonfire.resting,
+                summary.faults.len()
+            ),
+            format!(
+                "Stub {} hits {} IDs  {unknown}",
+                summary.unhandled_count(),
+                summary.unhandled.len()
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            hud.text(
+                [0.027, 0.20 + i as f32 * 0.025],
+                [0.00125, 0.00215],
+                line,
+                PAPER,
+            );
+        }
+    }
+}

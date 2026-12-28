@@ -67,6 +67,10 @@ pub enum EsdControl {
 }
 
 pub trait EsdHost {
+    /// State-local context, including immediate transitions within a single step.
+    fn state_context(&mut self, _at: EsdLocation, _elapsed: f32, _entering: bool) {}
+    /// Observe VM control flow separately from ordinary commands.
+    fn on_control(&mut self, _bank: i32, _id: i32) {}
     /// Query opcodes encode only a function ID. Supply its namespace here.
     fn function_bank(&self) -> i32;
     fn eval_function(&mut self, bank: i32, func_id: i32, args: &[EsdValue]) -> Result<EsdValue>;

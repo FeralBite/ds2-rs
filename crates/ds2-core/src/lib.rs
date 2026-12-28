@@ -7,6 +7,7 @@ pub mod combat;
 pub mod defense;
 pub mod equipment;
 pub mod esd_vm;
+pub mod ezstate;
 pub mod melee;
 pub mod morpheme_runtime;
 pub mod moveset;

@@ -1,0 +1,347 @@
+use super::*;
+use ds2_formats::{FmgTable, MsbFile, ParamFile, RegulationKeyConfig, unwrap_regulation_ctr};
+
+type LoadResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+fn word(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("validated PARAM row width"))
+}
+fn position(b: &[u8]) -> Vec3 {
+    Vec3::from_array([0, 4, 8].map(|i| f32::from_bits(word(b, i))))
+}
+fn rows(p: &ParamFile, size: usize) -> impl Iterator<Item = (u32, &[u8])> {
+    p.table()
+        .rows
+        .iter()
+        .filter_map(move |r| Some((r.id, p.table().row_bytes(p.as_bytes(), r.id, size).ok()?)))
+}
+fn label(t: &FmgTable, id: u32) -> Option<Label> {
+    Some(Label {
+        id,
+        text: t.lookup(id)?.to_owned(),
+    })
+}
+
+// Engine KeyGuideParam roles. These are replaceable PARAM slots, not FMG,
+// bonfire, map object, generator or event IDs.
+#[derive(Clone, Copy)]
+pub struct GuideRoles {
+    pub light: u32,
+    pub rest: u32,
+}
+impl Default for GuideRoles {
+    fn default() -> Self {
+        Self {
+            light: 900,
+            rest: 901,
+        }
+    }
+}
+pub(super) const LEAVE: i32 = 8;
+#[derive(Default)]
+pub struct MapScripts {
+    pub event: Option<EsdFile>,
+    pub talk: Option<EsdFile>,
+    pub bonfires: Map<u32, Vec3>,
+    pub generators: Map<u32, Vec3>,
+    pub objects: Map<u32, Vec3>,
+    pub roles: GuideRoles,
+    pub(super) events: Vec<Event>,
+    pub(super) object_guides: Map<u32, u32>,
+    pub(super) guides: Map<u32, (Label, f32, f32)>,
+    pub(super) flag_list: Map<u32, u32>,
+    pub(super) messages: Map<u32, (Label, bool)>,
+    pub(super) menus: Map<u32, Vec<Choice>>,
+    pub(super) windows: Map<u32, Label>,
+    pub(super) answers: Vec<Choice>,
+    pub(super) fire_menu: Vec<Choice>,
+    pub(super) regions: Map<u32, (Vec3, Vec3, f32)>,
+    gates: Map<u32, ([u8; 4], [u32; 3])>,
+}
+impl MapScripts {
+    /// Supply the same decompressed VFS reader used by the map loader.
+    pub fn load(
+        map: &str,
+        language: &str,
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> LoadResult<Self> {
+        let mut scripts = Self::default();
+        for (kind, out) in [("event", &mut scripts.event), ("talk", &mut scripts.talk)] {
+            if let Some(bytes) = read(&format!("ezstate/{kind}_{map}.esd")) {
+                *out = Some(EsdFile::parse(&bytes)?);
+            }
+        }
+        if scripts.event.is_none() && scripts.talk.is_none() {
+            return Err("no map ESD files".into());
+        }
+        let mut required = |path: &str| read(path).ok_or_else(|| format!("missing {path}"));
+        let msb = MsbFile::parse(&required(&format!("map/{map}/{map}.msb"))?)?;
+        let regulation = unwrap_regulation_ctr(
+            &required("enc_regulation.bnd.dcx")?,
+            &RegulationKeyConfig::from_env()?,
+        )?;
+        let mut text = |name: &str| -> LoadResult<_> {
+            Ok(FmgTable::parse(&required(&format!(
+                "menu/text/{language}/{name}.fmg"
+            ))?)?)
+        };
+        let guide = text("keyguide")?;
+        let windows = text("mapevent")?;
+        scripts.windows = windows
+            .iter()
+            .map(|(id, t)| {
+                (
+                    id,
+                    Label {
+                        id,
+                        text: t.to_owned(),
+                    },
+                )
+            })
+            .collect();
+        let common = text("common")?;
+        // The two-answer window uses the first pair in the second common
+        // section. Keep the FMG keys with the localized strings.
+        let mut common_sections = common
+            .strings
+            .keys()
+            .map(|id| id / 100)
+            .collect::<BTreeSet<_>>()
+            .into_iter();
+        if let Some(section) = common_sections.nth(1) {
+            scripts.answers = common
+                .iter()
+                .filter(|(id, _)| id / 100 == section)
+                .take(2)
+                .enumerate()
+                .map(|(index, (id, t))| Choice {
+                    result: index as i32 + 1,
+                    label: Label {
+                        id,
+                        text: t.to_owned(),
+                    },
+                })
+                .collect();
+        }
+        let fire = text("bofire")?;
+        let npc = text("npcmenu")?;
+        let lines = if scripts.talk.is_some() {
+            Some(text(&format!("talk/{map}"))?)
+        } else {
+            None
+        };
+        let mut table = |name: &str| -> LoadResult<_> {
+            let path = format!("{name}.param");
+            if let Some(b) = read(&format!("param/{path}")) {
+                return Ok(ParamFile::parse(&b)?);
+            }
+            Ok(ParamFile::parse(&regulation.entry_bytes_by_path(&path)?)?)
+        };
+        for (id, r) in rows(&table("KeyGuideParam")?, 12) {
+            if let Some(l) = label(&guide, word(r, 0)) {
+                scripts.guides.insert(
+                    id,
+                    (l, f32::from_bits(word(r, 4)), f32::from_bits(word(r, 8))),
+                );
+            }
+        }
+        scripts.flag_list = rows(&table("EventFlagListParam")?, 4)
+            .map(|(id, r)| (id, word(r, 0)))
+            .collect();
+        let fires = table("MapObjectBonfireParam")?;
+        // The first bofire section and the NPC menu share a section origin.
+        // Offsets are engine option codes. Resolve labels only when present.
+        if let Some((&base, _)) = fire.strings.first_key_value() {
+            let option = |t: &FmgTable, result: i32| {
+                Some(Choice {
+                    result,
+                    label: label(t, base.checked_add(result as u32)?)?,
+                })
+            };
+            scripts.fire_menu = [2, 1, 3, 4, LEAVE]
+                .into_iter()
+                .filter_map(|code| option(&fire, code))
+                .collect();
+            for (id, r) in rows(&table("NpcEventParam")?, 4) {
+                let mut menu = vec![];
+                // Only expose actions with script result branches supported here.
+                if r[3] & 1 != 0 {
+                    menu.extend(option(&npc, 16));
+                }
+                menu.extend(option(&npc, 17));
+                scripts.menus.insert(id, menu);
+            }
+        }
+        let mut param = |name: &str| -> LoadResult<_> {
+            let path = format!("param/{name}_{map}.param");
+            Ok(ParamFile::parse(
+                &read(&path).ok_or_else(|| format!("missing {path}"))?,
+            )?)
+        };
+        let instances = param("mapobjectinstanceparam")?;
+        let mut prefabs = Map::new();
+        for obj in &msb.objects {
+            let Ok(row) = instances
+                .table()
+                .row_bytes(instances.as_bytes(), obj.instance_id, 25)
+            else {
+                continue;
+            };
+            scripts.objects.insert(obj.instance_id, obj.translation);
+            let control = word(row, 0);
+            if row[24] == 7 && fires.table().find_row(control).is_some() {
+                scripts.bonfires.insert(control, obj.translation);
+            }
+        }
+        if let Some(lines) = lines {
+            for (id, r) in rows(&param("npctalkparam")?, 14) {
+                if let Some(l) = label(&lines, word(r, 0)) {
+                    scripts.messages.insert(id, (l, r[13] != 0));
+                }
+            }
+            scripts.generators = rows(&param("generatorlocation")?, 12)
+                .map(|(id, r)| (id, position(r)))
+                .collect();
+            for (id, r) in rows(&param("generatorparam")?, 28) {
+                scripts.gates.insert(
+                    id,
+                    (
+                        [r[12], r[13], r[14], r[15]],
+                        [word(r, 16), word(r, 20), word(r, 24)],
+                    ),
+                );
+            }
+        }
+        if let Ok(loc) = param("eventlocation") {
+            for (id, r) in rows(&loc, 40) {
+                if r[24] == 3 {
+                    scripts.regions.insert(
+                        id,
+                        (
+                            position(r),
+                            position(&r[28..]),
+                            f32::from_bits(word(r, 16)).to_radians(),
+                        ),
+                    );
+                }
+            }
+        }
+        for (id, r) in rows(&param("eventparam")?, 13) {
+            let owner = word(r, 4);
+            let talk = r[10] == 1;
+            let fire = (r[11] == 4).then(|| u32::from(u16::from_le_bytes([r[8], r[9]])));
+            if r[10] > 1 || (talk && !scripts.generators.contains_key(&owner)) {
+                continue;
+            }
+            scripts.events.push(Event {
+                id,
+                owner,
+                group: word(r, 0),
+                talk,
+                fire,
+                external: r[11] == 3,
+            });
+        }
+        for obj in msb.objects {
+            if !scripts.objects.contains_key(&obj.instance_id) {
+                continue;
+            }
+            let guide = prefabs.entry(obj.model_name).or_insert_with_key(|model| {
+                read(&format!("prefabeditor/{model}.pfbbin")).and_then(|bytes| prefab_guide(&bytes))
+            });
+            if let Some(id) = *guide {
+                scripts.object_guides.insert(obj.instance_id, id);
+            }
+        }
+        Ok(scripts)
+    }
+    pub(super) fn file(&self, e: Event) -> Option<&EsdFile> {
+        if e.talk {
+            self.talk.as_ref()
+        } else {
+            self.event.as_ref()
+        }
+    }
+    pub(super) fn enabled(&self, id: u32, w: &EzStateWorld) -> bool {
+        let Some((types, args)) = self.gates.get(&id) else {
+            return true;
+        };
+        let [a, b, c] = [0, 1, 2].map(|i| match types[i + 1] {
+            1 => true,
+            7 => w.flags.read(args[i]) != 0,
+            8 => w.flags.read(args[i]) == 0,
+            13 => w.completed.contains(&args[i]),
+            _ => false,
+        });
+        match types[0] {
+            0 => a,
+            1 => a && b,
+            2 => a || b,
+            3 => a && b && c,
+            4 => a || b || c,
+            5 => (a && b) || c,
+            6 => (a || b) && c,
+            _ => false,
+        }
+    }
+    pub(super) fn fire_guide(&self, id: u32, w: &EzStateWorld) -> Option<(u32, u32)> {
+        self.bonfires.get(&id)?;
+        Some((
+            id,
+            if w.bonfire.lit.read(id) == 0 {
+                self.roles.light
+            } else {
+                self.roles.rest
+            },
+        ))
+    }
+    pub(super) fn prompt(
+        &self,
+        e: Event,
+        entity: u32,
+        key: u32,
+        player: Vec3,
+    ) -> Option<(f32, Label)> {
+        let origin = if e.fire.is_some() {
+            self.bonfires.get(&entity)
+        } else if e.talk {
+            self.generators.get(&entity)
+        } else {
+            self.objects.get(&entity)
+        }?;
+        let (label, radius, height) = self.guides.get(&key)?;
+        let delta = player - *origin;
+        let d = delta.length_squared();
+        let inside = if *height > 0. {
+            delta.y.abs() <= *height && delta.x * delta.x + delta.z * delta.z <= radius * radius
+        } else {
+            d <= radius * radius
+        };
+        inside.then(|| (d, label.clone()))
+    }
+}
+
+// PFBB EventAction 5015 has one FormDesign argument (guide row, action).
+// Require the complete aligned action -> chunk -> blob pointer chain.
+fn prefab_guide(bytes: &[u8]) -> Option<u32> {
+    if !bytes.starts_with(b"PFBBFRPG2") {
+        return None;
+    }
+    let deref = |record: &[u8]| {
+        let at = usize::try_from(u64::from_le_bytes(record.get(8..16)?.try_into().ok()?)).ok()?;
+        bytes.get(at..)?.get(..16)
+    };
+    bytes.windows(16).step_by(8).find_map(|a| {
+        if word(a, 0) != 5015 || word(a, 4) != 1 {
+            return None;
+        }
+        let chunk = deref(a)?;
+        if word(chunk, 0) != 0 {
+            return None;
+        }
+        let blob = deref(chunk)?;
+        if word(blob, 0) != 8 {
+            return None;
+        }
+        Some(word(deref(blob)?, 0))
+    })
+}
