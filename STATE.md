@@ -1,6 +1,26 @@
 # ds2-rs Project State
 
-**Active Next — Phase 8B (Blending, Powerstance and enemy networks)**
+## Phase 9 (Next — Active) — Clean-room `ESD` runtime
+
+- **9A** — Implement the stack VM, state-machine executor and a generic host-binding trait.
+- **9B** — Bind Majula world events, bonfires, NPC dialogue hooks and data-driven enemy AI to the runtime.
+
+### Phase 9 Prep — Complete on `main` · PR #51
+
+`ds2-formats` now parses `.esd` (EZState) binaries in `esd.rs` and decodes bytecode in `esd_bytecode.rs`. Execution begins in 9A.
+
+### Public Repository Readiness — Complete · `db7fd5f`, `6687423`
+
+The repository is public with a [license](LICENSE) and `.gitignore` safeguards for retail assets, saves and secrets. Linux and Windows CI in [ci.yml](.github/workflows/ci.yml) uses read-only permissions (`contents: read`), skips docs-only pushes and PRs via `paths-ignore` and cancels superseded runs outside `main` via `concurrency`. Only pushes to `main` and manual runs on `main` produce release artifacts.
+
+## Phase 8B — Morpheme blending, Powerstance and enemy networks
+
+**Complete & Verified in Majula** · PRs #52–#55
+
+- **Pose evaluation (#52).** Full Morpheme 4.1 pose-tree evaluation includes `Blend2`, `BlendN`, 2D blends, per-bone `FeatherBlend` weights, additive layers and smooth cross-fades. Natural arm and torso sway has returned during locomotion.
+- **Shared gameplay pipeline (#52–#53).** Cross-class Powerstance and Majula enemy AI use the same `MorphemeRuntime` and `TimeActRunner` pipeline. The full `NMB` cutover retired the clip-ID tables, live `LEGACY` fallback and runtime toggle. Headless fixtures remain isolated for CI.
+- **Action dispatch and guard (#54).** The data-driven `ActionDispatchResolver` handles `1H`, `2H_R`, `2H_L` and `Powerstance`, mirroring hands (`L <-> R`) between the two-handed stances. Guard uses the retail full-body bracing posture. The ignored `verify_retail_moveset_parity_matrix` checks retail dispatch. Headless tests cover custom categories, relocated controls and hand mirroring.
+- **Shields and parries (#55).** Propagating retail shield socket rotation corrected vertical angles at idle and in guard and restored symmetry between `L2` and `R2` parries. `TimeAct` and `.nmb` data determine when parries lock actions and when cancellation is allowed.
 
 ## Phase 8A — Morpheme 4.1 `.nmb` Network Graph Parser, `WeaponActionCategoryParam` Bridge & Core `MorphemeRuntime`
 
@@ -10,8 +30,6 @@
 - **Live movesets.** In `ds2-core`, `WeaponGraphControlBridge` maps weapon categories to graph controls. The clean-room `MorphemeRuntime` selects retail movesets for standard and unique weapon classes directly from `c0001.nmb`. Phase 7 `TimeAct` controls combat windows and playback speed. The `F4` HUD shows live `NMB` state, node and category alongside `TAE` and `SPD`.
 - **Barehanded combat.** Internal barehanded `WeaponParam` rows route attacks through `NMB` and `TimeAct`, including left-hand `L1` and `L2` attacks. Hitboxes follow the fist sockets.
 - **Three-slot cycling.** Each hand cycles through all occupied slots. If any slot is empty, the cycle includes exactly one barehanded stop.
-
-**Known limitation for Phase 8B.** The upper torso and arms look stiffer during locomotion and rolls in `NMB` than in `LEGACY`.
 
 ## Phase 7 — Data-Driven `TimeAct` Event Engine
 
@@ -33,40 +51,27 @@
 - **Weapon combos.** Category-based combo mapping enables multi-hit follow-up attacks across the retail weapon catalog.
 - **HUD and Start Menu.** The renderer slices HUD elements and frames from retail `menu` `TPF` atlases. The six-icon top-bar Start Menu shell includes Equipment, Inventory, Player Status, Messages, Options and System.
 
-### Deferred UI/Material Polish Backlog (Post-Core Mechanics)
+## Phase 6A — Live PARAM Equipment, Stances, Equip Load, Stamina & Core Combat Polish
 
-These items do not block Phases 7–8.
+**Complete & Verified in Majula** · PRs #35–#39
+
+- **Live equipment.** The loader decrypts retail `Game/enc_regulation.bnd.dcx` with AES-128-CTR and reads `WeaponParam`, `ArmorParam` and `RingParam`. The key is supplied externally. Synthetic fixtures cover decryption and loadout behavior in headless CI.
+- **Sockets and hitboxes.** Weapons and shields share a rigid `FLVER2` attachment pipeline across all four stances. Use `F2` to check socket gizmos against the rendered gear and hitboxes.
+- **Stances.** The state machine supports `OneHanded`, `TwoHandedRight`, `TwoHandedLeft` and `Powerstance`. Upper-body stance changes and weapon swaps blend over ongoing locomotion.
+- **Combat inputs.** In 1H, `L1` and `L2` trigger light and heavy attacks with a left-hand melee weapon. Two-handed guard and parry inputs mirror with the active hand. Shields support parries or bashes. Retail animation timing governs action commitment and buffered follow-ups.
+- **Equip load and stamina.** Live load changes affect dodge physics and select `FastRoll` or `FatRoll`, fast or fat backsteps, and overloaded dodge clips above 100% load. Stamina recovery follows SotFS tuning for regeneration, post-action delay, the guard penalty and the deficit after exhaustion.
+
+## Roadmap after Phase 9
+
+### Deferred UI / Material Polish Backlog
 
 - Replace the pixel debug font with the retail `.ccm` serif font, fix header-bar overlap and align HUD gauges.
 - Slice the six exact retail Start Menu medallions and match retail Equipment and Player Status screen proportions.
 - Add a default hair-color tint uniform for currently white, untinted hair. Resolve the bare loincloth diffuse texture to eliminate its white fallback.
 
-## Phase 6A — Live PARAM Equipment, Stances, Equip Load, Stamina & Core Combat Polish
+### Phase 10 — World, audio, saves and modding
 
-**Complete & Verified in Majula** · PRs #35–#39
-
-- **Live equipment.** The loader decrypts retail `Game/enc_regulation.bnd.dcx` with AES-128-CTR and reads `WeaponParam`, `ArmorParam` and `RingParam`. The key comes from the external `DS2_REGULATION_AES_KEY` environment variable (`~/.config/ds2-rs/env`). Synthetic fixtures cover decryption and loadout behavior in headless CI.
-- **Sockets and hitboxes.** Weapons and shields share a rigid `FLVER2` attachment pipeline across all four stances. Use `F2` to check socket gizmos against the rendered gear and hitboxes.
-- **Stances.** The state machine supports `OneHanded`, `TwoHandedRight`, `TwoHandedLeft` and `Powerstance`. Upper-body stance changes and weapon swaps blend over ongoing locomotion.
-- **Combat inputs.** In 1H, `L1` and `L2` trigger light and heavy attacks with a left-hand melee weapon. In either 2H stance, `L1` guards and `L2` parries with a compatible weapon. Shields support parries or bashes. Retail animation timing governs action commitment and buffered follow-ups.
-- **Equip load and stamina.** Live load changes affect dodge physics and select `FastRoll` or `FatRoll`, fast or fat backsteps, and overloaded dodge clips above 100% load. Stamina recovery follows SotFS tuning for regeneration, post-action delay, the guard penalty and the deficit after exhaustion.
-
-## Roadmap to retail parity
-
-| Phase | Deliverable |
-| --- | --- |
-| **6B (Complete)** | Verified the retail HUD, live equipment and inventory UI, and `SpEffectParam` passives in Majula. |
-| **7 (Complete & Verified in Majula)** | Retail `TimeAct` timelines drive combat timing for the player and Majula enemies. |
-| **8A (Complete & Verified in Majula)** | The Morpheme graph drives standard, unique and barehanded player movesets alongside `TimeAct`. |
-| **8B (Active Next)** | Evaluate blend trees, bone filters, additive layers, cross-class Powerstance subgraphs and enemy networks. |
-| **9 — World scripting and enemy AI** | Run `EMEVD` and `ESD` scripts and drive enemy behavior from game data. |
-| **10 — World, audio, saves and modding** | Stream all 28 maps, integrate `FMOD`/`kira` audio, support `.sl2` saves and stabilize the `ds2-mod` override and scripting SDK. |
-
-### Phase 8B — Blending, Powerstance and enemies (Active Next)
-
-- Resolve the upper-body stiffness by evaluating full Morpheme blend trees natively, including `FeatherBlend` bone-filter weights and additive layers. Compare locomotion and rolls against `LEGACY` in Majula.
-- Execute cross-class Powerstance subgraphs and enemy `.nmb` state machines.
-- Verify combat timing, shield poses and action handoffs against Phase 7 in Majula before retiring the hardcoded clip tables in `moveset.rs`.
+Stream all 28 maps with warp transitions, integrate `kira` audio, support `.sl2` saves, finish visual and UI polish and deliver the `ds2-mod` scripting and override SDK.
 
 ## Implementation guide
 
@@ -75,8 +80,8 @@ Phases 0–5 established the six-crate workspace, asset pipeline, RPG math, rend
 | Crate | Current capabilities and limits |
 | --- | --- |
 | `ds2-vfs` | Mod overrides take priority over `DS2_GAME_DIR`. Supports packed archives and unpacked directories. |
-| `ds2-formats` | Archive, equipment, text, texture, mesh, collision, navigation and `TimeAct` parsers. Morpheme support covers bundle scanning, `NetworkDef` parsing, clip sampling and root motion. |
-| `ds2-core` | [RPG math](docs/specs/rpg_math.md), loadouts, stance-specific `MovesetSpec`, 60 Hz [locomotion](docs/specs/locomotion_and_anim.md), [combat and AI](docs/specs/combat_and_ai.md). `MorphemeRuntime` selects player clips and `TimeAct` drives action windows. AI still uses engine specifications. |
+| `ds2-formats` | Archive, equipment, text, texture, mesh, collision, navigation, `TimeAct` and `ESD` parsers, plus an EZState bytecode decoder. Morpheme support covers bundle scanning, `NetworkDef` parsing, clip sampling and root motion. |
+| `ds2-core` | [RPG math](docs/specs/rpg_math.md), loadouts, `ActionDispatchResolver`, 60 Hz [locomotion](docs/specs/locomotion_and_anim.md), [combat and AI](docs/specs/combat_and_ai.md). Players and enemies share `MorphemeRuntime` and `TimeActRunner`. Enemy decision logic still uses engine specifications pending 9B. |
 | `ds2-render` | [Rendering](docs/specs/rendering.md), multi-actor skinning, rigid attachments and debug overlays. Normal, specular and GI lightmap sampling and shadows remain open. |
 | `ds2-app` | Majula viewer and headless validation. Start with `map_loader/gear.rs` for gear, `pose.rs` for blending and `viewer/encounter.rs` for combat. `F4` toggles the debug HUD and `F5` respawns enemies. |
 | `ds2-mod` | [Lua and WASM SDK](docs/MODDING.md) with in-memory overrides. Live frame-loop integration remains open. |
