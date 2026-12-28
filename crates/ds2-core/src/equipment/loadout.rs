@@ -122,7 +122,50 @@ pub struct PlayerLoadout {
     stance: WeaponStance,
     active: [usize; 2],
     pub spell: Option<u32>,
-    pub quick_item: Option<u32>,
+    pub belt: [Option<BeltItem>; 10],
+    pub(super) active_belt: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeltItem {
+    pub id: u32,
+    pub icon_id: u32,
+    pub max_num: u16,
+    pub special_reset: bool,
+}
+impl BeltItem {
+    pub fn icon_key(self) -> u32 {
+        if self.icon_id > 4 {
+            self.icon_id
+        } else {
+            self.id
+        }
+    }
+}
+impl PlayerLoadout {
+    pub fn active_belt_slot(&self) -> Option<usize> {
+        (0..self.belt.len())
+            .map(|n| (self.active_belt + n) % self.belt.len())
+            .find(|&i| self.belt[i].is_some())
+    }
+    pub fn active_belt_item(&self) -> Option<BeltItem> {
+        self.belt[self.active_belt_slot()?]
+    }
+    pub fn cycle_belt(&mut self) -> bool {
+        let Some(current) = self.active_belt_slot() else {
+            return false;
+        };
+        self.active_belt = (current + 1) % self.belt.len();
+        self.active_belt = self.active_belt_slot().unwrap_or(current);
+        self.active_belt != current
+    }
+    pub fn sync_belt_with_bag(&mut self, bag: &ItemBag) {
+        for slot in &mut self.belt {
+            if slot.is_some_and(|b| bag.count(b.id) == 0) {
+                *slot = None
+            }
+        }
+        self.active_belt = self.active_belt_slot().unwrap_or_default();
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GearChange {
@@ -599,7 +642,7 @@ mod tests {
     #[test]
     fn all_slots_have_stable_indices_and_empty_hands_are_safe() {
         let mut l = PlayerLoadout::default();
-        for slot in 0..14 {
+        for slot in 0..24 {
             let id = slot as u32 + 1;
             let g = match slot {
                 0..6 => Gear::Hand(EquippedWeapon {
@@ -628,6 +671,12 @@ mod tests {
                         max_reinforce_level: 0,
                     },
                 )),
+                14..24 => Gear::Belt(BeltItem {
+                    id,
+                    icon_id: 0,
+                    max_num: 9,
+                    special_reset: false,
+                }),
                 _ => Gear::Ring((
                     RingParamRecord {
                         id,
@@ -653,7 +702,7 @@ mod tests {
             l.cycle(left);
             assert_eq!(l.active_slot(left), 0);
         }
-        for i in 0..14 {
+        for i in 0..24 {
             l = l.preview(i, None);
             assert!(l.equipped(i).is_none());
         }
@@ -661,6 +710,50 @@ mod tests {
         l.cycle(true);
         assert!(l.primary().is_none() && l.left[0].is_none());
         assert_eq!(l.defense_and_load().1.equipped_weight, 0.);
+    }
+    #[test]
+    fn belt_picker_swap_cycle_and_remove() {
+        let mut c = InventoryCatalog::default();
+        let mut bag = ItemBag::default();
+        for id in [77, 88, 99] {
+            let gear = Gear::Belt(BeltItem {
+                id,
+                icon_id: 0,
+                max_num: 2,
+                special_reset: false,
+            });
+            c.0[6].push(InventoryItem {
+                gear,
+                name: id.to_string(),
+                description: String::new(),
+                model: 0,
+            });
+            if id != 77 {
+                bag.add(id, 1, &Default::default());
+            }
+        }
+        let mut m = PauseMenuState {
+            mode: MenuMode::SlotSelect,
+            slot: 23,
+            ..Default::default()
+        };
+        let l = PlayerLoadout::default();
+        m.input_with_bag(MenuInput::Confirm, &c, Some(&bag), &l);
+        let l = m
+            .input_with_bag(MenuInput::Confirm, &c, Some(&bag), &l)
+            .unwrap();
+        assert_eq!(l.active_belt_item().unwrap().id, 88);
+        let l = l.preview(14, Some(c.0[6][2].gear));
+        let mut l = l.preview(14, l.equipped(23));
+        assert_eq!(l.equipped(23).unwrap().id(), 99);
+        assert!(l.cycle_belt());
+        assert_eq!(l.active_belt_slot(), Some(0));
+        bag.remove(88, 2);
+        l.sync_belt_with_bag(&bag);
+        assert_eq!(l.active_belt_slot(), Some(9));
+        assert!(!l.cycle_belt());
+        m.category = 4;
+        assert_eq!(m.browser_with_bag(&c, Some(&bag)).len(), 1);
     }
     #[test]
     fn menu_captures_and_previews_before_confirmation() {

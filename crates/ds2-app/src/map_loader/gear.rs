@@ -59,6 +59,9 @@ impl Kit {
         let archive = unwrap_regulation_ctr(&vfs.read_regulation()?, &cfg)?;
         let table = |name: &str| -> Result<ParamFile> {
             let path = format!("{name}Param.param");
+            if let Ok(bytes) = vfs.read(&format!("param/{path}")) {
+                return Ok(ParamFile::parse(&bytes)?);
+            }
             Ok(ParamFile::parse(
                 &archive
                     .entry_bytes_by_path(&path)
@@ -319,6 +322,26 @@ impl Kit {
                 add(Gear::Ring((piece, effect)), 0, r.id);
             }
         }
+        let mut definitions = ItemParamRecord::parse(&table("Item")?, &table("ItemType")?);
+        join_flask_levels(&mut definitions, &table("EstusFlaskLvData")?);
+        for (id, d) in definitions {
+            let gear = Gear::Belt(BeltItem {
+                id,
+                icon_id: d.icon_id.max(0) as u32,
+                max_num: d.max_num,
+                special_reset: d.special_reset,
+            });
+            let item = InventoryItem {
+                gear,
+                model: 0,
+                name: text.display_name(id, id),
+                description: text.item_description(id).unwrap_or_default().to_owned(),
+            };
+            if d.belt_equippable() {
+                catalog.0[6].push(item.clone());
+            }
+            catalog.1.insert(id, item);
+        }
         for items in &mut catalog.0 {
             items.sort_by_key(|i| i.gear.id());
         }
@@ -520,6 +543,10 @@ impl LoadedPlayerAssets {
         slot: usize,
         next: PlayerLoadout,
     ) -> Result<()> {
+        if (14..24).contains(&slot) {
+            self.kit.loadout = next;
+            return Ok(());
+        }
         let gear = next.equipped(slot);
         let mut replacement = vec![];
         if let Some(item) = gear.and_then(|g| self.kit.catalog.get(g))
