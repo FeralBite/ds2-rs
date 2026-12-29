@@ -16,6 +16,7 @@ pub(crate) struct Kit {
     hidden_body: Vec<(u32, Mesh)>,
     spare_parts: Vec<(u32, Mesh)>,
     pub catalog: InventoryCatalog,
+    pub consumables: ds2_core::item_use::Consumables,
     items: HashMap<(bool, u32), Mesh>,
     peaks: HashMap<(u32, String), u32>,
     // Only dynamic textures need eviction. Startup textures include the face,
@@ -119,13 +120,8 @@ impl Kit {
         let archive = unwrap_regulation_ctr(&vfs.read_regulation()?, &cfg)?;
         let table = |name: &str| -> Result<ParamFile> {
             let path = format!("{name}Param.param");
-            if let Ok(bytes) = vfs.read(&format!("param/{path}")) {
-                return Ok(ParamFile::parse(&bytes)?);
-            }
             Ok(ParamFile::parse(
-                &archive
-                    .entry_bytes_by_path(&path)
-                    .with_context(|| path.clone())?,
+                &load_regulation_entry(vfs, &archive, &path).with_context(|| path.clone())?,
             )?)
         };
         let weapons = table("Weapon")?;
@@ -240,29 +236,24 @@ impl Kit {
         let ar = table("ArmorReinforce")?;
         let masks = table("EquipInterfere")?;
         let damage = table("PlayerDamage")?;
-        let armor_events = archive.entry_bytes_by_path("SpEffectArmor.emevd")?;
-        let passive = |data: &[u8], id| {
-            let e = ds2_formats::ring_effect::modifiers(data, id).unwrap_or_default();
-            let drain = e
-                .periodic_damage
-                .and_then(|(key, period)| {
-                    let d = row(&damage, key, 16).ok()?;
-                    Some(u16::from_le_bytes([d[12], d[13]]) as f32 / period)
+        let subs = load_regulation_entry(vfs, &archive, "SpEffectMustSub.emevd")?;
+        let scripts = |name: &str| -> Result<_> {
+            let bytes = load_regulation_entry(vfs, &archive, name)?;
+            Ok(ds2_formats::sp_effect::decode_all_sp_effects(
+                &bytes,
+                Some(&subs),
+            ))
+        };
+        let armor_events = scripts("SpEffectArmor.emevd")?;
+        let passive = |data: &std::collections::BTreeMap<u32, _>, id: u32| {
+            data.get(&id)
+                .map(|script| {
+                    RingEffectModifiers::from_sp_effect_passive(script, |key| {
+                        let d = row(&damage, key, 16).ok()?;
+                        Some(u16::from_le_bytes([d[12], d[13]]) as f32)
+                    })
                 })
-                .unwrap_or_default();
-            RingEffectModifiers {
-                attributes: e.attributes,
-                attack: e.attack,
-                physical_def: e.defense[0],
-                bonus_elemental_def: e.defense[1..].try_into().unwrap(),
-                hp_per_second: e.heal_per_second - drain,
-                equip_load_bonus_ratio: e.capacity.unwrap_or(1.) - 1.,
-                hp_bonus_ratio: e.hp.unwrap_or(1.) - 1.,
-                stamina_bonus_ratio: e.stamina.unwrap_or(1.) - 1.,
-                stamina_regen_bonus_ratio: e.recovery.unwrap_or(1.) - 1.,
-                bonus_poise: e.poise.unwrap_or_default(),
-                ..Default::default()
-            }
+                .unwrap_or_default()
         };
         let mut face_masks = HashMap::new();
         let decorate = |mut piece: ArmorParamRecord,
@@ -301,7 +292,7 @@ impl Kit {
         let ring = RingParamRecord::from_param_row(
             &table("Ring")?.decode_row(40030000, &RingParamRecord::sotfs_paramdef())?,
         )?;
-        let effects = archive.entry_bytes_by_path("SpEffectRing.emevd")?;
+        let effects = scripts("SpEffectRing.emevd")?;
         let mut loadout = PlayerLoadout::default();
         loadout.set_unarmed(weapon(UNARMED, "Unarmed")?);
         loadout.attrs.strength = 20;
@@ -389,9 +380,13 @@ impl Kit {
                 add(Gear::Ring((piece, effect)), 0, r.id);
             }
         }
-        let mut definitions = ItemParamRecord::parse(&table("Item")?, &table("ItemType")?);
+        let mut definitions = ItemParamRecord::parse_with_usage(
+            &table("Item")?,
+            &table("ItemType")?,
+            &table("ItemUsage")?,
+        );
         join_flask_levels(&mut definitions, &table("EstusFlaskLvData")?);
-        for (id, d) in definitions {
+        for (&id, d) in &definitions {
             let gear = Gear::Belt(BeltItem {
                 id,
                 icon_id: d.icon_id.max(0) as u32,
@@ -423,6 +418,17 @@ impl Kit {
             catalog.0[5].len()
         );
         Ok(Self {
+            consumables: ds2_core::item_use::Consumables {
+                items: definitions,
+                active_item_effects: scripts("SpEffectActiveItem.emevd")?,
+                agility_speeds: AgilitySpeedTable::parse(&table(
+                    "PhysicalStatsPerLevelStatValues",
+                )?),
+                limits: EstusMaxReinforceRecord::parse(&table("EstusFlaskMaxReinforce")?)
+                    .into_values()
+                    .next()
+                    .context("missing reinforcement limits")?,
+            },
             loadout,
             armor: set(11160100, &mut face_masks)?,
             face_masks,
@@ -2232,6 +2238,80 @@ fn retail_pose_trees() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation key"]
+fn retail_belt_playback() {
+    use ds2_core::{ActionState, item_use::*, sp_effect_runtime::SpEffectRuntime};
+    let vfs = VirtualFileSystem::from_env(None).unwrap();
+    let mut assets = load_player_assets(&vfs).unwrap();
+    let data = &mut assets.kit.consumables;
+    let flask = 60155000;
+    let failure = data.items[&flask].item_type.unwrap().item_id_when_failure as u32;
+    assert_eq!(failure, 60155010);
+    assert_eq!(data.items[&failure].item_type.unwrap().item_motion_type, 40);
+    // The installed usage row disables repeat. Verify a mod enabling it reaches
+    // two independent commits through the same network and TimeAct bindings.
+    data.items
+        .get_mut(&flask)
+        .unwrap()
+        .item_usage
+        .as_mut()
+        .unwrap()
+        .allow_multiple_use = true;
+    for id in [flask, 60010000, 60310000] {
+        let mut bag = ItemBag::new(vec![2]);
+        bag.add(id, 1, &data.items);
+        let gear = assets.kit.catalog.1[&id].gear;
+        let Gear::Belt(slot) = gear else {
+            panic!("missing good")
+        };
+        let mut loadout = assets.kit.loadout.clone();
+        loadout.belt[0] = Some(slot);
+        let mut effects = SpEffectRuntime::default();
+        let mut ctx = ItemContext {
+            data,
+            bag: &mut bag,
+            loadout: &mut loadout,
+            effects: &mut effects,
+            max_hp: 1500,
+            timelines: &assets.timelines,
+        };
+        let mut c = ItemUseController::default();
+        for attempt in 0..=usize::from(id == flask) {
+            assert_eq!(
+                c.try_start(&ctx, &assets.graph, false, None),
+                StartItemOutcome::Started
+            );
+            let mut commits = 0;
+            for _ in 0..1200 {
+                let Some(route) = c.route() else { break };
+                let clip = route.graph.playback.as_ref().unwrap().selection.clip as i32;
+                assert!(assets.clips_by_id.contains_key(&clip));
+                if attempt == 1 {
+                    assert_eq!(assets.timelines[&clip].id, 180040);
+                }
+                c.queue_repeat(&ctx);
+                let before = ctx.bag.display_count(id);
+                c.tick_60hz(&mut ctx, ActionState::Locomotion, true);
+                commits += before - ctx.bag.display_count(id);
+            }
+            assert!(!c.active());
+            assert_eq!(
+                commits,
+                if attempt == 1 {
+                    0
+                } else if id == flask {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(ctx.bag.display_count(id), 0);
+            assert!(!ctx.effects.active.is_empty());
         }
     }
 }

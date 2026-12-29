@@ -382,6 +382,8 @@ impl Reach {
 }
 
 pub(super) struct Encounter {
+    pub item_use: ds2_core::item_use::ItemUseController,
+    pub sp_effects: ds2_core::sp_effect_runtime::SpEffectRuntime,
     pub max_hp: i32,
     pub player: Combatant,
     pub shield: ShieldSpec,
@@ -408,6 +410,8 @@ pub(super) struct Encounter {
 impl Default for Encounter {
     fn default() -> Self {
         Self {
+            item_use: Default::default(),
+            sp_effects: Default::default(),
             max_hp: PLAYER_HP,
             player: player_fighter(),
             shield: Default::default(),
@@ -487,15 +491,14 @@ pub(super) fn log_load(p: &PlayerCharacterController, guard: bool) {
 }
 
 impl Encounter {
-    pub fn equip(
+    pub fn refresh_stats(
         &mut self,
-        assets: &crate::map_loader::LoadedPlayerAssets,
+        l: &ds2_core::equipment::PlayerLoadout,
         player: &mut PlayerCharacterController,
     ) {
-        use ds2_core::equipment::WeaponStance;
-        let l = &assets.kit.loadout;
-        let (def, load) = l.defense_and_load();
-        let (hp, stamina) = l.maxima(PLAYER_HP, 100.);
+        let active = Some(&self.sp_effects);
+        let (def, load) = l.defense_and_load_with(active);
+        let (hp, stamina) = l.maxima_with(PLAYER_HP, 100., active);
         if self.player.hp == self.max_hp {
             self.player.hp = hp;
         } else {
@@ -515,6 +518,21 @@ impl Encounter {
         self.player.stamina_regen_per_sec = 0.;
         player.equip_load = load;
         let w = l.combat_primary();
+        self.packets = [
+            l.packet_with(w, l.two_handed(), active),
+            l.packet_with(l.combat_left(), false, active),
+        ];
+    }
+    pub fn equip(
+        &mut self,
+        assets: &crate::map_loader::LoadedPlayerAssets,
+        player: &mut PlayerCharacterController,
+    ) {
+        use ds2_core::equipment::WeaponStance;
+        let l = &assets.kit.loadout;
+        self.refresh_stats(l, player);
+        let w = l.combat_primary();
+        let def = &self.player.defense;
         let stance = l.stance();
         player.moveset = assets.moveset(if l.two_handed() {
             stance
@@ -544,10 +562,6 @@ impl Encounter {
             w.guard
         };
         self.fists = l.fist_sockets().map(|d| d.is_some());
-        self.packets = [
-            l.packet(w, l.two_handed()),
-            l.packet(l.combat_left(), false),
-        ];
         self.blade = assets
             .right_weapon
             .as_ref()

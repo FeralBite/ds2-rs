@@ -33,6 +33,15 @@ pub struct ActiveSpEffect {
     immunities: Vec<(u64, u8)>,
     elapsed: u64,
 }
+impl ActiveSpEffect {
+    pub fn healing_per_second(&self) -> f32 {
+        self.hot
+            .iter()
+            .chain(&self.additional_heals)
+            .map(|h| h.rate_per_sec)
+            .sum()
+    }
+}
 #[derive(Debug, Clone, Default)]
 pub struct SpEffectRuntime {
     pub active: Vec<ActiveSpEffect>,
@@ -51,6 +60,16 @@ fn fold(stats: &[(u64, RingEffectModifiers)]) -> RingEffectModifiers {
         .fold(RingEffectModifiers::default(), SpEffectEvaluator::combine)
 }
 impl SpEffectRuntime {
+    pub fn can_apply(
+        &self,
+        effect_id: u32,
+        item: &ItemParamRecord,
+        script: &SpEffectScript,
+        max_hp: i32,
+    ) -> ApplyOutcome {
+        self.clone()
+            .apply_active_item(effect_id, item, script, max_hp)
+    }
     pub fn apply_active_item(
         &mut self,
         effect_id: u32,

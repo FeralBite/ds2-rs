@@ -138,12 +138,65 @@ impl Canvas<'_> {
             },
         );
     }
+    fn effect_lines(
+        &mut self,
+        x: f32,
+        y: f32,
+        l: &PlayerLoadout,
+        c: &InventoryCatalog,
+        enc: &Encounter,
+    ) {
+        let belt = l.active_belt_item().map_or_else(
+            || "Empty".to_owned(),
+            |b| {
+                let name = c.1.get(&b.id).map_or("?", |i| i.name.as_str());
+                format!("{name:.24} x{}", self.bag.display_count(b.id))
+            },
+        );
+        self.text(x, y, 1.5, &format!("Belt {belt}"), GOLD);
+        let stage = enc
+            .item_use
+            .route()
+            .and_then(|r| r.graph.playback.as_ref())
+            .map_or_else(
+                || "Idle".to_owned(),
+                |p| {
+                    format!(
+                        "Stage {}  {:.2}s  x{:.2}",
+                        p.selection.clip, p.elapsed, p.speed
+                    )
+                },
+            );
+        self.text(x, y + 19., 1.5, &stage, PAPER);
+        self.text(
+            x,
+            y + 38.,
+            1.5,
+            &format!("SpEffects {}", enc.sp_effects.active.len()),
+            GOLD,
+        );
+        for (i, e) in enc.sp_effects.active.iter().enumerate() {
+            self.text(
+                x,
+                y + 19. * (3 + i) as f32,
+                1.5,
+                &format!(
+                    "{} R{} {:.1}s +{:.1} HP/s",
+                    e.effect_id,
+                    e.target_region,
+                    e.remaining_sec,
+                    e.healing_per_second()
+                ),
+                BLUE,
+            );
+        }
+    }
     fn menu(
         &mut self,
         m: &EquipmentMenuState,
         l: &PlayerLoadout,
         c: &InventoryCatalog,
-        current_hp: i32,
+        enc: &Encounter,
         current_stamina: f32,
     ) {
         let x = (self.layout.width - 1216.) / 2.;
@@ -234,10 +287,12 @@ impl Canvas<'_> {
             return;
         }
         if m.mode == MenuMode::PlayerStatus {
-            let a = l.effective_attrs();
-            let e = l.effects();
-            let (d, b) = l.defense_and_load();
-            let (hp, st) = l.maxima(encounter::PLAYER_HP, 100.);
+            let active = Some(&enc.sp_effects);
+            let current_hp = enc.player.hp;
+            let a = l.effective_attrs_with(active);
+            let e = l.effects_with(active);
+            let (d, b) = l.defense_and_load_with(active);
+            let (hp, st) = l.maxima_with(encounter::PLAYER_HP, 100., active);
             for (i, (label, v)) in [
                 "VGR", "END", "VIT", "ATN", "STR", "DEX", "ADP", "INT", "FTH",
             ]
@@ -278,6 +333,8 @@ impl Canvas<'_> {
                     d.thrust_def.unwrap_or_default()
                 ),
                 format!("Element DEF {:.0?}", d.elemental_def),
+                format!("Status RES {:.0?}", e.status_resist),
+                format!("Stamina regen {:.2}/s", b.stamina_regen_per_sec),
                 format!("HP/s {:+.2}   Poise {:+.1}", e.hp_per_second, e.bonus_poise),
                 format!(
                     "HP {:+.1}%   Stamina {:+.1}%",
@@ -300,7 +357,7 @@ impl Canvas<'_> {
             {
                 self.text(
                     x + 327.,
-                    y + 93. + i as f32 * 41.,
+                    y + 93. + i as f32 * 34.,
                     2.,
                     line,
                     if i >= 6 { BLUE } else { PAPER },
@@ -308,12 +365,13 @@ impl Canvas<'_> {
             }
             for (i, label) in LABELS[..6].iter().enumerate() {
                 let ar = if let Some(Gear::Hand(w)) = l.equipped(i) {
-                    l.rating(
+                    l.rating_with(
                         w,
                         l.two_handed()
                             && i % 3 == l.active_slot(i >= 3)
                             && (i >= 3)
                                 == (l.stance() == ds2_core::equipment::WeaponStance::TwoHandedLeft),
+                        active,
                     )
                     .total_display()
                 } else {
@@ -327,7 +385,8 @@ impl Canvas<'_> {
                     PAPER,
                 );
             }
-            self.text(x+45.,y+570.,1.8,"Element order   Magic / Fire / Lightning / Dark     Blue values include equipped passives",GOLD);
+            self.effect_lines(x + 905., y + 355., l, c, enc);
+            self.text(x+45.,y+570.,1.6,"DEF   Magic / Fire / Lightning / Dark       RES   Poison / Bleed / Petrify / Curse",GOLD);
             return;
         }
         if matches!(
@@ -576,7 +635,7 @@ pub(super) fn draw(
     let l = &assets.kit.loadout;
     let catalog = &assets.kit.catalog;
     if m.captures() {
-        ui.menu(m, l, catalog, enc.player.hp, p.stamina);
+        ui.menu(m, l, catalog, enc, p.stamina);
         return;
     }
     let (w, h) = (layout.width, layout.height);
@@ -642,30 +701,45 @@ pub(super) fn draw(
         );
         use ds2_core::timeact::CancelKind::*;
         let state = p.playback_state;
+        let item = enc
+            .item_use
+            .route()
+            .and_then(|route| route.graph.playback.as_ref());
         let guard = guard_frame
+            .filter(|_| item.is_none())
             .and_then(|_| assets.guard_clip())
             .and_then(|k| assets.clips.get(k)?.clip_id);
-        let clip = p
-            .action_clip(state)
+        let clip = item
+            .map(|play| play.selection.clip as i32)
+            .or_else(|| p.action_clip(state))
             .or(guard)
             .or_else(|| assets.pose_summary.map(|s| s.2));
-        let sample =
-            if let (Some(frame), Some(id), None) = (guard_frame, guard, p.action_clip(state)) {
-                assets
-                    .timelines
-                    .get(&id)
-                    .map(|a| ds2_core::timeact::TimeActRunner(a).sample(0., frame as f32 / 60.))
-            } else {
-                p.bound_sample(state).or_else(|| {
-                    let playback = assets.graph.playback.as_ref()?;
-                    let id = clip.filter(|&id| id == playback.selection.clip as i32)?;
-                    let t = playback.elapsed;
-                    Some(
-                        ds2_core::timeact::TimeActRunner(assets.timelines.get(&id)?)
-                            .sample((t - 1. / 60.).max(0.), t),
-                    )
+        let sample = if let Some(play) = item {
+            assets
+                .timelines
+                .get(&(play.selection.clip as i32))
+                .map(|timeline| {
+                    let mut s = ds2_core::timeact::TimeActRunner(timeline)
+                        .sample((play.elapsed - play.speed / 60.).max(0.), play.elapsed);
+                    s.speed = play.speed;
+                    s
                 })
-            };
+        } else if let (Some(frame), Some(id), None) = (guard_frame, guard, p.action_clip(state)) {
+            assets
+                .timelines
+                .get(&id)
+                .map(|a| ds2_core::timeact::TimeActRunner(a).sample(0., frame as f32 / 60.))
+        } else {
+            p.bound_sample(state).or_else(|| {
+                let playback = assets.graph.playback.as_ref()?;
+                let id = clip.filter(|&id| id == playback.selection.clip as i32)?;
+                let t = playback.elapsed;
+                Some(
+                    ds2_core::timeact::TimeActRunner(assets.timelines.get(&id)?)
+                        .sample((t - 1. / 60.).max(0.), t),
+                )
+            })
+        };
         let mut flags = String::new();
         if p.active_hands().contains(&true) {
             flags.push_str(" [HIT]")
@@ -767,6 +841,19 @@ pub(super) fn draw(
             ),
             PAPER,
         );
+        ui.text(
+            34.,
+            135.,
+            1.5,
+            &format!(
+                "DEF M/F/L/D {:.0?}   RES Poison/Bleed/Petrify/Curse {:.0?}   STA {:.2}/s",
+                enc.player.defense.elemental_def,
+                l.effects_with(Some(&enc.sp_effects)).status_resist,
+                p.equip_load.stamina_regen_per_sec
+            ),
+            PAPER,
+        );
+        ui.effect_lines(34., 155., l, catalog, enc);
         for (i, e) in enc.enemies.iter().enumerate() {
             let y = 34. + i as f32 * 48.;
             ui.rect(w - 340., y + 17., 286., 11., INK);

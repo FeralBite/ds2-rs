@@ -251,6 +251,7 @@ struct ViewerApp<'a> {
     gamepad_east_held: bool,
     t_pose_enabled: bool,
     passive_hp: f32,
+    use_requested: bool,
     show_hud: bool,
     collision_debug_enabled: bool,
     input: CameraInputState,
@@ -344,6 +345,7 @@ impl ViewerApp<'_> {
             gamepad_east_held: false,
             t_pose_enabled,
             passive_hp: 0.,
+            use_requested: false,
             show_hud: false,
             collision_debug_enabled: false,
             input: CameraInputState::default(),
@@ -378,6 +380,9 @@ impl ViewerApp<'_> {
     }
 
     fn gear(&mut self, key: KeyCode, hold: bool) {
+        if !self.cancel_item_recovery() {
+            return;
+        }
         if self.camera_mode != CameraMode::ThirdPerson {
             return;
         }
@@ -518,9 +523,96 @@ impl ViewerApp<'_> {
     fn active_bag<'b>(ez: &'b Option<EzStateRuntime<'_>>, fallback: &'b ItemBag) -> &'b ItemBag {
         ez.as_ref().map_or(fallback, |ez| &ez.world.bag)
     }
+    fn request_use_belt_item(&mut self) {
+        if self.camera_mode == CameraMode::ThirdPerson
+            && self.encounter.player.hp > 0
+            && !self.menu.captures()
+            && !self.ez.as_ref().is_some_and(|ez| ez.world.captures())
+        {
+            self.use_requested = true;
+        }
+    }
+    fn cancel_item_recovery(&mut self) -> bool {
+        if !self.encounter.item_use.active() {
+            return true;
+        }
+        if self.encounter.item_use.cancellable(&self.player.timelines) {
+            self.encounter.item_use.cancel();
+            true
+        } else {
+            false
+        }
+    }
+    fn clear_items(&mut self) {
+        self.encounter.sp_effects.clear_temporary();
+        self.encounter.item_use.cancel();
+        self.use_requested = false;
+        self.passive_hp = 0.;
+    }
+    fn step_item(&mut self, input: &mut LocomotionInput) {
+        let state = self.player.state_machine.state();
+        let Some(a) = &mut self.scene.player_assets else {
+            return;
+        };
+        let (bag, flags) = match &mut self.ez {
+            Some(ez) => (&mut ez.world.bag, Some(&ez.world.flags)),
+            None => (&mut self.bag, None),
+        };
+        let mut ctx = ds2_core::item_use::ItemContext {
+            data: &a.kit.consumables,
+            bag,
+            loadout: &mut a.kit.loadout,
+            effects: &mut self.encounter.sp_effects,
+            max_hp: self.encounter.max_hp,
+            timelines: &a.timelines,
+        };
+        if std::mem::take(&mut self.use_requested) && ds2_core::defense::free(state) {
+            if self.encounter.item_use.active() {
+                self.encounter.item_use.queue_repeat(&ctx)
+            } else {
+                // Majula has no hollowing progression yet. The player starts living.
+                let outcome = self
+                    .encounter
+                    .item_use
+                    .try_start(&ctx, &a.graph, false, flags);
+                tracing::debug!(?outcome, "belt item");
+            }
+        }
+        if self.encounter.item_use.active() {
+            let interrupt = input.dodge_pressed
+                || input.roll_pressed
+                || input.backstep_pressed
+                || input.attack_pressed
+                || input.heavy_attack_pressed
+                || input.parry_pressed
+                || input.block;
+            if interrupt && self.encounter.item_use.cancellable(&a.timelines) {
+                self.encounter.item_use.cancel();
+            } else if ds2_core::defense::free(state) {
+                *input = LocomotionInput {
+                    move_stick: input.move_stick,
+                    camera_yaw: input.camera_yaw,
+                    strafe: input.strafe,
+                    ..Default::default()
+                };
+            }
+        }
+        self.encounter.item_use.tick_60hz(
+            &mut ctx,
+            state,
+            ds2_core::apply_sotfs_analog_deadzone(input.move_stick).length_squared() > 0.,
+        );
+        input.movement_limit = self
+            .encounter
+            .item_use
+            .speed_limit(self.player.tuning.walk, self.player.tuning.sprint);
+        self.encounter
+            .refresh_stats(&a.kit.loadout, &mut self.player);
+    }
     fn cycle_belt(&mut self) {
         if !self.menu.captures()
             && !self.ez_captures_menu()
+            && self.cancel_item_recovery()
             && let Some(a) = &mut self.scene.player_assets
         {
             a.kit.loadout.cycle_belt();
@@ -626,7 +718,9 @@ impl ViewerApp<'_> {
                 {
                     continue;
                 }
-                if button == Button::DPadDown {
+                if button == Button::West && !menu {
+                    self.request_use_belt_item();
+                } else if button == Button::DPadDown {
                     self.cycle_belt();
                 } else if !menu && (button == Button::DPadLeft || button == Button::DPadRight) {
                     self.gear(
@@ -815,7 +909,8 @@ impl ViewerApp<'_> {
                         .and_then(|id| assets.clips_by_id.get(id));
                     (key.map(String::as_str), frame as f32 * dt, false)
                 };
-                let (clip_name, sample_time_sec, looping) = match self.player.playback_state {
+                let (mut clip_name, sample_time_sec, mut looping) = match self.player.playback_state
+                {
                     ActionState::Parry { .. } | ActionState::Attack { .. } => {
                         self.active_loop_clip = None;
                         let Some((id, t, looping)) = live else {
@@ -1110,6 +1205,31 @@ impl ViewerApp<'_> {
                         }
                     }
                 }
+                if let Some(route) = self.encounter.item_use.route()
+                    && let Some(p) = &route.graph.playback
+                    && let Some(key) = assets.clips_by_id.get(&(p.selection.clip as i32))
+                {
+                    let mut item = assets.sample_pose(Some(key), p.elapsed, false);
+                    if let Some(mask) = route.graph.item_mask() {
+                        ds2_core::morpheme_runtime::blend_layer(
+                            &mut item,
+                            &target,
+                            route.blend,
+                            Some(mask),
+                            false,
+                        );
+                    }
+                    clip_name = Some(key.as_str());
+                    looping = false;
+                    sample_time_sec = p.elapsed;
+                    transition = p.transition_seconds;
+                    target = item;
+                    assets.pose_summary = Some((
+                        *p.selection.path.last().unwrap(),
+                        layers + 1,
+                        p.selection.clip as i32,
+                    ));
+                }
                 let kind = if looping {
                     PoseKind::Loop
                 } else if matches!(self.player.playback_state, ActionState::Attack { .. }) {
@@ -1167,6 +1287,7 @@ impl ViewerApp<'_> {
     }
 
     fn respawn(&mut self) {
+        self.clear_items();
         if let Some(ez) = &mut self.ez {
             ez.world.bag.recharge_on_rest();
         } else {
@@ -1199,6 +1320,9 @@ impl ViewerApp<'_> {
         if let Some(a) = &self.scene.player_assets
             && self.encounter.player.hp > 0
         {
+            self.encounter
+                .sp_effects
+                .tick_60hz(&mut self.encounter.player.hp, self.encounter.max_hp);
             let rate = a.kit.loadout.effects().hp_per_second;
             if rate == 0. || rate.signum() != self.passive_hp.signum() {
                 self.passive_hp = 0.;
@@ -1208,6 +1332,11 @@ impl ViewerApp<'_> {
             self.passive_hp -= delta as f32;
             self.encounter.player.hp =
                 (self.encounter.player.hp + delta).clamp(1, self.encounter.max_hp);
+        }
+        if self.encounter.player.hp == 0 {
+            self.clear_items();
+        } else if !ds2_core::defense::free(self.player.state_machine.state()) {
+            self.encounter.item_use.cancel();
         }
         if self.encounter.hitstop > 0 {
             self.encounter.hitstop -= 1;
@@ -1243,6 +1372,11 @@ impl ViewerApp<'_> {
             }
             if ez.world.bonfire.refill_hp_stamina_estus {
                 ez.world.bag.recharge_on_rest();
+                self.clear_items();
+                if let Some(a) = &self.scene.player_assets {
+                    self.encounter
+                        .refresh_stats(&a.kit.loadout, &mut self.player);
+                }
                 self.encounter.player.hp = self.encounter.max_hp;
                 self.player.stamina = self.player.max_stamina;
                 self.player.exhausted = false;
@@ -1301,6 +1435,10 @@ impl ViewerApp<'_> {
                 };
             }
         }
+        if ez_menu || self.menu.captures() {
+            self.use_requested = false;
+        }
+        self.step_item(&mut input);
         let rising = input.block && !self.last_block;
         self.last_block = input.block;
         if let Some(a) = &mut self.scene.player_assets {
@@ -1324,8 +1462,12 @@ impl ViewerApp<'_> {
                 } else {
                     self.held_buttons[i] || self.pad_buttons[i] || (i == 1 && self.shifted_mouse)
                 };
-                if !pressed
-                    && !(held && !self.menu.captures() && !ez_menu && d.kind == ActionKind::Guard)
+                if self.encounter.item_use.active()
+                    || !pressed
+                        && !(held
+                            && !self.menu.captures()
+                            && !ez_menu
+                            && d.kind == ActionKind::Guard)
                 {
                     continue;
                 }
@@ -1873,6 +2015,7 @@ impl ApplicationHandler for ViewerApp<'_> {
                         return;
                     }
                     match code {
+                        KeyCode::KeyR if pressed && !event.repeat => self.request_use_belt_item(),
                         KeyCode::Digit3 if pressed && !event.repeat => self.cycle_belt(),
                         KeyCode::KeyX
                         | KeyCode::Digit1
