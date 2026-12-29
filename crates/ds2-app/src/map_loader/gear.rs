@@ -771,6 +771,27 @@ impl LoadedPlayerAssets {
         let slot = &mut self.kit.loadout.rings[0];
         *slot = slot.is_none().then_some(self.kit.ring);
     }
+    pub(crate) fn sample_gait(
+        &self,
+        graph: &ds2_core::morpheme_runtime::MorphemeRuntime,
+        root: u16,
+        phase: f32,
+    ) -> Option<(Vec<LocalPose>, usize, glam::Vec3)> {
+        graph.evaluate_with_stride(root, phase, |id, time, mirror| {
+            let key = self.clips_by_id.get(&(id as i32))?;
+            let mut pose = self.sample_pose(Some(key), time, true);
+            let track = &self.clips.get(key)?.root_motion;
+            let mut stride = match (track.first(), track.last()) {
+                (Some(a), Some(b)) => (*b - *a).with_y(0.),
+                _ => glam::Vec3::ZERO,
+            };
+            if mirror {
+                self.mirror_parry(&mut pose);
+                stride.x = -stride.x;
+            }
+            Some((pose, stride))
+        })
+    }
     pub(crate) fn guard_sample(
         &self,
         selection: &ds2_core::morpheme_runtime::Selection,
@@ -2247,23 +2268,38 @@ fn retail_pose_trees() {
 fn retail_belt_playback() {
     use ds2_core::{ActionState, item_use::*, sp_effect_runtime::SpEffectRuntime};
     let vfs = VirtualFileSystem::from_env(None).unwrap();
-    let mut assets = load_player_assets(&vfs).unwrap();
-    let data = &mut assets.kit.consumables;
+    let assets = load_player_assets(&vfs).unwrap();
+    let mut data = assets.kit.consumables.clone();
     let flask = 60155000;
     let failure = data.items[&flask].item_type.unwrap().item_id_when_failure as u32;
     assert_eq!(failure, 60155010);
     assert_eq!(data.items[&failure].item_type.unwrap().item_motion_type, 40);
-    // The installed usage row disables repeat. Verify a mod enabling it reaches
-    // two independent commits through the same network and TimeAct bindings.
-    data.items
-        .get_mut(&flask)
-        .unwrap()
-        .item_usage
-        .as_mut()
-        .unwrap()
-        .allow_multiple_use = true;
-    for id in [flask, 60010000, 60310000] {
-        let mut bag = ItemBag::new(vec![2]);
+    for (id, count, cap, change) in [
+        (flask, 1, 0., 0.8),
+        (flask, 2, 0., 0.8),
+        (60010000, 1, 0.3, 2.),
+        (60310000, 1, 0.2, 2.),
+    ] {
+        if count > 1 {
+            // Exercise a mod enabling repeats after checking the unmodified flask.
+            data.items
+                .get_mut(&id)
+                .unwrap()
+                .item_usage
+                .as_mut()
+                .unwrap()
+                .allow_multiple_use = true;
+        }
+        let ty = data.items[&id].item_type.unwrap();
+        assert_eq!(
+            (
+                ty.item_use_max_speed,
+                ty.speed_change_sec,
+                ty.speed_return_sec
+            ),
+            (cap, change, 0.5)
+        );
+        let mut bag = ItemBag::new(vec![count]);
         bag.add(id, 1, &data.items);
         let gear = assets.kit.catalog.1[&id].gear;
         let Gear::Belt(slot) = gear else {
@@ -2273,7 +2309,7 @@ fn retail_belt_playback() {
         loadout.belt[0] = Some(slot);
         let mut effects = SpEffectRuntime::default();
         let mut ctx = ItemContext {
-            data,
+            data: &data,
             bag: &mut bag,
             loadout: &mut loadout,
             effects: &mut effects,
@@ -2286,31 +2322,49 @@ fn retail_belt_playback() {
                 c.try_start(&ctx, &assets.graph, false, None),
                 StartItemOutcome::Started
             );
+            c.set_motion(cap, 45.);
+            let route = c.route().unwrap();
+            assert_eq!(route.blend, if cap > 0. { 1. } else { 0. });
+            for root in assets.gait_trees {
+                let (_, _, stride) = assets
+                    .sample_gait(&route.graph, root.unwrap(), 0.25)
+                    .unwrap();
+                if cap > 0. {
+                    assert!(stride.length() > 1e-5, "missing stride for {id} {root:?}");
+                }
+            }
             let mut commits = 0;
             let mut stages = Vec::new();
             for _ in 0..1200 {
                 let Some(route) = c.route() else { break };
                 let clip = route.graph.playback.as_ref().unwrap().selection.clip as i32;
                 assert!(assets.clips_by_id.contains_key(&clip));
-                if attempt == 1 {
-                    stages.push(assets.timelines[&clip].id);
+                let stage = assets.timelines[&clip].id;
+                if stage == 180200 && stages.contains(&180201) {
+                    assert!(route.graph.playback.as_ref().unwrap().elapsed > 0.8);
                 }
-                c.queue_repeat(&ctx);
+                stages.push(stage);
+                if ctx.bag.display_count(id) > 1 {
+                    c.queue_repeat(&ctx);
+                }
                 let before = ctx.bag.display_count(id);
-                c.tick_60hz(&mut ctx, ActionState::Locomotion, true);
+                c.tick_60hz(&mut ctx, ActionState::Locomotion, 6., 6.);
+                assert_eq!(c.speed_limit(), Some(cap));
                 commits += before - ctx.bag.display_count(id);
             }
             assert!(!c.active());
+            stages.dedup();
             if attempt == 1 {
-                stages.dedup();
                 assert_eq!(stages, [180200, 180202]);
+            } else if id == flask {
+                assert_eq!(stages, [180200, 180201, 180200]);
             }
             assert_eq!(
                 commits,
                 if attempt == 1 {
                     0
                 } else if id == flask {
-                    2
+                    count
                 } else {
                     1
                 }

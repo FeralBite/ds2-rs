@@ -525,6 +525,11 @@ fn retail_item_use() {
         assert!(r.item_mask().is_some());
     }
     check(r.next_item_stage().unwrap(), 180201, Some(0.5));
+    check(r.next_item_stage().unwrap(), 180200, None);
+    assert!(r.playback.as_ref().unwrap().normalized > 0.5);
+    assert!(r.next_item_stage().is_none());
+    check(r.begin_item_use(200, 1., false).unwrap(), 180200, None);
+    check(r.next_item_stage().unwrap(), 180201, Some(0.5));
     assert!(r.request_item_use_loop(false));
     check(r.next_item_stage().unwrap(), 180201, Some(0.5));
     assert!(r.request_item_use_loop(true));
@@ -538,6 +543,7 @@ fn retail_item_use() {
 /// Independent playback keeps the underlying locomotion clock running.
 #[derive(Clone, Debug)]
 pub struct ItemUseRoute {
+    pub speed: f32,
     pub graph: MorphemeRuntime,
     pub blend: f32,
 }
@@ -549,12 +555,20 @@ impl MorphemeRuntime {
             .find(|(_, n)| n.as_str() == name)
             .map(|(&id, _)| id)
     }
-    pub fn set_drink_up(&mut self, empty: bool) {
+    fn set_drink_up(&mut self, empty: bool) {
         if let Some(id) = self.pin("IsDrinkUp") {
             self.set(id, Value::Int(i32::from(empty)))
         }
     }
-    pub fn set_item_move_blend(&mut self, blend: f32) {
+    pub fn set_item_motion(&mut self, blend: f32, speed: f32, direction: f32) {
+        self.set_item_move_blend(blend);
+        self.set_float("FB_Speed", speed);
+        self.set_float("FrontDirection", direction);
+        if let Some(pin) = self.pin("IsMoving") {
+            self.set(pin, Value::Int(i32::from(speed > 0.)));
+        }
+    }
+    fn set_item_move_blend(&mut self, blend: f32) {
         self.set_float("ItemUse_MoveBlend", blend.clamp(0., 1.))
     }
     pub fn item_mask(&self) -> Option<&[f32]> {
@@ -567,16 +581,10 @@ impl MorphemeRuntime {
     }
     pub fn request_item_use_loop(&mut self, drink_up: bool) -> bool {
         self.set_drink_up(drink_up);
-        let (Some(a), Some(b)) = (
-            self.item_message("ItemUseLoop"),
-            self.item_message("ItemUse"),
-        ) else {
+        let Some(a) = self.item_message("ItemUseLoop") else {
             return false;
         };
         self.request(a);
-        if !drink_up {
-            self.request(b);
-        }
         true
     }
     pub fn begin_item_use(
@@ -591,6 +599,7 @@ impl MorphemeRuntime {
         self.set_drink_up(drink_up);
         self.set_item_move_blend(0.);
         let msg = self.item_message("ItemUse")?;
+        self.messages.clear();
         self.request(msg);
         let entry = self.network.nodes.iter().find_map(|n| {
             let m = self.machine(n.id)?;
@@ -646,11 +655,46 @@ impl MorphemeRuntime {
         }
         None
     }
-    fn install_item(&mut self, selection: Selection, speed: f32) -> Selection {
+    // Some multi-stage uses split one source around a loop. The entry
+    // ends at the first sync boundary (611), and a distinct recovery
+    // state resumes that same source after the intervening interval.
+    fn item_segment(&self, selection: &Selection) -> Option<(f32, f32)> {
+        let (&state, prefix) = selection.path.split_last()?;
+        let m = self.machine(*prefix.last()?)?;
+        let initial = m.states.get(m.initial as usize)?;
+        if !initial.exits.iter().any(|&exit| {
+            m.states[exit as usize]
+                .requires
+                .iter()
+                .any(|&i| m.conditions[i as usize].type_id == 611)
+        }) {
+            return None;
+        }
+        let Kind::Leaf { clip, .. } = self.node(initial.node)?.kind else {
+            return None;
+        };
+        if selection.clip != clip {
+            return None;
+        }
+        let [_, enter, resume, ..] = self.network.contacts.get(&clip)?.as_slice() else {
+            return None;
+        };
+        if !(0. < *enter && enter < resume && *resume < 1.) {
+            return None;
+        }
+        Some(if state == initial.node {
+            (0., *enter)
+        } else {
+            (*resume, 1.)
+        })
+    }
+    fn install_item(&mut self, mut selection: Selection, speed: f32) -> Selection {
+        let (normalized, end) = self.item_segment(&selection).unwrap_or((0., 1.));
+        selection.seconds *= end;
         self.playback = Some(Playback {
             selection: selection.clone(),
-            elapsed: 0.,
-            normalized: 0.,
+            elapsed: normalized * selection.seconds,
+            normalized,
             complete: false,
             blend: 1.,
             speed,
