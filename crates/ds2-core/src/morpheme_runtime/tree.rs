@@ -54,6 +54,7 @@ pub fn blend_layer(
 /// An absent transform passes the other child's channel through, even at
 /// weight one. Restoring bind pose at a FilterTransforms node breaks this.
 struct Buffer {
+    stride: glam::Vec3,
     pose: Vec<LocalPose>,
     present: Vec<bool>,
     layers: usize,
@@ -84,6 +85,19 @@ impl MorphemeRuntime {
         phase: f32,
         mut sample: impl FnMut(u32, f32, bool) -> Option<Vec<LocalPose>>,
     ) -> Option<(Vec<LocalPose>, usize)> {
+        let (pose, layers, _) = self.evaluate_with_stride(root, phase, |id, t, mirror| {
+            Some((sample(id, t, mirror)?, glam::Vec3::ZERO))
+        })?;
+        Some((pose, layers))
+    }
+
+    /// Blend signed root travel per cycle alongside the synchronized poses.
+    pub fn evaluate_with_stride(
+        &self,
+        root: u16,
+        phase: f32,
+        mut sample: impl FnMut(u32, f32, bool) -> Option<(Vec<LocalPose>, glam::Vec3)>,
+    ) -> Option<(Vec<LocalPose>, usize, glam::Vec3)> {
         if !phase.is_finite() {
             return None;
         }
@@ -96,7 +110,8 @@ impl MorphemeRuntime {
             && live.selection.path.first() == Some(&root)
             && live.blend < 1.
         {
-            let mut source = sample(old.clip, *time, false)?;
+            let (mut source, stride) = sample(old.clip, *time, false)?;
+            p.stride = stride.lerp(p.stride, live.blend);
             if source.len() != p.pose.len() {
                 return None;
             }
@@ -104,7 +119,7 @@ impl MorphemeRuntime {
             p.pose = source;
             p.layers += 1;
         }
-        Some((p.pose, p.layers))
+        Some((p.pose, p.layers, p.stride))
     }
     fn visit(
         &self,
@@ -113,7 +128,7 @@ impl MorphemeRuntime {
         flags: (bool, bool),
         depth: u8,
         budget: &mut usize,
-        sample: &mut impl FnMut(u32, f32, bool) -> Option<Vec<LocalPose>>,
+        sample: &mut impl FnMut(u32, f32, bool) -> Option<(Vec<LocalPose>, glam::Vec3)>,
     ) -> Option<Buffer> {
         if depth >= 64 {
             return None;
@@ -139,8 +154,9 @@ impl MorphemeRuntime {
                 } else {
                     phase
                 };
-                let pose = sample(*clip, time * seconds, mirrored)?;
+                let (pose, stride) = sample(*clip, time * seconds, mirrored)?;
                 Some(Buffer {
+                    stride,
                     present: vec![true; pose.len()],
                     pose,
                     layers: 0,
@@ -178,6 +194,11 @@ impl MorphemeRuntime {
                     } else if let Some(weights) = b.masks.first() {
                         *w = *weights.get(i)?;
                     }
+                }
+                if !b.additive
+                    && let Some(&weight) = mask.first()
+                {
+                    a.stride = a.stride.lerp(other.stride, t * weight);
                 }
                 blend_layer(&mut a.pose, &other.pose, t, Some(&mask), b.additive);
                 a.layers += other.layers + 1;

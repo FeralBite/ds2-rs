@@ -38,7 +38,7 @@ pub enum StartItemOutcome {
 struct Action {
     id: u32,
     effect: Option<u32>,
-    ty: ItemTypeRecord,
+    stage_start: f32,
     route: ItemUseRoute,
     repeat: bool,
     committed: bool,
@@ -48,7 +48,9 @@ struct Action {
 #[derive(Default, Debug)]
 pub struct ItemUseController {
     action: Option<Action>,
-    cap_weight: f32,
+    limit: Option<f32>,
+    entry_speed: Option<f32>,
+    blend_ticks: u32,
     movement: ItemTypeRecord,
 }
 impl ItemUseController {
@@ -137,11 +139,18 @@ impl ItemUseController {
             return Unsupported;
         }
         self.movement = ty;
+        self.entry_speed = None;
+        self.blend_ticks = 0;
+        self.limit = Some(ty.item_use_max_speed.max(0.));
         self.action = Some(Action {
             id,
             effect,
-            ty,
-            route: ItemUseRoute { graph, blend: 0. },
+            stage_start: 0.,
+            route: ItemUseRoute {
+                graph,
+                blend: 0.,
+                speed: 0.,
+            },
             repeat: false,
             committed: false,
             spent: false,
@@ -155,7 +164,8 @@ impl ItemUseController {
             && ctx.data.items[&a.id]
                 .item_usage
                 .is_some_and(|u| u.allow_multiple_use)
-            && ctx.bag.display_count(a.id) > u32::from(!a.committed)
+            && (ctx.data.items[&a.id].special_reset
+                || ctx.bag.display_count(a.id) > u32::from(!a.committed))
             && let Some(p) = &a.route.graph.playback
             && ctx
                 .timelines
@@ -181,32 +191,45 @@ impl ItemUseController {
                 .and_then(|r| timelines.get(&(r.graph.playback.as_ref()?.selection.clip as i32))),
         )
     }
-    /// Interpolate from unrestricted locomotion to the authored fraction of walk speed.
-    pub fn speed_limit(&self, base_walk: f32, max_speed: f32) -> Option<f32> {
-        (self.cap_weight > 0.).then(|| {
-            max_speed
-                + (base_walk * self.movement.item_use_max_speed.clamp(0., 1.) - max_speed)
-                    * self.cap_weight
-        })
+    pub fn speed_limit(&self) -> Option<f32> {
+        self.limit
     }
-    pub fn tick_60hz(&mut self, ctx: &mut ItemContext<'_>, state: ActionState, moving: bool) {
+    /// Use the resolved horizontal displacement, including braking and collision.
+    pub fn set_motion(&mut self, speed: f32, direction: f32) {
+        if let Some(a) = &mut self.action {
+            a.route.speed = speed;
+            a.route.blend = if speed > 0. { 1. } else { 0. };
+            a.route
+                .graph
+                .set_item_motion(a.route.blend, speed, direction);
+        }
+    }
+    pub fn tick_60hz(
+        &mut self,
+        ctx: &mut ItemContext<'_>,
+        state: ActionState,
+        speed: f32,
+        unrestricted: f32,
+    ) {
         if !defense::free(state) {
             self.cancel();
             return;
         }
+        let Some(limit) = self.limit else { return };
+        self.blend_ticks += 1;
+        let weight = |seconds: f32| (self.blend_ticks as f32 / (60. * seconds).max(1.)).min(1.);
         let Some(a) = &mut self.action else {
-            self.cap_weight = (self.cap_weight - step(self.movement.speed_return_sec)).max(0.);
+            let t = weight(self.movement.speed_return_sec);
+            let start = *self.entry_speed.get_or_insert(limit);
+            self.limit = (t < 1.).then_some(start + (unrestricted - start) * t);
             return;
         };
-        self.cap_weight = (self.cap_weight + step(a.ty.speed_change_sec)).min(1.);
+        // The authored maximum bounds even the first tick. Ramp from the
+        // incoming velocity within that envelope, never from sprint speed.
+        let cap = self.movement.item_use_max_speed.max(0.).min(unrestricted);
+        let start = *self.entry_speed.get_or_insert(speed.min(cap));
+        self.limit = Some(start + (cap - start) * weight(self.movement.speed_change_sec));
         let graph = &mut a.route.graph;
-        let walking = moving && a.ty.item_use_max_speed > 0.;
-        a.route.blend = if walking {
-            (a.route.blend + step(a.ty.speed_change_sec)).min(1.)
-        } else {
-            (a.route.blend - step(a.ty.speed_return_sec)).max(0.)
-        };
-        graph.set_item_move_blend(a.route.blend);
         let Some(p) = graph.playback.as_mut() else {
             self.cancel();
             return;
@@ -217,7 +240,7 @@ impl ItemUseController {
         };
         let prev = p.elapsed;
         a.clip_ticks += 1;
-        p.elapsed = (a.clip_ticks as f32 * p.speed / 60.).min(p.selection.seconds);
+        p.elapsed = (a.stage_start + a.clip_ticks as f32 * p.speed / 60.).min(p.selection.seconds);
         p.normalized = p.elapsed / p.selection.seconds;
         let done = p.elapsed >= p.selection.seconds;
         if !a.committed
@@ -236,23 +259,27 @@ impl ItemUseController {
             ctx.loadout.sync_belt_with_bag(ctx.bag);
             a.committed = true;
             a.spent = true;
-            graph.set_drink_up(ctx.bag.display_count(a.id) == 0);
         }
         if done {
-            if a.committed && (a.repeat || ctx.bag.display_count(a.id) == 0) {
-                graph.request_item_use_loop(ctx.bag.display_count(a.id) == 0);
+            if a.committed && a.repeat {
+                let empty = ctx.bag.display_count(a.id) == 0;
+                if empty {
+                    a.effect = None;
+                }
+                graph.request_item_use_loop(empty);
             }
             a.clip_ticks = 0;
             a.repeat = false;
             a.committed = false;
-            if graph.next_item_stage().is_none() {
-                self.action = None
+            if graph.next_item_stage().is_some() {
+                a.stage_start = graph.playback.as_ref().unwrap().elapsed;
+            } else {
+                self.action = None;
+                self.entry_speed = None;
+                self.blend_ticks = 0;
             }
         }
     }
-}
-fn step(seconds: f32) -> f32 {
-    1. / (60. * seconds).max(1.)
 }
 
 #[cfg(test)]
@@ -462,7 +489,7 @@ mod tests {
     }
     fn advance(c: &mut ItemUseController, x: &mut ItemContext<'_>, ticks: usize) {
         for _ in 0..ticks {
-            c.tick_60hz(x, ActionState::Idle, false)
+            c.tick_60hz(x, ActionState::Idle, 0., 6.)
         }
     }
     #[test]
@@ -476,7 +503,8 @@ mod tests {
                     ActionState::Stagger {
                         remaining_frames: 8,
                     },
-                    false,
+                    0.,
+                    6.,
                 );
                 advance(c, x, 60);
                 let mut hp = 1;
@@ -500,7 +528,10 @@ mod tests {
             assert!(!c.cancellable(x.timelines));
             advance(c, x, 38);
             assert!(c.cancellable(x.timelines));
-            advance(c, x, 120);
+            let pin = graph().pin("IsDrinkUp").unwrap();
+            assert_eq!(c.route().unwrap().graph.control(pin), Some(Value::Int(0)));
+            advance(c, x, 22);
+            assert!(!c.active(), "valid final use must skip the empty branch");
             assert_eq!(x.effects.active.len(), 1);
             assert_eq!(c.try_start(x, &graph(), false, None), Started);
             let clip = |c: &ItemUseController| {
@@ -525,6 +556,33 @@ mod tests {
             assert_eq!(x.bag.display_count(11), x.bag.flask_max_charges());
         });
     }
+    #[test]
+    fn item_speed_ramps_within_cap_then_releases() {
+        fixture(false, |c, x| {
+            let mut data = x.data.clone();
+            let ty = data.items.get_mut(&11).unwrap().item_type.as_mut().unwrap();
+            ty.item_use_max_speed = 0.4;
+            ty.speed_change_sec = 1.;
+            ty.speed_return_sec = 0.5;
+            let mut ctx = ItemContext {
+                data: &data,
+                loadout: x.loadout,
+                bag: x.bag,
+                effects: x.effects,
+                ..*x
+            };
+            assert_eq!(c.try_start(&ctx, &graph(), false, None), Started);
+            advance(c, &mut ctx, 30);
+            assert_eq!(c.speed_limit(), Some(0.2));
+            advance(c, &mut ctx, 60);
+            assert_eq!(c.speed_limit(), Some(0.4));
+            advance(c, &mut ctx, 15);
+            assert_eq!(c.speed_limit(), Some(3.2));
+            advance(c, &mut ctx, 15);
+            assert_eq!(c.speed_limit(), None);
+        });
+    }
+
     #[test]
     fn stack_depletion_clears_slot() {
         fixture(false, |c, x| {

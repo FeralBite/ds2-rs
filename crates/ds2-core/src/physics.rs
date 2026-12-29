@@ -1361,7 +1361,8 @@ impl PlayerCharacterController {
         match self.state_machine.state() {
             ActionState::Idle | ActionState::Locomotion | ActionState::StanceSwitch { .. } => {
                 if stick_mag > 0.0 {
-                    let can_sprint = !input.block
+                    let can_sprint = input.movement_limit.is_none()
+                        && !input.block
                         && (held || input.sprint)
                         && !self.exhausted
                         && self.equip_load.load_percent <= 100.0;
@@ -1421,7 +1422,7 @@ impl PlayerCharacterController {
                     };
                     if let Some(limit) = input.movement_limit {
                         self.speed = self.speed.min(limit);
-                        if limit <= tune.walk && !input.strafe {
+                        if limit == 0. || (limit <= tune.walk && !input.strafe) {
                             self.gait = if limit > 0. {
                                 LocomotionGait::Walk
                             } else {
@@ -1719,6 +1720,34 @@ mod tests {
         }
         assert!(player.grounded);
         (world, player)
+    }
+
+    #[test]
+    fn item_limit_bounds_sprint_run_and_strafe_even_at_speed() {
+        for limit in [0., 0.35] {
+            for (sprint, strafe) in [(true, false), (false, false), (true, true)] {
+                let (world, mut player) = flat_jump_world();
+                let mut input = LocomotionInput {
+                    move_stick: Vec2::Y,
+                    sprint,
+                    strafe,
+                    ..Default::default()
+                };
+                for _ in 0..30 {
+                    player.step_frame(&world, &input);
+                }
+                assert!(player.movement_speed() > limit);
+                input.movement_limit = Some(limit);
+                for _ in 0..30 {
+                    let before = player.position;
+                    player.step_frame(&world, &input);
+                    assert_eq!(player.movement_speed(), limit);
+                    assert_ne!(player.gait, LocomotionGait::Sprint);
+                    let distance = (player.position - before).with_y(0.).length();
+                    assert!((distance - limit * FIXED_DT_60HZ).abs() < 1e-5);
+                }
+            }
+        }
     }
 
     #[test]

@@ -603,12 +603,10 @@ impl ViewerApp<'_> {
         self.encounter.item_use.tick_60hz(
             &mut ctx,
             state,
-            ds2_core::apply_sotfs_analog_deadzone(input.move_stick).length_squared() > 0.,
+            self.player.movement_speed(),
+            self.player.tuning.sprint,
         );
-        input.movement_limit = self
-            .encounter
-            .item_use
-            .speed_limit(self.player.tuning.walk, self.player.tuning.sprint);
+        input.movement_limit = self.encounter.item_use.speed_limit();
         self.encounter
             .refresh_stats(&a.kit.loadout, &mut self.player);
     }
@@ -1035,21 +1033,28 @@ impl ViewerApp<'_> {
                 let mut sample_time_sec = sample_time_sec;
                 let mut transition = None;
                 if looping && let Some(root) = gait {
-                    let r = &assets.graph;
-                    self.gait_phase = (self.gait_phase + dt / base.duration).fract();
-                    let Some((pose, count)) =
-                        r.evaluate(root, self.gait_phase, |id, time, mirror| {
-                            let key = assets.clips_by_id.get(&(id as i32))?;
-                            let mut p = assets.sample_pose(Some(key), time, true);
-                            if mirror {
-                                assets.mirror_parry(&mut p);
-                            }
-                            Some(p)
-                        })
+                    let item = self.encounter.item_use.route();
+                    let r = item.map_or(&assets.graph, |route| &route.graph);
+                    if item.is_none() {
+                        self.gait_phase = (self.gait_phase + dt / base.duration).fract();
+                    }
+                    let Some((pose, count, stride)) = assets.sample_gait(r, root, self.gait_phase)
                     else {
                         unmapped("gait", Some(id));
                         return;
                     };
+                    if let Some(route) = item {
+                        let distance = route.speed * dt;
+                        let cycle = stride.length();
+                        let advance = if distance == 0. {
+                            0.
+                        } else if cycle > 1e-5 {
+                            distance / cycle
+                        } else {
+                            dt / base.duration
+                        };
+                        self.gait_phase = (self.gait_phase + advance).fract();
+                    }
                     target = pose;
                     layers = count;
                     assets.pose_summary = Some((root, count, id));
@@ -1516,6 +1521,7 @@ impl ViewerApp<'_> {
         }
         self.encounter.prepare(&mut self.player, &mut input);
         let [previous, previous_left] = self.encounter.attachments;
+        let before_motion = self.player.position;
         self.player
             .step_with_motion(&self.collision_world, &input, |player| {
                 action_motion(self.scene.player_assets.as_ref()?, player)
@@ -1546,6 +1552,12 @@ impl ViewerApp<'_> {
                 );
             }
         }
+        let delta = (self.player.position - before_motion).with_y(0.);
+        let local = glam::Quat::from_rotation_y(-self.player.facing_yaw) * delta;
+        self.encounter.item_use.set_motion(
+            delta.length() / FIXED_DT_60HZ,
+            local.x.atan2(local.z).to_degrees(),
+        );
         self.update_player_pose(input.move_stick);
         let [primary, secondary] = self.encounter.attachments;
         self.encounter.guard_item = if (self.encounter.blocking
