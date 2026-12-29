@@ -73,6 +73,9 @@ fn loads_majula_collision_and_player_character_with_weapon_from_retail() {
     );
 
     let player = load_player_assets(&vfs).expect("load player c0001 skeleton/weapon/clips");
+    let costs = player.level_up_costs();
+    assert!(!costs.rows.is_empty());
+    assert_eq!(costs.cost_for_next_level(1), Some(500));
     assert!(
         player.skeleton.bones.len() >= 50,
         "expected c0001 skeleton with >= 50 bones"

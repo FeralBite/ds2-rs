@@ -5,6 +5,7 @@ mod encounter;
 mod inventory;
 use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
 use ds2_core::ezstate::{EzStateRuntime, Input as EzInput, MapScripts};
+use ds2_core::stats::{LevelUpSession, SoulWallet};
 use ds2_vfs::{VfsPath, VirtualFileSystem};
 
 use ds2_core::equipment::{GearChange, ItemBag};
@@ -217,6 +218,9 @@ struct ViewerApp<'a> {
     npcs: Vec<NpcActorInstance>,
     ez: Option<EzStateRuntime<'a>>,
     bag: ItemBag,
+    wallet: SoulWallet,
+    level_up_ui: Option<LevelUpSession>,
+    level_stick: Option<Axis>,
     ez_input: EzInput,
     vfs: VirtualFileSystem,
     menu: EquipmentMenuState,
@@ -304,7 +308,7 @@ impl ViewerApp<'_> {
             player.clip_frames = assets.action_clip_frames();
             encounter.equip(assets, &mut player);
             println!(
-                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 Havel/previous armor, F7 consumables kit, F9 ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
+                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 Havel/previous armor, F7 consumables and souls, F9 ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
             );
         }
 
@@ -312,6 +316,9 @@ impl ViewerApp<'_> {
             npcs,
             ez: None,
             bag: Default::default(),
+            wallet: Default::default(),
+            level_up_ui: None,
+            level_stick: None,
             ez_input: Default::default(),
             vfs: VirtualFileSystem::new(),
             menu: Default::default(),
@@ -619,6 +626,50 @@ impl ViewerApp<'_> {
             a.kit.loadout.cycle_belt();
         }
     }
+    fn wallet(&self) -> &SoulWallet {
+        self.ez.as_ref().map_or(&self.wallet, |ez| &ez.world.wallet)
+    }
+    fn wallet_mut(&mut self) -> &mut SoulWallet {
+        self.ez
+            .as_mut()
+            .map_or(&mut self.wallet, |ez| &mut ez.world.wallet)
+    }
+
+    fn level_key(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        let (Some(ui), Some(a), Some(ez)) =
+            (&mut self.level_up_ui, &self.scene.player_assets, &self.ez)
+        else {
+            return;
+        };
+        match key {
+            ArrowUp | KeyW | ArrowDown | KeyS => {
+                let n = ui.base_attrs.as_array().len();
+                let current = if ui.focus_confirm {
+                    n
+                } else {
+                    ui.selected_attr
+                };
+                let next = (current + if matches!(key, ArrowUp | KeyW) { n } else { 1 }) % (n + 1);
+                ui.focus_confirm = next == n;
+                if !ui.focus_confirm {
+                    ui.selected_attr = next;
+                }
+            }
+            ArrowLeft | KeyA | ArrowRight | KeyD => {
+                let delta = if matches!(key, ArrowLeft | KeyA) {
+                    -1
+                } else {
+                    1
+                };
+                ui.step_attr(delta, &a.kit.level_up_costs, ez.world.wallet.souls);
+            }
+            Enter | NumpadEnter => self.ez_input.confirm = true,
+            Escape | Backspace => self.ez_input.cancel = true,
+            _ => {}
+        }
+    }
+
     fn ez_has_dialogue(&self) -> bool {
         self.ez.as_ref().is_some_and(|ez| ez.world.has_dialogue())
     }
@@ -628,6 +679,12 @@ impl ViewerApp<'_> {
 
     fn menu_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         use KeyCode::*;
+        if self.level_up_ui.is_some() {
+            if pressed && !repeat {
+                self.level_key(code);
+            }
+            return true;
+        }
         let open = self.menu.captures();
         if !open && self.camera_mode == CameraMode::ThirdPerson && code != F4 {
             let modal = self.ez_captures_menu();
@@ -692,6 +749,23 @@ impl ViewerApp<'_> {
             events.push(event);
         }
         for event in events {
+            if self.level_up_ui.is_some()
+                && let EventType::AxisChanged(axis, v, _) = event.event
+                && matches!(axis, Axis::LeftStickX | Axis::LeftStickY)
+            {
+                if v.abs() < 0.3 && self.level_stick == Some(axis) {
+                    self.level_stick = None;
+                } else if v.abs() > 0.65 && self.level_stick.is_none() {
+                    self.level_stick = Some(axis);
+                    self.level_key(match (axis, v > 0.) {
+                        (Axis::LeftStickX, true) => KeyCode::ArrowRight,
+                        (Axis::LeftStickX, false) => KeyCode::ArrowLeft,
+                        (_, true) => KeyCode::ArrowUp,
+                        _ => KeyCode::ArrowDown,
+                    });
+                }
+                continue;
+            }
             if let EventType::ButtonPressed(button, _) = event.event {
                 let menu = self.menu.captures() || self.ez_captures_menu();
                 let key = match button {
@@ -1370,11 +1444,33 @@ impl ViewerApp<'_> {
                     *ez.world.equipped_items.entry(gear.id()).or_default() += 1;
                 }
             }
-            ez.step(
-                FIXED_DT_60HZ,
-                self.player.foot_position(),
-                std::mem::take(&mut self.ez_input),
-            );
+            let input = std::mem::take(&mut self.ez_input);
+            ez.step(FIXED_DT_60HZ, self.player.foot_position(), input);
+            // Resolve input after the distance check, before refreshing the HUD.
+            if ez.world.service.is_none() {
+                self.level_up_ui = None;
+            } else if let Some(a) = &mut self.scene.player_assets {
+                if let Some(ui) = &self.level_up_ui {
+                    if input.cancel {
+                        ez.complete_service(false);
+                        self.level_up_ui = None;
+                    } else if input.confirm
+                        && let Some(attrs) = ui.commit(&a.kit.level_up_costs, &mut ez.world.wallet)
+                    {
+                        a.kit.loadout.attrs = attrs;
+                        self.encounter
+                            .refresh_stats(&a.kit.loadout, &mut self.player);
+                        ez.complete_service(true);
+                        self.level_up_ui = None;
+                    }
+                } else {
+                    self.level_stick = None;
+                    self.level_up_ui = Some(LevelUpSession::new(a.kit.loadout.attrs));
+                }
+            } else {
+                ez.complete_service(false);
+            }
+
             if let Some(a) = &mut self.scene.player_assets {
                 a.kit.loadout.sync_belt_with_bag(&ez.world.bag);
             }
@@ -1822,6 +1918,7 @@ impl ViewerApp<'_> {
         }
         self.input.mouse_delta = (0.0, 0.0);
 
+        let souls = self.wallet().souls;
         let (Some(renderer), Some(gpu_scene)) = (&mut self.renderer, &mut self.gpu_scene) else {
             return;
         };
@@ -1857,6 +1954,8 @@ impl ViewerApp<'_> {
                 a,
                 &self.menu,
                 Self::active_bag(&self.ez, &self.bag),
+                souls,
+                self.level_up_ui.as_ref(),
                 &self.player,
                 &self.encounter,
                 self.blender.guard_frame,
@@ -2053,6 +2152,8 @@ impl ApplicationHandler for ViewerApp<'_> {
                                     bag,
                                     &mut a.kit.loadout,
                                 );
+                                self.wallet_mut().grant_souls(50_000);
+                                let status = format!("Souls {} | {status}", self.wallet().souls);
                                 println!("{status}");
                                 self.kit_status = Some((Instant::now(), status));
                             }

@@ -237,6 +237,9 @@ impl MapScripts {
             for (id, r) in rows(&table("NpcEventParam")?, 4) {
                 let mut menu = vec![];
                 // Only expose actions with script result branches supported here.
+                if r[3] & 4 != 0 {
+                    menu.extend(option(&npc, 21));
+                }
                 if r[3] & 1 != 0 {
                     menu.extend(option(&npc, 16));
                 }

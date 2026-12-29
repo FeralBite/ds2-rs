@@ -10,6 +10,7 @@ type Mesh = (String, Flver2);
 #[derive(Clone, Debug)]
 pub(crate) struct Kit {
     pub loadout: PlayerLoadout,
+    pub level_up_costs: ds2_core::stats::LevelUpCostTable,
     face_masks: HashMap<u32, u64>,
     armor: [Option<ArmorPiece>; 4],
     ring: EquippedRing,
@@ -418,6 +419,7 @@ impl Kit {
             catalog.0[5].len()
         );
         Ok(Self {
+            level_up_costs: ds2_core::stats::LevelUpCostTable::parse(&table("PlayerLevelUpSouls")?),
             consumables: ds2_core::item_use::Consumables {
                 items: definitions,
                 active_item_effects: scripts("SpEffectActiveItem.emevd")?,
@@ -479,6 +481,9 @@ impl Kit {
 }
 
 impl LoadedPlayerAssets {
+    pub fn level_up_costs(&self) -> &ds2_core::stats::LevelUpCostTable {
+        &self.kit.level_up_costs
+    }
     fn motion_loadout(&self) -> PlayerLoadout {
         let mut l = self.kit.loadout.clone();
         ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply_left_variant(

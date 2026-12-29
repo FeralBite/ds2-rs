@@ -2,6 +2,148 @@
 //! stat bonus (`BNS`), and equip-load formulas.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const MAX_ATTRIBUTE_LEVEL: u32 = 99;
+pub const MAX_SOUL_LEVEL: u32 = 838;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoulWallet {
+    pub souls: u64,
+    pub soul_memory: u64,
+    pub spent_souls: BTreeMap<u32, u64>,
+}
+impl SoulWallet {
+    pub fn grant_souls(&mut self, amount: u64) {
+        self.souls = self.souls.saturating_add(amount);
+        self.soul_memory = self.soul_memory.saturating_add(amount);
+    }
+    pub fn try_spend_souls(&mut self, amount: u64) -> bool {
+        let Some(balance) = self.souls.checked_sub(amount) else {
+            return false;
+        };
+        self.souls = balance;
+        true
+    }
+    pub fn try_spend_at_merchant(&mut self, npc_event_id: u32, amount: u64) -> bool {
+        if !self.try_spend_souls(amount) {
+            return false;
+        }
+        let spent = self.spent_souls.entry(npc_event_id).or_default();
+        *spent = spent.saturating_add(amount);
+        true
+    }
+    pub fn deduct_souls_saturating(&mut self, amount: u64) {
+        self.souls = self.souls.saturating_sub(amount);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerLevelUpSoulsRecord {
+    pub soul_level_threshold: u16,
+    pub increased_souls_from_threshold: u32,
+    pub necessary_souls: u32,
+}
+#[derive(Clone, Default, Debug)]
+pub struct LevelUpCostTable {
+    pub rows: BTreeMap<u32, PlayerLevelUpSoulsRecord>,
+}
+impl LevelUpCostTable {
+    pub fn parse(p: &ds2_formats::ParamFile) -> Self {
+        if p.table().param_type != "CHR_LEVEL_UP_SOULS_PARAM" {
+            return Self::default();
+        }
+        let rows = crate::equipment::param_rows(p, 12)
+            .map(|(id, r)| {
+                (
+                    id,
+                    PlayerLevelUpSoulsRecord {
+                        soul_level_threshold: u16::from_le_bytes(r[..2].try_into().unwrap()),
+                        increased_souls_from_threshold: u32::from_le_bytes(
+                            r[4..8].try_into().unwrap(),
+                        ),
+                        necessary_souls: u32::from_le_bytes(r[8..12].try_into().unwrap()),
+                    },
+                )
+            })
+            .collect();
+        Self { rows }
+    }
+    pub fn cost_for_next_level(&self, current_sl: u32) -> Option<u64> {
+        if !(1..MAX_SOUL_LEVEL).contains(&current_sl) {
+            return None;
+        }
+        Some(self.rows.get(&current_sl)?.necessary_souls.into())
+    }
+    pub fn staged_cost(&self, base_sl: u32, target_sl: u32) -> Option<u64> {
+        if base_sl == 0 || !(base_sl..=MAX_SOUL_LEVEL).contains(&target_sl) {
+            return None;
+        }
+        (base_sl..target_sl).try_fold(0u64, |sum, l| sum.checked_add(self.cost_for_next_level(l)?))
+    }
+}
+
+#[derive(Debug)]
+pub struct LevelUpSession {
+    pub base_attrs: Attributes,
+    pub staged_attrs: Attributes,
+    pub selected_attr: usize,
+    pub focus_confirm: bool,
+}
+impl LevelUpSession {
+    pub fn new(base_attrs: Attributes) -> Self {
+        Self {
+            base_attrs,
+            staged_attrs: base_attrs,
+            selected_attr: 0,
+            focus_confirm: false,
+        }
+    }
+    pub fn step_attr(
+        &mut self,
+        delta: i32,
+        costs: &LevelUpCostTable,
+        available_souls: u64,
+    ) -> bool {
+        let mut attrs = self.staged_attrs.as_array();
+        let Some(value) = attrs.get_mut(self.selected_attr) else {
+            return false;
+        };
+        if self.focus_confirm {
+            return false;
+        }
+        if delta > 0
+            && *value < MAX_ATTRIBUTE_LEVEL
+            && self.staged_attrs.soul_level() < MAX_SOUL_LEVEL
+        {
+            *value += 1;
+            let next = Attributes::from_array(attrs);
+            if next.soul_level() == self.staged_attrs.soul_level()
+                || costs
+                    .staged_cost(self.base_attrs.soul_level(), next.soul_level())
+                    .is_none_or(|c| c > available_souls)
+            {
+                return false;
+            }
+        } else if delta < 0 && *value > self.base_attrs.as_array()[self.selected_attr] {
+            *value -= 1;
+        } else {
+            return false;
+        }
+        self.staged_attrs = Attributes::from_array(attrs);
+        true
+    }
+    pub fn has_staged_changes(&self) -> bool {
+        self.base_attrs != self.staged_attrs
+    }
+    pub fn total_cost(&self, costs: &LevelUpCostTable) -> Option<u64> {
+        costs.staged_cost(self.base_attrs.soul_level(), self.staged_attrs.soul_level())
+    }
+    pub fn commit(&self, costs: &LevelUpCostTable, wallet: &mut SoulWallet) -> Option<Attributes> {
+        (self.has_staged_changes() && wallet.try_spend_souls(self.total_cost(costs)?))
+            .then_some(self.staged_attrs)
+    }
+}
 
 /// Number of vulnerable startup frames at 30 Hz before backstep i-frames begin.
 pub const BACKSTEP_STARTUP_FRAMES_30FPS: u32 = 4;
@@ -43,6 +185,52 @@ impl Default for Attributes {
 }
 
 impl Attributes {
+    pub fn as_array(&self) -> [u32; 9] {
+        [
+            self.vigor,
+            self.endurance,
+            self.vitality,
+            self.attunement,
+            self.strength,
+            self.dexterity,
+            self.adaptability,
+            self.intelligence,
+            self.faith,
+        ]
+    }
+    pub fn from_array(
+        [
+            vigor,
+            endurance,
+            vitality,
+            attunement,
+            strength,
+            dexterity,
+            adaptability,
+            intelligence,
+            faith,
+        ]: [u32; 9],
+    ) -> Self {
+        Self {
+            vigor,
+            endurance,
+            vitality,
+            attunement,
+            strength,
+            dexterity,
+            adaptability,
+            intelligence,
+            faith,
+        }
+    }
+    pub fn soul_level(&self) -> u32 {
+        self.as_array()
+            .into_iter()
+            .fold(0, u32::saturating_add)
+            .saturating_sub(53)
+            .clamp(1, MAX_SOUL_LEVEL)
+    }
+
     /// Deprived starting class (Soul Level 1, all nine attributes at `6`).
     pub fn deprived() -> Self {
         Self {
@@ -499,4 +687,78 @@ mod tests {
         assert!(!attrs.can_powerstance(21, 12));
         assert!(!attrs.can_powerstance(20, 13));
     }
+}
+
+#[test]
+fn level_up_costs_and_atomic_commit() {
+    let row = [7, 0, 0, 0, 9, 0, 0, 0, 11, 0, 0, 0];
+    let other = [0, 0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0];
+    let bytes = ds2_formats::param::encode_param_table(
+        "CHR_LEVEL_UP_SOULS_PARAM",
+        1,
+        true,
+        false,
+        &[(1, None, &row), (2, None, &other)],
+    );
+    let costs = LevelUpCostTable::parse(&ds2_formats::ParamFile::parse(&bytes).unwrap());
+    assert_eq!(
+        costs.rows[&1],
+        PlayerLevelUpSoulsRecord {
+            soul_level_threshold: 7,
+            increased_souls_from_threshold: 9,
+            necessary_souls: 11
+        }
+    );
+    assert_eq!(costs.staged_cost(1, 3), Some(32));
+    assert_eq!(costs.staged_cost(1, 4), None);
+    let base = Attributes::deprived();
+    assert_eq!(base.soul_level(), 1);
+    let mut wallet = SoulWallet::default();
+    wallet.grant_souls(32);
+    {
+        let mut cancel = LevelUpSession::new(base);
+        assert!(cancel.step_attr(1, &costs, wallet.souls));
+    }
+    assert_eq!(base, Attributes::deprived());
+    assert_eq!(wallet.souls, 32);
+    let mut session = LevelUpSession::new(base);
+    assert_eq!(session.commit(&costs, &mut wallet), None);
+    assert!(!session.step_attr(-1, &costs, 32));
+    assert!(session.step_attr(1, &costs, 32));
+    session.selected_attr = 1;
+    assert!(!session.step_attr(1, &costs, 31));
+    assert!(session.step_attr(1, &costs, 32));
+    assert!(session.step_attr(-1, &costs, 32));
+    assert!(session.step_attr(1, &costs, 32));
+    assert_eq!(session.total_cost(&costs), Some(32));
+    assert_eq!(session.commit(&costs, &mut SoulWallet::default()), None);
+    let new = session.commit(&costs, &mut wallet).unwrap();
+    assert_eq!((new.vigor, new.endurance, new.soul_level()), (7, 7, 3));
+    assert_eq!((wallet.souls, wallet.soul_memory), (0, 32));
+    let cap = Attributes::from_array([99; 9]);
+    assert_eq!(cap.soul_level(), 838);
+    assert!(!LevelUpSession::new(cap).step_attr(1, &costs, u64::MAX));
+    let mut partial = LevelUpSession::new(Attributes { vigor: 99, ..base });
+    let mut costs = costs;
+    costs
+        .rows
+        .insert(partial.base_attrs.soul_level(), costs.rows[&1].clone());
+    assert!(!partial.step_attr(1, &costs, u64::MAX));
+    costs.rows.insert(838, costs.rows[&1].clone());
+    assert_eq!(costs.cost_for_next_level(838), None);
+}
+#[test]
+fn wallet_preserves_memory_and_tracks_spending() {
+    let mut w = SoulWallet::default();
+    w.grant_souls(40);
+    assert!(!w.try_spend_at_merchant(88, 41));
+    assert!(w.spent_souls.is_empty());
+    assert!(w.try_spend_at_merchant(88, 11));
+    assert!(w.try_spend_at_merchant(88, 12));
+    assert_eq!(w.spent_souls[&88], 23);
+    w.deduct_souls_saturating(20);
+    assert_eq!((w.souls, w.soul_memory), (0, 40));
+    w.grant_souls(u64::MAX);
+    w.grant_souls(1);
+    assert_eq!((w.souls, w.soul_memory), (u64::MAX, u64::MAX));
 }

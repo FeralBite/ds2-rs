@@ -25,6 +25,7 @@ pub(super) enum Condition {
     Time(f32),
     Region(u32, u32, bool),
     ItemCount(u32, i32, i32),
+    Souls(bool, i32, i32),
     Unsupported,
 }
 impl Host<'_> {
@@ -66,6 +67,23 @@ impl Host<'_> {
                     _ => false,
                 }
             }
+            Condition::Souls(memory, rhs, op) => {
+                let lhs = if memory {
+                    w.wallet.soul_memory
+                } else {
+                    w.wallet.souls
+                } as i128;
+                let rhs = i128::from(rhs);
+                match op {
+                    0 => lhs == rhs,
+                    1 => lhs != rhs,
+                    2 => lhs > rhs,
+                    3 => lhs >= rhs,
+                    4 => lhs < rhs,
+                    5 => lhs <= rhs,
+                    _ => false,
+                }
+            }
             Condition::Group(id) => self.group(id, depth, budget),
             Condition::Flag(id, on) => (w.flags.read(id) != 0) == on,
             Condition::InMap(on) => on,
@@ -89,6 +107,49 @@ impl Host<'_> {
             }
             _ => false,
         }
+    }
+    // Until character AI supplies the flag, acknowledge only an unambiguous
+    // single-exit synchronization test. Query IDs precede arguments on the stack.
+    fn sync_value(&self, slot: i32) -> Option<i32> {
+        use ds2_formats::esd::{EsdBinaryOp, EsdOp::*, decode_bytecode};
+        let at = self.local.last?;
+        let state = self
+            .data
+            .file(self.local.event)?
+            .state_groups
+            .get(&at.group)?
+            .states
+            .get(&at.state)?;
+        let [exit] = state.conditions.as_slice() else {
+            return None;
+        };
+        if !exit.subconditions.is_empty() {
+            return None;
+        }
+        let ops = decode_bytecode(&exit.evaluator).ok()?;
+        if ops.contains(&PushInt(132004)) {
+            return None;
+        }
+        ops.iter().enumerate().find_map(|(i, _)| match &ops[i..] {
+            [
+                PushInt(130371),
+                PushInt(key),
+                CallEnvQuery { argc: 1 },
+                PushInt(value),
+                BinaryOp(EsdBinaryOp::Equal),
+                ..,
+            ]
+            | [
+                PushInt(130371),
+                PushInt(key),
+                CallEnvQuery { argc: 1 },
+                ContinueIfFalse,
+                PushInt(value),
+                BinaryOp(EsdBinaryOp::Equal),
+                ..,
+            ] if *key == slot => Some(*value),
+            _ => None,
+        })
     }
     fn unknown(&mut self, k: Syscall) {
         let count = self.debug.unhandled.entry(k).or_default();
@@ -365,7 +426,7 @@ impl EsdBindingRegistry {
             d.line_id = None;
             d.talk_anim_id = None;
             d.kind = WindowKind::None;
-            d.max_distance = None;
+            d.max_distance = a.first().map(number).filter(|&r| r > 0.);
             d.choices = choices;
             d.selected = 0;
         });
@@ -374,8 +435,65 @@ impl EsdBindingRegistry {
                 d.choices.clear()
             }
         });
-        for id in [130463, 130464] {
-            r.command(1, id, |h, _| h.local.result = 0);
+        r.command(1, 130463, |h, _| {
+            h.local.result = 0;
+            h.local.usage_result = 0;
+        });
+        r.command(1, 130464, |h, _| h.local.result = 0);
+        r.command(1, 130465, |h, _| h.local.usage_result = 0);
+        r.query(0, 130453, |h, _| Int(h.local.usage_result));
+        r.command(1, 130455, |h, a| {
+            h.world.service = (arg(a, 2) == 1).then(|| ActiveServiceMenu {
+                event_id: h.local.event.id,
+                speaker: h.owner(),
+                kind: ServiceMenuKind::LevelUp,
+                max_distance: h
+                    .data
+                    .guides
+                    .get(&(arg(a, 1) as u32))
+                    .map(|g| g.1)
+                    .filter(|&r| r > 0.),
+            });
+        });
+        r.query(0, 130434, |h, _| {
+            Int(i32::from(
+                h.world
+                    .service
+                    .is_some_and(|s| s.kind == ServiceMenuKind::LevelUp),
+            ))
+        });
+        r.query(0, 130371, |h, a| {
+            let [Int(slot)] = a else { return Int(0) };
+            Int(h
+                .world
+                .own_ezstate_flags
+                .get(&(h.owner(), *slot))
+                .copied()
+                .or_else(|| h.sync_value(*slot))
+                .unwrap_or_default())
+        });
+        r.query(0, 132211, |h, _| {
+            Int(h.world.wallet.souls.min(i32::MAX as u64) as i32)
+        });
+        r.query(0, 132212, |h, _| {
+            Int(h.world.wallet.soul_memory.min(i32::MAX as u64) as i32)
+        });
+        r.command(1, 132211, |h, a| {
+            let delta = arg(a, 0);
+            if delta < 0 {
+                h.world
+                    .wallet
+                    .deduct_souls_saturating(delta.unsigned_abs().into())
+            } else {
+                h.world.wallet.grant_souls(delta as u64)
+            }
+        });
+        for (id, memory) in [(140701, false), (140702, true)] {
+            r.command(1, id, move |h, a| {
+                if let [Int(group), Int(rhs), Int(op), ..] = a {
+                    h.add(*group, Condition::Souls(memory, *rhs, *op));
+                }
+            });
         }
         r.query(0, 130451, |h, _| {
             Int(i32::from(

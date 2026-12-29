@@ -698,3 +698,212 @@ fn object_guide_suppression_and_script_values() {
     assert_eq!(rt.world.prompt.unwrap().entity, 42);
     assert!(rt.debug.unhandled.is_empty());
 }
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation configuration"]
+fn retail_herald_level_up_returns_to_menu() {
+    let vfs = ds2_vfs::VirtualFileSystem::from_env(None).unwrap();
+    let map = MapScripts::load("m10_04_00_00", "english", |p| {
+        vfs.read_decompressed(&ds2_vfs::VfsPath::parse(p).ok()?)
+            .ok()
+    })
+    .unwrap();
+    let mut rt = EzStateRuntime::new(&map);
+    let p = map.generators[&205];
+    let level_row = |rt: &EzStateRuntime<'_>| {
+        rt.world
+            .dialogue
+            .as_ref()?
+            .choices
+            .iter()
+            .position(|c| c.result == 21)
+    };
+    for _ in 0..900 {
+        if level_row(&rt).is_some() {
+            break;
+        }
+        let input = if rt.world.has_dialogue()
+            || rt.world.prompt.as_ref().is_some_and(|q| q.entity == 205)
+        {
+            YES
+        } else {
+            IDLE
+        };
+        rt.step(DT, p, input);
+    }
+    for commit in [false, true] {
+        let row = level_row(&rt).unwrap_or_else(|| {
+            panic!(
+                "no level up choice {:?} {:?}",
+                rt.debug.focused, rt.world.dialogue
+            )
+        });
+        rt.step(
+            DT,
+            p,
+            Input {
+                movement: row as i32,
+                ..YES
+            },
+        );
+        for _ in 0..300 {
+            if rt.world.service.is_some() {
+                break;
+            }
+            rt.step(DT, p, IDLE);
+        }
+        assert_eq!(
+            rt.world.service.map(|s| s.kind),
+            Some(ServiceMenuKind::LevelUp),
+            "{:?}",
+            rt.debug.focused
+        );
+        rt.complete_service(commit);
+        let mut sync = false;
+        for _ in 0..400 {
+            rt.step(DT, p, IDLE);
+            sync |= rt.debug.focused.is_some_and(|at| at.state == 8);
+            if level_row(&rt).is_some() {
+                break;
+            }
+        }
+        assert!(level_row(&rt).is_some(), "stuck at {:?}", rt.debug.focused);
+        assert_eq!(sync, commit);
+    }
+}
+
+fn sync_test() -> Vec<u8> {
+    let mut expr = call(130371, &[43]);
+    expr.push(0xa6);
+    expr.extend(literal(37));
+    expr.push(0x95);
+    expr
+}
+
+#[test]
+fn npc_level_up_handoff() {
+    for action in [Some(false), Some(true), None] {
+        let mut selected = query(130452);
+        selected.extend(literal(21));
+        selected.push(0x95);
+        let mut branch = state(3, vec![cmd(1, 130464, &[])], query(130453));
+        let mut canceled = branch.conditions[0].clone();
+        canceled.evaluator = closed(130453);
+        canceled.target_state = Some(6);
+        branch.conditions.push(canceled);
+        let mut data = fixture(
+            true,
+            vec![
+                state(0, vec![cmd(1, 130408, &[9, 77])], query(132003)),
+                state(
+                    1,
+                    vec![cmd(1, 130407, &[]), cmd(1, 130461, &[5, 0, 0, 72])],
+                    selected,
+                ),
+                state(2, vec![cmd(1, 130455, &[0, 77, 1])], closed(130434)),
+                branch,
+                state(4, vec![], sync_test()),
+                state(5, vec![cmd(1, 130101, &[81, 1])], vec![]),
+                state(6, vec![cmd(1, 130101, &[82, 1])], vec![]),
+            ],
+        );
+        data.generators.insert(42, Vec3::ZERO);
+        data.guides.insert(77, (label(50), 2., 1.));
+        data.menus.insert(
+            72,
+            vec![Choice {
+                result: 21,
+                label: label(322),
+            }],
+        );
+        let mut rt = EzStateRuntime::new(&data);
+        for input in [IDLE, IDLE, YES] {
+            rt.step(DT, Vec3::ZERO, input);
+        }
+        assert_eq!(rt.world.dialogue.as_ref().unwrap().max_distance, Some(5.));
+        for input in [YES, IDLE, BACK, YES] {
+            rt.step(DT, Vec3::ZERO, input);
+            assert!(rt.world.captures() && rt.world.captures_menu());
+            assert_eq!(rt.world.service.unwrap().max_distance, Some(2.));
+            assert_eq!(rt.debug.focused.unwrap().state, 2);
+        }
+        let Some(commit) = action else {
+            rt.step(DT, Vec3::X * 3., YES);
+            assert!(rt.world.service.is_none() && rt.focus.is_none());
+            assert!(!rt.world.captures());
+            continue;
+        };
+        rt.complete_service(commit);
+        rt.step(DT, Vec3::ZERO, IDLE);
+        assert_eq!(rt.world.flags.read(81), i64::from(commit));
+        assert_eq!(rt.world.flags.read(82), i64::from(!commit));
+    }
+}
+
+#[test]
+fn sync_requires_single_non_hostile_exit_and_no_explicit_flag() {
+    for case in [
+        "single",
+        "plain",
+        "hostile",
+        "hostile_arg",
+        "multiple",
+        "explicit",
+    ] {
+        let mut test = sync_test();
+        if case == "plain" {
+            test.retain(|&b| b != 0xa6);
+        }
+        if case.starts_with("hostile") {
+            test.extend(call(132004, if case == "hostile" { &[] } else { &[8] }));
+            test.push(0x99);
+        }
+        let mut start = state(0, vec![], test);
+        if case == "multiple" {
+            start.conditions.push(start.conditions[0].clone());
+        }
+        let data = fixture(
+            false,
+            vec![start, state(1, vec![cmd(1, 130101, &[81, 1])], vec![])],
+        );
+        let mut rt = EzStateRuntime::new(&data);
+        if case == "explicit" {
+            rt.world.own_ezstate_flags.insert((42, 43), 0);
+        }
+        rt.step(DT, Vec3::ZERO, IDLE);
+        assert_eq!(
+            rt.world.flags.read(81),
+            i64::from(matches!(case, "single" | "plain")),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn soul_commands_compare_balance_and_memory_separately() {
+    for (op, rhs) in [(0, 10), (1, 11), (2, 9), (3, 10), (4, 11), (5, 10)] {
+        let data = fixture(
+            false,
+            vec![
+                state(
+                    0,
+                    vec![
+                        cmd(1, 132211, &[30]),
+                        cmd(1, 132211, &[-20]),
+                        cmd(1, 140701, &[9, rhs, op, 0]),
+                        cmd(1, 140702, &[9, 30, 0, 0]),
+                    ],
+                    call(140001, &[9]),
+                ),
+                state(1, vec![cmd(1, 130101, &[81, 1])], vec![]),
+            ],
+        );
+        let mut rt = EzStateRuntime::new(&data);
+        rt.step(DT, Vec3::ZERO, IDLE);
+        assert_eq!(rt.world.flags.read(81), 1, "comparison {op}");
+        assert_eq!(
+            (rt.world.wallet.souls, rt.world.wallet.soul_memory),
+            (10, 30)
+        );
+    }
+}

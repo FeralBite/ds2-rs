@@ -10,6 +10,9 @@ const INK: Color = [0.017, 0.015, 0.013, 0.94];
 const PAPER: Color = [0.86, 0.81, 0.68, 1.];
 const BLUE: Color = [0.27, 0.66, 1., 1.];
 const RED: Color = [1., 0.22, 0.14, 1.];
+const ATTRIBUTES: [&str; 9] = [
+    "VGR", "END", "VIT", "ATN", "STR", "DEX", "ADP", "INT", "FTH",
+];
 const LABELS: [&str; 24] = [
     "R1", "R2", "R3", "L1", "L2", "L3", "HEAD", "CHEST", "HANDS", "LEGS", "RING 1", "RING 2",
     "RING 3", "RING 4", "BELT 1", "BELT 2", "BELT 3", "BELT 4", "BELT 5", "BELT 6", "BELT 7",
@@ -191,6 +194,149 @@ impl Canvas<'_> {
             );
         }
     }
+    fn level_up(
+        &mut self,
+        ui: &LevelUpSession,
+        assets: &LoadedPlayerAssets,
+        enc: &Encounter,
+        souls: u64,
+    ) {
+        let x = (self.layout.width - 1080.) / 2.;
+        let y = (self.layout.height - 642.) / 2.;
+        self.rect(x, y, 1080., 642., INK);
+        self.sprite(4, [x, y, 1080., 642.], [15., 6., 879., 543.]);
+        let x = x + 50.;
+        self.text(x, y + 30., 3., "LEVEL UP", GOLD);
+        let costs = &assets.kit.level_up_costs;
+        let total = ui.total_cost(costs).unwrap_or_default();
+        let level = ui.staged_attrs.soul_level();
+        let next = costs.cost_for_next_level(level);
+        let remaining = souls.saturating_sub(total);
+        for (i, line) in [
+            format!("Level             {} > {level}", ui.base_attrs.soul_level()),
+            format!("Held Souls        {souls}"),
+            format!("Remaining Souls   {remaining}"),
+            format!("Required Souls    {total}"),
+            format!(
+                "Next Level        {}",
+                next.map_or_else(|| "-".into(), |v| v.to_string())
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.text(
+                x,
+                y + 78. + i as f32 * 27.,
+                2.,
+                line,
+                if i == 4 && next.is_some_and(|v| v > remaining) {
+                    RED
+                } else {
+                    PAPER
+                },
+            );
+        }
+        for (i, label) in ATTRIBUTES.iter().enumerate() {
+            let row = y + 232. + i as f32 * 33.;
+            let old = ui.base_attrs.as_array()[i];
+            let new = ui.staged_attrs.as_array()[i];
+            let selected = !ui.focus_confirm && ui.selected_attr == i;
+            if selected {
+                self.rect(x - 10., row - 6., 400., 27., [0.52, 0.32, 0.1, 0.6]);
+            }
+            self.text(x, row, 2., &format!("{label}           {old:>3}  >"), PAPER);
+            self.text(
+                x + 268.,
+                row,
+                2.,
+                &format!("{new:>3}"),
+                if new > old { BLUE } else { PAPER },
+            );
+            if selected {
+                self.text(x + 336., row, 2., "< >", GOLD);
+            }
+        }
+        self.text(
+            x,
+            y + 544.,
+            2.,
+            "[ Confirm ]",
+            if ui.focus_confirm { GOLD } else { PAPER },
+        );
+        self.text(
+            x,
+            y + 598.,
+            1.8,
+            "Up/Down  Select     Left/Right  Adjust     Enter/A  Confirm     Esc/B  Cancel",
+            GOLD,
+        );
+        let before = &assets.kit.loadout;
+        let mut after = before.clone();
+        after.attrs = ui.staged_attrs;
+        let active = Some(&enc.sp_effects);
+        let preview = |l: &PlayerLoadout| {
+            let stats =
+                ds2_core::stats::DerivedStats::from_attributes(&l.effective_attrs_with(active));
+            let (d, load) = l.defense_and_load_with(active);
+            let (hp, st) = l.derived_maxima_with(active);
+            let ar = |left| {
+                let hand = if left { l.left[0] } else { l.right[0] }.unwrap_or_else(|| l.unarmed());
+                let two = l.two_handed()
+                    && left == (l.stance() == ds2_core::equipment::WeaponStance::TwoHandedLeft);
+                l.rating_with(hand, two, active).total_display() as f32
+            };
+            (
+                load.roll_tier,
+                [
+                    hp as f32,
+                    st,
+                    load.load_percent,
+                    stats.agility as f32,
+                    stats.roll_iframes_60fps as f32,
+                    d.max_poise,
+                    d.physical_def,
+                    d.elemental_def[0],
+                    d.elemental_def[1],
+                    d.elemental_def[2],
+                    d.elemental_def[3],
+                    ar(false),
+                    ar(true),
+                ],
+            )
+        };
+        let (tier, old) = preview(before);
+        let (new_tier, new) = preview(&after);
+        let u = x + 510.;
+        self.text(u, y + 32., 2., "PLAYER STATUS", GOLD);
+        for (i, title) in [
+            "Max HP",
+            "Max Stamina",
+            "Equip Load %",
+            "Agility",
+            "Roll i-f (60Hz)",
+            "Poise",
+            "Physical DEF",
+            "Magic DEF",
+            "Fire DEF",
+            "Lightning DEF",
+            "Dark DEF",
+            "Right Hand AR",
+            "Left Hand AR",
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.field(u, y + 78. + i as f32 * 35., title, old[i], new[i], i == 2);
+        }
+        self.text(
+            u,
+            y + 544.,
+            2.,
+            &format!("Roll  {tier:?} > {new_tier:?}"),
+            if tier == new_tier { PAPER } else { BLUE },
+        );
+    }
     fn menu(
         &mut self,
         m: &EquipmentMenuState,
@@ -243,6 +389,18 @@ impl Canvas<'_> {
         }
         self.sprite(4, [x, y, 1216., 642.], [15., 6., 879., 543.]);
         self.text(x + 30., y + 22., 3., EquipmentMenuState::TABS[m.tab], GOLD);
+        if matches!(
+            m.mode,
+            MenuMode::PlayerStatus | MenuMode::SlotSelect | MenuMode::ItemPicker
+        ) {
+            self.text(
+                x + 520.,
+                y + 28.,
+                2.,
+                &format!("Soul Level {}", l.attrs.soul_level()),
+                GOLD,
+            );
+        }
         if m.mode == MenuMode::Inventory {
             let items = m.browser_with_bag(c, Some(self.bag));
             self.text(
@@ -292,24 +450,8 @@ impl Canvas<'_> {
             let a = l.effective_attrs_with(active);
             let e = l.effects_with(active);
             let (d, b) = l.defense_and_load_with(active);
-            let (hp, st) = l.maxima_with(encounter::PLAYER_HP, 100., active);
-            for (i, (label, v)) in [
-                "VGR", "END", "VIT", "ATN", "STR", "DEX", "ADP", "INT", "FTH",
-            ]
-            .into_iter()
-            .zip([
-                a.vigor,
-                a.endurance,
-                a.vitality,
-                a.attunement,
-                a.strength,
-                a.dexterity,
-                a.adaptability,
-                a.intelligence,
-                a.faith,
-            ])
-            .enumerate()
-            {
+            let (hp, st) = l.derived_maxima_with(active);
+            for (i, (label, v)) in ATTRIBUTES.into_iter().zip(a.as_array()).enumerate() {
                 self.text(
                     x + 45.,
                     y + 93. + i as f32 * 42.,
@@ -498,8 +640,8 @@ impl Canvas<'_> {
                 BLUE
             },
         );
-        let (hp, stamina) = l.maxima(encounter::PLAYER_HP, 100.);
-        let (new_hp, new_stamina) = after.maxima(encounter::PLAYER_HP, 100.);
+        let (hp, stamina) = l.derived_maxima();
+        let (new_hp, new_stamina) = after.derived_maxima();
         let rate =
             ds2_core::physics::PLAYER_REGEN_BASE / ds2_core::stats::BASE_STAMINA_REGEN_PER_SEC;
         for (i, (title, old, new, lower)) in [
@@ -570,12 +712,7 @@ impl Canvas<'_> {
             self.field(u, y + 398. + i as f32 * 21., title, before, next, false);
         }
         let mut pos = x + 25.;
-        for (i, label) in [
-            "VGR", "END", "VIT", "ATN", "STR", "DEX", "ADP", "INT", "FTH",
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (i, label) in ATTRIBUTES.iter().enumerate() {
             let delta = new.attributes[i] - old.attributes[i];
             if delta != 0 {
                 self.text(
@@ -617,6 +754,8 @@ pub(super) fn draw(
     assets: &LoadedPlayerAssets,
     m: &EquipmentMenuState,
     bag: &ItemBag,
+    souls: u64,
+    level: Option<&LevelUpSession>,
     p: &PlayerCharacterController,
     enc: &Encounter,
     guard_frame: Option<u32>,
@@ -634,6 +773,10 @@ pub(super) fn draw(
     };
     let l = &assets.kit.loadout;
     let catalog = &assets.kit.catalog;
+    if let Some(level) = level {
+        ui.level_up(level, assets, enc, souls);
+        return;
+    }
     if m.captures() {
         ui.menu(m, l, catalog, enc, p.stamina);
         return;
@@ -679,7 +822,7 @@ pub(super) fn draw(
         ui.sprite(3, [w - x, h - 72., width, 42.], [u, 1., span, 35.]);
     }
     ui.sprite(3, [w - 242., h - 66., 30., 30.], [0., 38., 26., 26.]);
-    ui.text(w - 198., h - 58., 2., "Souls       0", PAPER);
+    ui.text(w - 198., h - 58., 2., &format!("Souls {souls:>7}"), PAPER);
     if debug {
         ui.rect(
             65.,
@@ -948,6 +1091,8 @@ fn retail_hud_and_picker_render_offscreen() {
                 ..Default::default()
             },
             &bag,
+            0,
+            None,
             &p,
             &enc,
             None,
