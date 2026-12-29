@@ -93,40 +93,57 @@ impl InventoryCatalog {
 pub struct SpEffectEvaluator;
 impl SpEffectEvaluator {
     pub fn evaluate(l: &PlayerLoadout) -> RingEffectModifiers {
-        let mut out = RingEffectModifiers::default();
-        for e in l
-            .rings
+        Self::evaluate_with(l, None)
+    }
+    pub fn evaluate_with(
+        l: &PlayerLoadout,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> RingEffectModifiers {
+        l.rings
             .iter()
             .flatten()
             .map(|(_, e)| e)
             .chain(l.armor.iter().flatten().map(|(a, _)| &a.effect))
+            .copied()
+            .chain(active.map(|r| r.combined_modifiers()))
+            .fold(RingEffectModifiers::default(), Self::combine)
+    }
+    pub fn combine(mut out: RingEffectModifiers, e: RingEffectModifiers) -> RingEffectModifiers {
+        for (v, b) in out.status_resist.iter_mut().zip(e.status_resist) {
+            *v += b;
+        }
+        if let Some(mult) = e.incoming_damage_mult {
+            out.incoming_damage_mult = Some(out.incoming_damage_mult.unwrap_or(1.) * mult);
+        }
+        for (v, b) in out.attributes.iter_mut().zip(e.attributes) {
+            *v = v.saturating_add(b);
+        }
+        for i in 0..5 {
+            out.attack[i] += e.attack[i];
+            out.attack_ratio[i] = (1. + out.attack_ratio[i]) * (1. + e.attack_ratio[i]) - 1.;
+        }
+        for (v, b) in out
+            .bonus_elemental_def
+            .iter_mut()
+            .zip(e.bonus_elemental_def)
         {
-            for (v, b) in out.attributes.iter_mut().zip(e.attributes) {
-                *v += b;
-            }
-            for i in 0..5 {
-                out.attack[i] += e.attack[i];
-                out.attack_ratio[i] = (1. + out.attack_ratio[i]) * (1. + e.attack_ratio[i]) - 1.;
-            }
-            for (v, b) in out
-                .bonus_elemental_def
-                .iter_mut()
-                .zip(e.bonus_elemental_def)
-            {
-                *v += b;
-            }
-            out.physical_def += e.physical_def;
-            out.bonus_poise += e.bonus_poise;
-            out.hp_per_second += e.hp_per_second;
-            out.recovery_flat += e.recovery_flat;
-            out.stamina_regen_bonus_ratio += e.stamina_regen_bonus_ratio;
-            for (v, b) in [
-                (&mut out.hp_bonus_ratio, e.hp_bonus_ratio),
-                (&mut out.stamina_bonus_ratio, e.stamina_bonus_ratio),
-                (&mut out.equip_load_bonus_ratio, e.equip_load_bonus_ratio),
-            ] {
-                *v = (1. + *v) * (1. + b) - 1.;
-            }
+            *v += b;
+        }
+        out.physical_def += e.physical_def;
+        out.bonus_poise += e.bonus_poise;
+        out.hp_per_second += e.hp_per_second;
+        out.recovery_flat += e.recovery_flat;
+        out.stamina_regen_bonus_ratio += e.stamina_regen_bonus_ratio;
+        for (v, b) in [
+            (
+                &mut out.outgoing_damage_bonus_ratio,
+                e.outgoing_damage_bonus_ratio,
+            ),
+            (&mut out.hp_bonus_ratio, e.hp_bonus_ratio),
+            (&mut out.stamina_bonus_ratio, e.stamina_bonus_ratio),
+            (&mut out.equip_load_bonus_ratio, e.equip_load_bonus_ratio),
+        ] {
+            *v = (1. + *v) * (1. + b) - 1.;
         }
         out
     }
@@ -147,9 +164,21 @@ impl PlayerLoadout {
         ]
     }
     pub fn effects(&self) -> RingEffectModifiers {
-        SpEffectEvaluator::evaluate(self)
+        self.effects_with(None)
+    }
+    pub fn effects_with(
+        &self,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> RingEffectModifiers {
+        SpEffectEvaluator::evaluate_with(self, active)
     }
     pub fn effective_attrs(&self) -> Attributes {
+        self.effective_attrs_with(None)
+    }
+    pub fn effective_attrs_with(
+        &self,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> Attributes {
         let mut a = self.attrs;
         for (v, b) in [
             &mut a.vigor,
@@ -163,15 +192,23 @@ impl PlayerLoadout {
             &mut a.faith,
         ]
         .into_iter()
-        .zip(self.effects().attributes)
+        .zip(self.effects_with(active).attributes)
         {
             *v = v.saturating_add_signed(b).min(99);
         }
         a
     }
     pub fn rating(&self, w: EquippedWeapon, two: bool) -> AttackRatingBreakdown {
-        let mut r = w.rating(self.effective_attrs(), two);
-        let e = self.effects();
+        self.rating_with(w, two, None)
+    }
+    pub fn rating_with(
+        &self,
+        w: EquippedWeapon,
+        two: bool,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> AttackRatingBreakdown {
+        let mut r = w.rating(self.effective_attrs_with(active), two);
+        let e = self.effects_with(active);
         for (i, v) in [
             &mut r.physical,
             &mut r.magic,
@@ -182,12 +219,21 @@ impl PlayerLoadout {
         .into_iter()
         .enumerate()
         {
-            *v = (*v * (1. + e.attack_ratio[i]) + e.attack[i]).max(0.);
+            *v = (*v * (1. + e.attack_ratio[i]) + e.attack[i]).max(0.)
+                * (1. + e.outgoing_damage_bonus_ratio);
         }
         r
     }
     pub fn packet(&self, w: EquippedWeapon, two: bool) -> crate::DamagePacket {
-        self.rating(w, two).to_damage_packet(
+        self.packet_with(w, two, None)
+    }
+    pub fn packet_with(
+        &self,
+        w: EquippedWeapon,
+        two: bool,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> crate::DamagePacket {
+        self.rating_with(w, two, active).to_damage_packet(
             w.spec.physical_type,
             w.spec.poise_damage,
             w.spec.counter_strength,
@@ -195,14 +241,22 @@ impl PlayerLoadout {
     }
 
     pub fn maxima(&self, base_hp: i32, base_stamina: f32) -> (i32, f32) {
+        self.maxima_with(base_hp, base_stamina, None)
+    }
+    pub fn maxima_with(
+        &self,
+        base_hp: i32,
+        base_stamina: f32,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> (i32, f32) {
         let (mut hp, mut stamina) = (base_hp as f32, base_stamina);
-        let a = self.effective_attrs();
+        let a = self.effective_attrs_with(active);
         hp += DerivedStats::compute_max_hp(&a) as f32
             - DerivedStats::compute_max_hp(&self.attrs) as f32;
         stamina += DerivedStats::compute_max_stamina(a.endurance) as f32
             - DerivedStats::compute_max_stamina(self.attrs.endurance) as f32;
         {
-            let effect = self.effects();
+            let effect = self.effects_with(active);
             hp *= 1. + effect.hp_bonus_ratio;
             stamina *= 1. + effect.stamina_bonus_ratio;
         }

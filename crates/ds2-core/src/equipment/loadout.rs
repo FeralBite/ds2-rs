@@ -395,6 +395,12 @@ impl PlayerLoadout {
         )
     }
     pub fn defense_and_load(&self) -> (DefenseProfile, EquipLoadState) {
+        self.defense_and_load_with(None)
+    }
+    pub fn defense_and_load_with(
+        &self,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> (DefenseProfile, EquipLoadState) {
         let weight = self
             .right
             .iter()
@@ -409,7 +415,13 @@ impl PlayerLoadout {
             .map(|(a, r)| (a, r, 0))
             .collect();
         let rings: Vec<_> = self.rings.iter().flatten().map(|(a, r)| (a, r)).collect();
-        aggregate_armor_and_rings(&self.effective_attrs(), weight, &armor, &rings)
+        defense_from_effects(
+            &self.effective_attrs_with(active),
+            weight,
+            &armor,
+            &rings,
+            self.effects_with(active),
+        )
     }
 }
 

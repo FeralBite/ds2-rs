@@ -910,6 +910,12 @@ impl RingParamRecord {
 pub struct RingEffectModifiers {
     pub attributes: [i32; 9],
     pub attack: [f32; 5],
+    #[serde(default)]
+    pub status_resist: [f32; 4],
+    #[serde(default)]
+    pub outgoing_damage_bonus_ratio: f32,
+    #[serde(default)]
+    pub incoming_damage_mult: Option<f32>,
     pub attack_ratio: [f32; 5],
     pub physical_def: f32,
     pub recovery_flat: f32,
@@ -1010,6 +1016,20 @@ pub fn aggregate_armor_and_rings(
     armors: &[(&ArmorParamRecord, &ArmorReinforceRecord, u32)],
     rings: &[(&RingParamRecord, &RingEffectModifiers)],
 ) -> (crate::combat::DefenseProfile, EquipLoadState) {
+    let effects = rings
+        .iter()
+        .map(|(_, m)| **m)
+        .chain(armors.iter().map(|(a, _, _)| a.effect))
+        .fold(RingEffectModifiers::default(), SpEffectEvaluator::combine);
+    defense_from_effects(attrs, extra_weapon_weight, armors, rings, effects)
+}
+fn defense_from_effects(
+    attrs: &Attributes,
+    extra_weapon_weight: f32,
+    armors: &[(&ArmorParamRecord, &ArmorReinforceRecord, u32)],
+    rings: &[(&RingParamRecord, &RingEffectModifiers)],
+    mods: RingEffectModifiers,
+) -> (crate::combat::DefenseProfile, EquipLoadState) {
     let derived = DerivedStats::from_attributes(attrs);
     let mut phys = [derived.natural_physical_def as f32; 4];
     let mut elem = [0.0f32; 4];
@@ -1026,31 +1046,17 @@ pub fn aggregate_armor_and_rings(
         }
     }
 
-    let mut load_mults = Vec::with_capacity(rings.len());
-    let mut stam_bonus = 0.0f32;
-    let mut recovery_flat = 0.;
-    for (ring, _) in rings {
-        weight += ring.weight;
+    weight += rings.iter().map(|(r, _)| r.weight).sum::<f32>();
+    for v in &mut phys {
+        *v += mods.physical_def;
     }
-    for mods in rings
-        .iter()
-        .map(|(_, m)| *m)
-        .chain(armors.iter().map(|(a, _, _)| &a.effect))
-    {
-        for v in &mut phys {
-            *v += mods.physical_def;
-        }
-        recovery_flat += mods.recovery_flat;
-        poise += mods.bonus_poise;
-        stam_bonus += mods.stamina_regen_bonus_ratio;
-        if mods.equip_load_bonus_ratio != 0.0 {
-            load_mults.push(1.0 + mods.equip_load_bonus_ratio);
-        }
-        for i in 0..4 {
-            elem[i] += mods.bonus_elemental_def[i];
-        }
+    poise += mods.bonus_poise;
+    for (v, b) in elem.iter_mut().zip(mods.bonus_elemental_def) {
+        *v += b
     }
-
+    let load_mults = [1. + mods.equip_load_bonus_ratio];
+    let stam_bonus = mods.stamina_regen_bonus_ratio;
+    let recovery_flat = mods.recovery_flat;
     let defense = crate::combat::DefenseProfile {
         physical_def: phys[0],
         slash_def: Some(phys[1]),
@@ -1072,7 +1078,94 @@ pub fn aggregate_armor_and_rings(
 mod loadout;
 pub use loadout::*;
 
-mod items;
-pub use items::*;
+pub mod items;
+pub(crate) use items::param_rows;
+pub use items::{
+    AgilitySpeedTable, BagEntries, EstusMaxReinforceRecord, ItemBag, ItemLotRecord,
+    ItemParamRecord, ItemTypeRecord, ItemUsageRecord, join_flask_levels,
+};
 mod inventory;
 pub use inventory::*;
+
+/// Compatibility input for callers constructing entries without reinforcement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BagEntry {
+    pub count: u32,
+    pub charges: Option<u32>,
+}
+impl From<BagEntry> for items::BagEntry {
+    fn from(entry: BagEntry) -> Self {
+        Self {
+            count: entry.count,
+            charges: entry.charges,
+            reinforce_level: 0,
+        }
+    }
+}
+
+impl RingEffectModifiers {
+    pub fn from_sp_effect_passive(
+        script: &ds2_formats::sp_effect::SpEffectScript,
+        damage_lookup: impl Fn(u32) -> Option<f32>,
+    ) -> Self {
+        use ds2_formats::sp_effect::HealKind;
+        let mut result = script
+            .modifiers
+            .iter()
+            .filter_map(|m| Self::from_instruction(m.instruction))
+            .fold(Self::default(), SpEffectEvaluator::combine);
+        for heal in &script.heals {
+            if let HealKind::FlatHp(hp) = heal.kind
+                && heal.time_sec > 0.
+            {
+                result.hp_per_second += hp / heal.time_sec;
+            }
+        }
+        if let Some((id, period)) = script.periodic_damage
+            && period > 0.
+            && let Some(damage) = damage_lookup(id)
+        {
+            result.hp_per_second -= damage / period;
+        }
+        result
+    }
+    pub(crate) fn from_instruction(
+        instruction: ds2_formats::sp_effect::SpEffectInstruction,
+    ) -> Option<Self> {
+        use ds2_formats::sp_effect::SpEffectInstruction::*;
+        let mut r = Self::default();
+        // EVD places lightning before fire. The combat arrays use fire first.
+        let channel = |c: u16| [0usize, 1, 3, 2, 4].get(usize::from(c)).copied();
+        match instruction {
+            MaxHpRate(v) => r.hp_bonus_ratio = v - 1.,
+            MaxStaminaRate(v) => r.stamina_bonus_ratio = v - 1.,
+            EquipLoadRate(v) => r.equip_load_bonus_ratio = v - 1.,
+            StaminaRecoveryRate(v) => r.stamina_regen_bonus_ratio = v - 1.,
+            PoiseFlat(v) => r.bonus_poise = v,
+            AttributeDelta { slot, delta } => *r.attributes.get_mut(slot)? = delta,
+            AttackFlat {
+                evd_channel,
+                amount,
+            } => r.attack[channel(evd_channel)?] = amount,
+            AttackRate {
+                evd_channel,
+                added_pct,
+            } => r.attack_ratio[channel(evd_channel)?] = added_pct / 100.,
+            DefenseFlat {
+                evd_channel,
+                amount,
+            } => match evd_channel {
+                0 => r.physical_def = amount,
+                1..=4 => r.bonus_elemental_def[channel(evd_channel)? - 1] = amount * 10.,
+                5 | 6 | 9 | 8 => {
+                    r.status_resist[[5, 6, 9, 8].iter().position(|&v| v == evd_channel)?] =
+                        amount * 10.
+                }
+                _ => return None,
+            },
+            OutgoingDamageRate(v) => r.outgoing_damage_bonus_ratio = v - 1.,
+            IncomingDamageRate(v) => r.incoming_damage_mult = Some(v),
+        }
+        Some(r)
+    }
+}
