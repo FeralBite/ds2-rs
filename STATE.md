@@ -1,13 +1,34 @@
 # ds2-rs Project State
 
-## Phase 9 (Next — Active) — Clean-room `ESD` runtime
+## Phase 9 — Clean-room `ESD` runtime and gameplay
 
-- **9A** — Implement the stack VM, state-machine executor and a generic host-binding trait.
-- **9B** — Bind Majula world events, bonfires, NPC dialogue hooks and data-driven enemy AI to the runtime.
+### Phase 9B-2 — Playable gameplay systems · Active
 
-### Phase 9 Prep — Complete on `main` · PR #51
+- Let players use belt consumables and drink Estus, applying each item’s associated `SpEffects`.
+- Add bonfire and NPC service submenus.
 
-`ds2-formats` now parses `.esd` (EZState) binaries in `esd.rs` and decodes bytecode in `esd_bytecode.rs`. Execution begins in 9A.
+### Phase 9B-1 — Majula interactions and NPCs · Complete
+
+- **World events and dialogue** (PR #58, `d27ed40` and PR #59, `efb2184`). Majula runs EZState world events, bonfire interactions and NPC dialogue in real time.
+- **Item awards and belt** (PR #59, `efb2184`). `ItemParam` and `ItemLotParam` drive awards into `ItemBag`, including the Emerald Herald’s Estus Flask grant. Players can equip items in 10 belt slots and see the selected item on the HUD. Resting at a bonfire replenishes Estus charges.
+- **NPC visibility** (PR #60, `b5e6a2e` and PR #61, `769369c`). Majula renders friendly NPCs with both `c0001` and bespoke `cXXXX` rigs. `TimeAct` event 2501 controls prop culling and `EquipInterfereParam` masks hide conflicting equipment groups.
+- **Skin and cloth** (PR #62, `9bafbe2` and PR #63, `7e77ce4`). `NpcPlayerSkinParam` supplies NPC skin tints. Inherited bone transforms and runtime-sized GPU palettes correct waist and cloth skinning on bespoke rigs.
+- **Talk animations** (PR #61, `769369c` and PR #64, `4f0e0b1`). The ESD bridge routes talk actions through Morpheme and synchronizes each NPC’s animation with the conversation.
+
+### Phase 9A — ESD VM · Complete · PR #57, `e72dacd`
+
+The `ds2-core` stack VM evaluates EZState bytecode and executes state machines. The `EsdHost` trait connects scripts to game commands and queries.
+
+### Phase 9 Prep — Complete · PR #51
+
+`ds2-formats` parses `.esd` (EZState) binaries in `esd.rs` and decodes bytecode in `esd_bytecode.rs`.
+
+### Deferred Polish / Parity Backlog
+
+- Keep bespoke `cXXXX` rigs without an authored talk gesture in their `SM_StartUp` idle. Lenigrast currently plays the `Idle` aggro/wake-up stand transition when addressed.
+- Crossfade NPC poses through Morpheme when dialogue ends. The current exit resets `startup_type` to frame 0.
+- Match retail normal and specular lighting at `c0001` skin seams.
+- Remove legacy starter kit IDs from `crates/ds2-app/src/map_loader/gear.rs`.
 
 ### Public Repository Readiness — Complete · `db7fd5f`, `6687423`
 
@@ -81,7 +102,7 @@ Phases 0–5 established the six-crate workspace, asset pipeline, RPG math, rend
 | --- | --- |
 | `ds2-vfs` | Mod overrides take priority over `DS2_GAME_DIR`. Supports packed archives and unpacked directories. |
 | `ds2-formats` | Archive, equipment, text, texture, mesh, collision, navigation, `TimeAct` and `ESD` parsers, plus an EZState bytecode decoder. Morpheme support covers bundle scanning, `NetworkDef` parsing, clip sampling and root motion. |
-| `ds2-core` | [RPG math](docs/specs/rpg_math.md), loadouts, `ActionDispatchResolver`, 60 Hz [locomotion](docs/specs/locomotion_and_anim.md), [combat and AI](docs/specs/combat_and_ai.md). Players and enemies share `MorphemeRuntime` and `TimeActRunner`. Enemy decision logic still uses engine specifications pending 9B. |
+| `ds2-core` | [RPG math](docs/specs/rpg_math.md), loadouts, `ActionDispatchResolver`, 60 Hz [locomotion](docs/specs/locomotion_and_anim.md), [combat and AI](docs/specs/combat_and_ai.md). Players and enemies share `MorphemeRuntime` and `TimeActRunner`. The ESD VM drives Majula interactions and item awards through EZState and `ItemBag`. Enemy decisions still use engine specifications pending ESD integration. |
 | `ds2-render` | [Rendering](docs/specs/rendering.md), multi-actor skinning, rigid attachments and debug overlays. Normal, specular and GI lightmap sampling and shadows remain open. |
 | `ds2-app` | Majula viewer and headless validation. Start with `map_loader/gear.rs` for gear, `pose.rs` for blending and `viewer/encounter.rs` for combat. `F4` toggles the debug HUD and `F5` respawns enemies. |
 | `ds2-mod` | [Lua and WASM SDK](docs/MODDING.md) with in-memory overrides. Live frame-loop integration remains open. |
