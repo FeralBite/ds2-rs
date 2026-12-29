@@ -1851,7 +1851,12 @@ impl ViewerApp<'_> {
         if let Some(ez) = &self.ez
             && !self.menu.captures()
         {
-            inventory::draw_ezstate(&mut hud, ez, self.show_hud);
+            inventory::draw_ezstate(
+                &mut hud,
+                ez,
+                self.show_hud,
+                ds2_core::equipment::HudLayout::new(w, h),
+            );
         }
         gpu_scene.set_hud(renderer, &hud);
         self.encounter.draw(gpu_scene, renderer, &cam_uniform);

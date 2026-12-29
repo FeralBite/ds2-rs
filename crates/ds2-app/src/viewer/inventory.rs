@@ -843,7 +843,7 @@ pub(super) fn draw(
         );
         ui.text(
             34.,
-            135.,
+            EFFECTS_Y,
             1.5,
             &format!(
                 "DEF M/F/L/D {:.0?}   RES Poison/Bleed/Petrify/Curse {:.0?}   STA {:.2}/s",
@@ -853,7 +853,7 @@ pub(super) fn draw(
             ),
             PAPER,
         );
-        ui.effect_lines(34., 155., l, catalog, enc);
+        ui.effect_lines(34., EFFECTS_Y + 20., l, catalog, enc);
         for (i, e) in enc.enemies.iter().enumerate() {
             let y = 34. + i as f32 * 48.;
             ui.rect(w - 340., y + 17., 286., 11., INK);
@@ -964,7 +964,11 @@ fn retail_hud_and_picker_render_offscreen() {
     }
 }
 
-pub(super) fn draw_ezstate(hud: &mut Hud, ez: &EzStateRuntime<'_>, debug: bool) {
+// Reserve three fixed rows after the clip. Active effects grow below this block.
+const ESD_Y: f32 = 135.;
+const ROW_HEIGHT: f32 = 20.;
+const EFFECTS_Y: f32 = ESD_Y + 3. * ROW_HEIGHT;
+pub(super) fn draw_ezstate(hud: &mut Hud, ez: &EzStateRuntime<'_>, debug: bool, layout: HudLayout) {
     let w = &ez.world;
     let mut rows = vec![];
     if let Some(d) = w
@@ -1067,8 +1071,11 @@ pub(super) fn draw_ezstate(hud: &mut Hud, ez: &EzStateRuntime<'_>, debug: bool) 
         .enumerate()
         {
             hud.text(
-                [0.027, 0.20 + i as f32 * 0.025],
-                [0.00125, 0.00215],
+                [
+                    34. / layout.width,
+                    (ESD_Y + i as f32 * ROW_HEIGHT) / layout.height,
+                ],
+                [1.5 / layout.width, 1.5 / layout.height],
                 line,
                 PAPER,
             );
