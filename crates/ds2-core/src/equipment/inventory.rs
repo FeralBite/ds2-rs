@@ -400,6 +400,7 @@ impl PauseMenuState {
             return b
                 .entries
                 .keys()
+                .filter(|id| !c.0[..6].iter().flatten().any(|item| item.gear.id() == **id))
                 .filter_map(|id| {
                     c.1.get(id)
                         .or_else(|| c.0[6].iter().find(|i| i.gear.id() == *id))
@@ -538,4 +539,45 @@ impl HudLayout {
             h / self.height,
         ]
     }
+}
+
+#[test]
+fn goods_browser_excludes_equipment_even_with_item_metadata() {
+    let mut c = InventoryCatalog::default();
+    let mut bag = ItemBag::default();
+    for id in [71, 72] {
+        let item = InventoryItem {
+            gear: Gear::Belt(BeltItem {
+                id,
+                icon_id: id,
+                max_num: 1,
+                special_reset: false,
+            }),
+            name: id.to_string(),
+            description: String::new(),
+            model: 0,
+        };
+        c.1.insert(id, item);
+        bag.add(id, 1, &Default::default());
+    }
+    c.0[5].push(InventoryItem {
+        gear: Gear::Ring((
+            RingParamRecord {
+                id: 71,
+                weight: 0.,
+                durability: 1.,
+                repair_cost: 0,
+                item_discovery: 0,
+            },
+            Default::default(),
+        )),
+        ..c.1[&71].clone()
+    });
+    let menu = PauseMenuState {
+        category: 4,
+        ..Default::default()
+    };
+    let goods = menu.browser_with_bag(&c, Some(&bag));
+    assert_eq!(goods.len(), 1);
+    assert_eq!(goods[0].gear.id(), 72);
 }

@@ -194,6 +194,85 @@ impl Canvas<'_> {
             );
         }
     }
+    fn shop(&mut self, ui: &ShopMenuState, catalog: &InventoryCatalog, souls: u64) {
+        let x = (self.layout.width - 1000.) / 2.;
+        let y = (self.layout.height - 620.) / 2.;
+        self.rect(x, y, 1000., 620., INK);
+        self.sprite(4, [x, y, 1000., 620.], [15., 6., 879., 543.]);
+        let x = x + 44.;
+        self.text(x, y + 32., 3., "SHOP", GOLD);
+        self.text(x + 540., y + 36., 2., &format!("Souls  {souls}"), PAPER);
+        for (dx, title) in [
+            (0., "Item"),
+            (490., "Price"),
+            (680., "Stock"),
+            (820., "Held"),
+        ] {
+            self.text(x + dx, y + 86., 2., title, GOLD);
+        }
+        if ui.entries.is_empty() {
+            self.text(x, y + 140., 2., "Sold out", PAPER);
+        }
+        let first = ui.selected.saturating_sub(8);
+        for (i, e) in ui.entries.iter().enumerate().skip(first).take(9) {
+            let top = y + 124. + (i - first) as f32 * 39.;
+            let selected = i == ui.selected;
+            if selected {
+                self.rect(x - 8., top - 6., 920., 31., [0.42, 0.26, 0.09, 0.8]);
+            }
+            let name = catalog
+                .1
+                .get(&e.item_id)
+                .map(|item| item.name.chars().take(36).collect())
+                .unwrap_or_else(|| format!("Item {}", e.item_id));
+            self.text(x, top, 2., &name, PAPER);
+            self.text(
+                x + 490.,
+                top,
+                2.,
+                &e.price.to_string(),
+                if e.price > souls { RED } else { PAPER },
+            );
+            self.text(
+                x + 680.,
+                top,
+                2.,
+                &e.remaining
+                    .map_or_else(|| "Unlimited".into(), |n| n.to_string()),
+                PAPER,
+            );
+            self.text(
+                x + 820.,
+                top,
+                2.,
+                &self.bag.count(e.item_id).to_string(),
+                PAPER,
+            );
+        }
+        if let Some(e) = ui.entries.get(ui.selected) {
+            let total = e.price.saturating_mul(ui.quantity.into());
+            self.text(
+                x,
+                y + 490.,
+                2.,
+                &format!(
+                    "{} / {}      Quantity < {} >      Total  {total}",
+                    ui.selected + 1,
+                    ui.entries.len(),
+                    ui.quantity
+                ),
+                if total > souls { RED } else { GOLD },
+            );
+        }
+        self.text(x, y + 526., 2., ui.notice, PAPER);
+        self.text(
+            x,
+            y + 564.,
+            2.,
+            "Arrows / D-pad   Select     Enter / A   Buy     Esc / B   Back",
+            GOLD,
+        );
+    }
     fn level_up(
         &mut self,
         ui: &LevelUpSession,
@@ -756,6 +835,7 @@ pub(super) fn draw(
     bag: &ItemBag,
     souls: u64,
     level: Option<&LevelUpSession>,
+    shop: Option<&ShopMenuState>,
     p: &PlayerCharacterController,
     enc: &Encounter,
     guard_frame: Option<u32>,
@@ -773,6 +853,10 @@ pub(super) fn draw(
     };
     let l = &assets.kit.loadout;
     let catalog = &assets.kit.catalog;
+    if let Some(shop) = shop {
+        ui.shop(shop, catalog, souls);
+        return;
+    }
     if let Some(level) = level {
         ui.level_up(level, assets, enc, souls);
         return;
@@ -1092,6 +1176,7 @@ fn retail_hud_and_picker_render_offscreen() {
             },
             &bag,
             0,
+            None,
             None,
             &p,
             &enc,

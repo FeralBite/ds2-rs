@@ -31,6 +31,7 @@ impl Default for GuideRoles {
         }
     }
 }
+pub(super) const BUY: i32 = 2;
 pub(super) const LEAVE: i32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeneratorLocation {
@@ -57,6 +58,8 @@ pub struct MapScripts {
     pub roles: GuideRoles,
     pub items: Map<u32, ItemParamRecord>,
     pub item_lots: Map<u32, ItemLotRecord>,
+    pub npc_events: Map<u32, NpcEventRecord>,
+    pub shop_lineup: Map<u32, ShopLineupRecord>,
     pub flask_levels: Vec<u32>,
     pub(super) common_floats: Map<u32, f32>,
     pub(super) common_ints: Map<u32, i32>,
@@ -220,6 +223,8 @@ impl MapScripts {
         scripts.flag_list = rows(&table("EventFlagListParam")?, 4)
             .map(|(id, r)| (id, word(r, 0)))
             .collect();
+        scripts.npc_events = NpcEventRecord::parse(&table("NpcEventParam")?);
+        scripts.shop_lineup = ShopLineupRecord::parse(&table("ShopLineupParam")?);
         let fires = table("MapObjectBonfireParam")?;
         // The first bofire section and the NPC menu share a section origin.
         // Offsets are engine option codes. Resolve labels only when present.
@@ -234,13 +239,16 @@ impl MapScripts {
                 .into_iter()
                 .filter_map(|code| option(&fire, code))
                 .collect();
-            for (id, r) in rows(&table("NpcEventParam")?, 4) {
+            for (&id, r) in &scripts.npc_events {
                 let mut menu = vec![];
                 // Only expose actions with script result branches supported here.
-                if r[3] & 4 != 0 {
+                if r.menu_flags[0] & 1 != 0 {
+                    menu.extend(option(&npc, BUY));
+                }
+                if r.menu_flags[3] & 4 != 0 {
                     menu.extend(option(&npc, 21));
                 }
-                if r[3] & 1 != 0 {
+                if r.menu_flags[3] & 1 != 0 {
                     menu.extend(option(&npc, 16));
                 }
                 menu.extend(option(&npc, 17));
@@ -474,4 +482,93 @@ fn prefab_guide(bytes: &[u8]) -> Option<u32> {
         }
         Some(word(deref(blob)?, 0))
     })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NpcEventRecord {
+    pub id: u32,
+    pub menu_flags: [u8; 4],
+    pub shop_start: u32,
+    pub shop_end: u32,
+    pub event_flag: u32,
+    pub offer_item: u32,
+    pub trade_start: u32,
+    pub gesture_item: u32,
+    pub name_id: u16,
+    pub menu_type: u8,
+    pub event_value_change_type: u8,
+    pub event_value_id: u32,
+    pub ladder_start: u32,
+    pub ladder_end: u32,
+    pub trade_end: u32,
+}
+impl NpcEventRecord {
+    pub fn parse(p: &ParamFile) -> Map<u32, Self> {
+        if p.table().param_type != "NPC_EVENT_PARAM" {
+            return Map::new();
+        }
+        rows(p, 48)
+            .map(|(id, r)| {
+                (
+                    id,
+                    Self {
+                        id,
+                        menu_flags: r[..4].try_into().unwrap(),
+                        shop_start: word(r, 4),
+                        shop_end: word(r, 8),
+                        event_flag: word(r, 12),
+                        offer_item: word(r, 16),
+                        trade_start: word(r, 20),
+                        gesture_item: word(r, 24),
+                        name_id: word(r, 28) as u16,
+                        menu_type: r[30],
+                        event_value_change_type: r[31],
+                        event_value_id: word(r, 32),
+                        ladder_start: word(r, 36),
+                        ladder_end: word(r, 40),
+                        trade_end: word(r, 44),
+                    },
+                )
+            })
+            .collect()
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct ShopLineupRecord {
+    pub id: u32,
+    pub item_id: u32,
+    pub price: i32,
+    pub sale_start_flag: i32,
+    pub sale_end_flag: i32,
+    pub sale_start_item: u32,
+    pub sale_end_item: u32,
+    pub sort_id: u32,
+    pub price_rate: f32,
+    pub stock: i8,
+}
+impl ShopLineupRecord {
+    pub fn parse(p: &ParamFile) -> Map<u32, Self> {
+        if p.table().param_type != "SHOP_LINEUP_PARAM" {
+            return Map::new();
+        }
+        rows(p, 36)
+            .map(|(id, r)| {
+                (
+                    id,
+                    Self {
+                        id,
+                        item_id: word(r, 0),
+                        price: word(r, 4) as i32,
+                        sale_start_flag: word(r, 8) as i32,
+                        sale_end_flag: word(r, 12) as i32,
+                        sale_start_item: word(r, 16),
+                        sale_end_item: word(r, 20),
+                        sort_id: word(r, 24),
+                        price_rate: f32::from_bits(word(r, 28)),
+                        stock: r[32] as i8,
+                    },
+                )
+            })
+            .collect()
+    }
 }

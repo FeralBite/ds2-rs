@@ -8,8 +8,10 @@ use std::collections::{BTreeMap as Map, BTreeSet, VecDeque};
 
 mod bindings;
 mod data;
+mod shop;
 pub use bindings::{EsdBindingRegistry, Host};
-pub use data::{GeneratorLocation, GuideRoles, MapScripts};
+pub use data::{GeneratorLocation, GuideRoles, MapScripts, NpcEventRecord, ShopLineupRecord};
+pub use shop::ShopEntry;
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +121,7 @@ pub struct Input {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceMenuKind {
     LevelUp,
+    Shop { npc_event_id: u32 },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveServiceMenu {
@@ -131,6 +134,7 @@ pub struct ActiveServiceMenu {
 #[derive(Default, Debug)]
 pub struct EzStateWorld {
     pub wallet: crate::stats::SoulWallet,
+    pub shop_sold: Map<u32, u32>,
     pub service: Option<ActiveServiceMenu>,
     pub own_ezstate_flags: Map<(u32, i32), i32>,
     pub bag: ItemBag,
@@ -213,6 +217,7 @@ struct Local {
     elapsed: f32,
     result: i32,
     usage_result: i32,
+    npc_event_id: Option<u32>,
     done: bool,
     restart: bool,
     last: Option<EsdLocation>,
@@ -354,6 +359,7 @@ impl<'a> EzStateRuntime<'a> {
             } else if let Some(d) = &mut w.dialogue {
                 d.navigate(input.movement);
                 if input.cancel && !d.choices.is_empty() {
+                    local.npc_event_id = None;
                     local.result = if d.kind == WindowKind::Modal {
                         3
                     } else {
@@ -367,6 +373,18 @@ impl<'a> EzStateRuntime<'a> {
                     if d.message.is_some() && d.choices.is_empty() {
                         d.advance(self.data, local.talk_action);
                     } else if let Some(choice) = d.choices.get(d.selected) {
+                        if choice.result == data::BUY
+                            && let Some(npc_event_id) = local.npc_event_id
+                        {
+                            w.service = Some(ActiveServiceMenu {
+                                event_id: local.event.id,
+                                speaker: local.event.owner,
+                                kind: ServiceMenuKind::Shop { npc_event_id },
+                                max_distance: d.max_distance,
+                            });
+                            return;
+                        }
+                        local.npc_event_id = None;
                         local.result = choice.result;
                         d.message = None;
                         d.choices.clear();
