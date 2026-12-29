@@ -498,18 +498,17 @@ impl Encounter {
     ) {
         let active = Some(&self.sp_effects);
         let (def, load) = l.defense_and_load_with(active);
-        let (hp, stamina) = l.maxima_with(PLAYER_HP, 100., active);
-        if self.player.hp == self.max_hp {
-            self.player.hp = hp;
-        } else {
-            self.player.hp = self.player.hp.min(hp);
-        }
+        let (hp, stamina) = l.derived_maxima_with(active);
+        self.player.hp = self
+            .player
+            .hp
+            .saturating_add((hp - self.max_hp).max(0))
+            .min(hp);
         self.max_hp = hp;
-        if player.stamina == player.max_stamina {
-            player.stamina = stamina;
-        } else {
-            player.stamina = player.stamina.min(stamina);
-        }
+        player.stamina = (player.stamina + (stamina - player.max_stamina).max(0.)).min(stamina);
+        let stats = ds2_core::stats::DerivedStats::from_attributes(&l.effective_attrs_with(active));
+        player.roll_iframes_60fps = stats.roll_iframes_60fps;
+        player.backstep_iframes_60fps = stats.backstep_iframes_60fps;
         player.max_stamina = stamina;
         self.player.poise = (self.player.poise + def.max_poise - self.player.defense.max_poise)
             .clamp(0., def.max_poise);
@@ -2082,4 +2081,46 @@ fn retail_unarmed_majula() -> anyhow::Result<()> {
         }
     }
     panic!("bare parry did not hand off to riposte")
+}
+
+#[test]
+fn level_up_refresh_preserves_deficits_and_updates_combat() {
+    use ds2_core::stats::{Attributes, DerivedStats};
+    let mut l = ds2_core::equipment::PlayerLoadout::default();
+    let mut weapon = l.unarmed();
+    weapon.spec.scaling.str_scaling = 1.;
+    l.right[0] = Some(weapon);
+    let mut p = PlayerCharacterController::new(Vec3::ZERO, 100., l.defense_and_load().1);
+    let mut enc = Encounter::default();
+    enc.refresh_stats(&l, &mut p);
+    let old = (
+        enc.max_hp,
+        p.max_stamina,
+        p.equip_load.max_equip_load,
+        p.roll_iframes_60fps,
+        enc.player.defense.max_poise,
+        enc.player.defense.physical_def,
+        enc.packets[0].physical,
+    );
+    enc.player.hp = enc.max_hp - 63;
+    p.stamina = p.max_stamina - 12.;
+    l.attrs = Attributes::from_array([40; 9]);
+    enc.refresh_stats(&l, &mut p);
+    let stats = DerivedStats::from_attributes(&l.attrs);
+    assert_eq!(
+        l.derived_maxima_with(Some(&enc.sp_effects)),
+        (stats.base_hp as i32, stats.base_stamina as f32)
+    );
+    assert!(enc.max_hp > old.0 && p.max_stamina > old.1);
+    assert_eq!(enc.player.hp, enc.max_hp - 63);
+    assert_eq!(p.stamina, p.max_stamina - 12.);
+    assert!(p.equip_load.max_equip_load > old.2);
+    assert!(p.roll_iframes_60fps > old.3);
+    assert_eq!(
+        p.roll_iframes_60fps,
+        DerivedStats::roll_iframes_60fps(stats.agility)
+    );
+    assert!(enc.player.defense.max_poise > old.4);
+    assert!(enc.player.defense.physical_def > old.5);
+    assert!(enc.packets[0].physical > old.6);
 }

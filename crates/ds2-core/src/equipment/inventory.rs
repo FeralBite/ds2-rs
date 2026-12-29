@@ -240,6 +240,19 @@ impl PlayerLoadout {
         )
     }
 
+    pub fn derived_maxima(&self) -> (i32, f32) {
+        self.derived_maxima_with(None)
+    }
+    pub fn derived_maxima_with(
+        &self,
+        active: Option<&crate::sp_effect_runtime::SpEffectRuntime>,
+    ) -> (i32, f32) {
+        self.maxima_with(
+            DerivedStats::compute_max_hp(&self.attrs) as i32,
+            DerivedStats::compute_max_stamina(self.attrs.endurance) as f32,
+            active,
+        )
+    }
     pub fn maxima(&self, base_hp: i32, base_stamina: f32) -> (i32, f32) {
         self.maxima_with(base_hp, base_stamina, None)
     }

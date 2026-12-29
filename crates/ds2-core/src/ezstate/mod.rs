@@ -116,8 +116,23 @@ pub struct Input {
     pub cancel: bool,
     pub movement: i32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceMenuKind {
+    LevelUp,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveServiceMenu {
+    pub event_id: u32,
+    pub speaker: u32,
+    pub kind: ServiceMenuKind,
+    pub max_distance: Option<f32>,
+}
+
 #[derive(Default, Debug)]
 pub struct EzStateWorld {
+    pub wallet: crate::stats::SoulWallet,
+    pub service: Option<ActiveServiceMenu>,
+    pub own_ezstate_flags: Map<(u32, i32), i32>,
     pub bag: ItemBag,
     pub equipped_items: Map<u32, u32>,
     pub unlock_infos: Map<u32, UnlockInfo>,
@@ -138,13 +153,15 @@ pub struct EzStateWorld {
 }
 impl EzStateWorld {
     pub fn captures(&self) -> bool {
-        self.has_dialogue() || self.bonfire.resting
+        self.service.is_some() || self.has_dialogue() || self.bonfire.resting
     }
     pub fn has_dialogue(&self) -> bool {
         self.dialogue.is_some()
     }
     pub fn captures_menu(&self) -> bool {
-        self.bonfire.resting || self.dialogue.as_ref().is_some_and(Dialogue::has_choices)
+        self.service.is_some()
+            || self.bonfire.resting
+            || self.dialogue.as_ref().is_some_and(Dialogue::has_choices)
     }
     pub fn capture_gameplay(&self, input: &mut crate::LocomotionInput) {
         if self.captures_menu() {
@@ -195,6 +212,7 @@ struct Local {
     groups: Map<i32, Vec<bindings::Condition>>,
     elapsed: f32,
     result: i32,
+    usage_result: i32,
     done: bool,
     restart: bool,
     last: Option<EsdLocation>,
@@ -266,6 +284,17 @@ impl<'a> EzStateRuntime<'a> {
         self.process_input(player, input);
         self.run_scripts(dt);
     }
+    pub fn complete_service(&mut self, committed_action: bool) {
+        if let Some(service) = self.world.service.take()
+            && committed_action
+            && let Some(i) = self
+                .instances
+                .iter_mut()
+                .find(|i| i.local.event.id == service.event_id)
+        {
+            i.local.usage_result = 1;
+        }
+    }
     fn process_input(&mut self, player: Vec3, input: Input) {
         let w = &mut self.world;
         w.player = player;
@@ -274,6 +303,23 @@ impl<'a> EzStateRuntime<'a> {
         fire.refill_hp_stamina_estus = false;
         fire.exited = false;
         fire.selected_action = None;
+        if let Some(service) = w.service {
+            if let Some(limit) = service.max_distance
+                && let Some(i) = self
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.local.event.id == service.event_id)
+                && self
+                    .data
+                    .origin(i.local.event)
+                    .is_some_and(|p| player.distance(*p) > limit)
+            {
+                i.local.restart = true;
+                w.service = None;
+                w.dialogue = None;
+            }
+            return;
+        }
         let dismiss_banner = (input.confirm || input.cancel)
             && w.dialogue.as_ref().is_some_and(|d| {
                 matches!(
@@ -439,13 +485,17 @@ impl<'a> EzStateRuntime<'a> {
             }
             if i.local.restart
                 || i.local.done
-                || ((i.local.guide.is_some() || !e.talk)
+                || (w.service.is_none()
+                    && (i.local.guide.is_some() || !e.talk)
                     && self.focus == Some(e.id)
                     && (!e.talk || w.interaction.is_none())
                     && w.dialogue
                         .as_ref()
                         .is_none_or(|d| d.message.is_none() && d.choices.is_empty()))
             {
+                if w.service.is_some_and(|s| s.event_id == e.id) {
+                    w.service = None;
+                }
                 if i.local.talk_action.take().is_some() {
                     w.talk_actions.remove(&e.owner);
                 }
