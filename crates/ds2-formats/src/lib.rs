@@ -28,6 +28,7 @@ pub mod param;
 pub mod paramdef;
 pub mod regulation;
 pub mod ring_effect;
+pub mod sp_effect;
 pub mod timeact;
 pub mod tpf;
 

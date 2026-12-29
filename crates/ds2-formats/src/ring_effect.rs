@@ -1,19 +1,6 @@
 //! Direct passive instructions shared by SotFS SpEffectRing and SpEffectArmor.
 //! All offsets inside an event/instruction are relative to their respective sections.
 
-fn word(bytes: &[u8], offset: usize) -> Option<usize> {
-    usize::try_from(u64::from_le_bytes(
-        bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
-    ))
-    .ok()
-}
-
-fn section(data: &[u8], offset: usize, stride: usize) -> Option<&[u8]> {
-    let count = word(data, offset)?;
-    let start = word(data, offset + 8)?;
-    data.get(start..start.checked_add(count.checked_mul(stride)?)?)
-}
-
 /// Returns the equip-load factor for a ring, or None for missing or malformed effects.
 pub fn equip_load_multiplier(data: &[u8], ring: u32) -> Option<f32> {
     modifiers(data, ring)?.capacity
@@ -35,101 +22,39 @@ pub struct RingModifiers {
 
 /// Decode direct stat changes only. Conditional effects need an event runner.
 pub fn modifiers(data: &[u8], ring: u32) -> Option<RingModifiers> {
-    let mut result = RingModifiers::default();
-    if !data.starts_with(b"EVD\0\0\xff\0\0") {
-        return None;
+    use crate::sp_effect::{SpEffectInstruction::*, decode_passive};
+    let script = decode_passive(data, ring)?;
+    let mut r = RingModifiers {
+        periodic_damage: script.periodic_damage,
+        ..Default::default()
+    };
+    for heal in script.heals {
+        if let crate::sp_effect::HealKind::FlatHp(amount) = heal.kind {
+            r.heal_per_second += amount / heal.time_sec;
+        }
     }
-    let events = section(data, 16, 48)?;
-    let instructions = section(data, 32, 32)?;
-    let args = section(data, 112, 1)?;
-    let event = events
-        .as_chunks::<48>()
-        .0
-        .iter()
-        .find(|e| word(*e, 0) == Some(ring as usize))?;
-    let start = word(event, 16)?;
-    let size = word(event, 8)?.checked_mul(32)?;
-    for op in instructions
-        .get(start..start.checked_add(size)?)?
-        .as_chunks::<32>()
-        .0
-    {
-        let code = word(op, 0)?;
-        let size = word(op, 8)?;
-        let arg = word(op, 16)?;
-        if code == (100090 | (1 << 32)) && size == 8 {
-            let params = args.get(arg..arg.checked_add(8)?)?;
-            if params[..4] == [0; 4] {
-                let value = f32::from_le_bytes(params[4..].try_into().ok()?);
-                if value.is_finite() && value > 0. {
-                    result.recovery = Some(value);
-                }
+    for m in script.modifiers {
+        match m.instruction {
+            MaxHpRate(v) => r.hp = Some(v),
+            MaxStaminaRate(v) => r.stamina = Some(v),
+            EquipLoadRate(v) => r.capacity = Some(v),
+            PoiseFlat(v) => r.poise = Some(v),
+            StaminaRecoveryRate(v) => r.recovery = Some(v),
+            AttributeDelta { slot, delta } => {
+                r.attributes[slot] = r.attributes[slot].saturating_add(delta)
             }
-        }
-        // Direct attack/defense operands pack a u16 channel and signed amount.
-        if size == 8 && (code == 100090 | (2 << 32) || code == 100090 | (4 << 32)) {
-            let p = args.get(arg..arg.checked_add(8)?)?;
-            let channel = u16::from_le_bytes(p[4..6].try_into().ok()?) as usize;
-            let amount = i16::from_le_bytes(p[6..].try_into().ok()?) as f32;
-            if p[..4] == [0; 4] && channel < 5 {
-                if code >> 32 == 2 {
-                    result.attack[channel] += amount;
-                } else {
-                    result.defense[channel] += amount;
-                }
-            }
-        }
-        if code == 100170 && size == 12 {
-            let p = args.get(arg..arg.checked_add(size)?)?;
-            let period = f32::from_le_bytes(p[4..8].try_into().ok()?);
-            if (0.1..=3600.).contains(&period) && p[8..] == (-1f32).to_le_bytes() {
-                result.periodic_damage =
-                    Some((u32::from_le_bytes(p[..4].try_into().ok()?), period));
-            }
-        }
-        if code == 100050 && size == 20 {
-            let p = args.get(arg..arg.checked_add(size)?)?;
-            let period = f32::from_le_bytes(p[12..16].try_into().ok()?);
-            let amount = i32::from_le_bytes(p[8..12].try_into().ok()?) as f32;
-            if word(p, 0)? == 1 | (850 << 32)
-                && (0.1..=3600.).contains(&period)
-                && (0.0..=1000.).contains(&amount)
-            {
-                result.heal_per_second += amount / period;
-            }
-        }
-        if size != 12 || (code != 1000 && code != (1000 | (1 << 32))) {
-            continue;
-        }
-        let params = args.get(arg..arg.checked_add(12)?)?;
-        let value = f32::from_le_bytes(params[8..].try_into().ok()?);
-        let flat = i32::from_le_bytes(params[8..].try_into().ok()?);
-        if code == 1000 && word(params, 0)? == 0 && (-999..=999).contains(&flat) {
-            result.poise = Some(flat as f32);
-            continue;
-        }
-        if code == 1000
-            && let index @ 7..=15 = word(params, 0)?
-        {
-            // VGR END VIT STR DEX INT FTH ADP ATN -> status sheet order.
-            let slot = [0, 1, 2, 4, 5, 7, 8, 6, 3][index - 7];
-            if (-99..=99).contains(&flat) {
-                result.attributes[slot] += flat;
-            }
-            continue;
-        }
-        if !value.is_finite() || value <= 0. {
-            continue;
-        }
-        match (code >> 32, word(params, 0)?) {
-            (1, 7) => result.hp = Some(value),
-            (1, 8) => result.stamina = Some(value),
-            (1, 9) => result.capacity = Some(value),
-            (0, 0) => result.poise = Some(value),
+            AttackFlat {
+                evd_channel,
+                amount,
+            } if evd_channel < 5 => r.attack[evd_channel as usize] += amount,
+            DefenseFlat {
+                evd_channel,
+                amount,
+            } if evd_channel < 5 => r.defense[evd_channel as usize] += amount,
             _ => {}
         }
     }
-    Some(result)
+    Some(r)
 }
 
 #[test]

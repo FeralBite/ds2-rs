@@ -12,6 +12,7 @@ pub mod melee;
 pub mod morpheme_runtime;
 pub mod moveset;
 pub mod navmesh;
+pub mod sp_effect_runtime;
 pub use moveset::{AttackKind, AttackStepSpec, MovesetSpec};
 pub mod physics;
 pub mod state_machine;
