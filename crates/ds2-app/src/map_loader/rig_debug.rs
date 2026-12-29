@@ -1,12 +1,12 @@
 use ds2_formats::Flver2;
-use ds2_render::BonePaletteUniform;
+use ds2_render::{GpuBone, pack_palette};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
-/// CPU mirror of vs_main using the actual packed uniform, in character space.
-fn gpu_point(p: &BonePaletteUniform, pos: Vec3, ids: [usize; 4], w: [f32; 4]) -> Vec3 {
-    let ids = ids.map(|i| i.min(p.bones.len() - 1));
+/// CPU mirror of vs_main using the actual packed palette, in character space.
+fn gpu_point(p: &[GpuBone], pos: Vec3, ids: [usize; 4], w: [f32; 4]) -> Vec3 {
+    let ids = ids.map(|i| i.min(p.len() - 1));
     let major = (1..4).fold(0, |a, b| if w[b] > w[a] { b } else { a });
-    let anchor = Vec4::from_array(p.rigid[ids[major]][0]);
+    let anchor = Vec4::from_array(p[ids[major]].rigid[0]);
     let mut real = Vec4::ZERO;
     let mut dual = Vec4::ZERO;
     let mut linear = Mat4::ZERO;
@@ -15,8 +15,8 @@ fn gpu_point(p: &BonePaletteUniform, pos: Vec3, ids: [usize; 4], w: [f32; 4]) ->
         if weight <= 0. {
             continue;
         }
-        linear += Mat4::from_cols_array_2d(&p.bones[i]) * weight;
-        let [q, d] = p.rigid[i].map(Vec4::from_array);
+        linear += Mat4::from_cols_array_2d(&p[i].matrix) * weight;
+        let [q, d] = p[i].rigid.map(Vec4::from_array);
         rigid &= q.length_squared() > 0.5;
         let signed = if anchor.dot(q) < 0. { -weight } else { weight };
         real += q * signed;
@@ -31,7 +31,7 @@ fn gpu_point(p: &BonePaletteUniform, pos: Vec3, ids: [usize; 4], w: [f32; 4]) ->
 }
 
 pub(super) fn report(part: &Flver2, rest: &[Mat4], palette: &[Mat4], leg: bool) {
-    let packed = BonePaletteUniform::from_matrices(palette);
+    let packed = pack_palette(palette, rest.len());
     let mut worst = [None; 2];
     let mut invalid = 0;
     let (mut min, mut max) = (1f32, 0f32);
@@ -123,7 +123,7 @@ fn packed_blend_rotates_about_translated_pivot() {
     let pivot = Vec3::new(1., 2., 3.);
     let q = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
     let m = Mat4::from_rotation_translation(q, pivot - q * pivot);
-    let p = BonePaletteUniform::from_matrices(&[Mat4::IDENTITY, m]);
+    let p = pack_palette(&[Mat4::IDENTITY, m], 2);
     let point = gpu_point(&p, pivot + Vec3::X, [0, 1, 0, 0], [0.5, 0.5, 0., 0.]);
     assert!(point.abs_diff_eq(pivot + (Vec3::X + Vec3::Y).normalize(), 1e-5));
 }
@@ -168,7 +168,7 @@ fn audit_arm_edges() {
             for frame in 0..=(assets.clips[key].duration * 60.).ceil() as usize {
                 let time = frame as f32 / 60.;
                 let (_, palettes, _) = assets.evaluate_pose_mode(Some(key), time, id == 46);
-                let packed = BonePaletteUniform::from_matrices(&palettes[pi]);
+                let packed = pack_palette(&palettes[pi], rest.len());
                 for (m, mesh) in part.meshes.iter().enumerate() {
                     let points: Vec<_> = mesh
                         .vertices
@@ -176,10 +176,7 @@ fn audit_arm_edges() {
                         .map(|v| {
                             let (ids, w) = mesh.resolve_vertex_skinning(v);
                             let ids = ids.map(usize::from);
-                            assert!(
-                                ids.iter()
-                                    .all(|&i| i < rest.len() && i < packed.bones.len())
-                            );
+                            assert!(ids.iter().all(|&i| i < rest.len() && i < packed.len()));
                             gpu_point(&packed, v.position, ids, w)
                         })
                         .collect();

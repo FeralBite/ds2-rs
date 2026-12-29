@@ -190,10 +190,11 @@ fn retail_enemy_routes() {
         let route = &a.routes[&id];
         let p = graph.play_motion(route, 0.1).unwrap();
         assert_eq!(p.selection.clip, id as u32);
-        assert_eq!(
-            a.sample(clip, p.elapsed, p.selection.looping).len(),
-            a.rig.bone_names.len()
-        );
+        let pose = a.sample(clip, p.elapsed, p.selection.looping);
+        assert_eq!(pose.len(), a.rig.bone_names.len());
+        let (palette, chest) = a.skin_pose(&pose);
+        assert_eq!(palette.len(), a.mesh.bones.len());
+        assert!(chest.is_finite() && palette.iter().all(|m| m.is_finite()));
     }
     assert!(!a.timelines[&a.attack.clip_id.unwrap()].hits.is_empty());
 }

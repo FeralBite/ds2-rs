@@ -5,6 +5,7 @@ use glam::{Mat4, Quat, Vec3};
 pub(super) struct PartSkin {
     pub slots: Vec<Option<usize>>,
     twists: Vec<Twist>,
+    twist_children: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +158,7 @@ impl PartSkin {
     pub fn new(part: &Flver2, rig: &MorphemeRig) -> Self {
         let slots = rig.palette_indices(part);
         let rest = part.compute_bind_pose_matrices();
-        let twists = part
+        let twists: Vec<_> = part
             .bones
             .iter()
             .enumerate()
@@ -193,7 +194,37 @@ impl PartSkin {
                 })
             })
             .collect();
-        Self { slots, twists }
+        // Rig slots already share the nearest animated ancestor's delta. A
+        // procedural helper changes that delta after lookup, so its unmapped
+        // descendants must copy the final helper transform instead.
+        let mut twist_children = Vec::new();
+        if !twists.is_empty() {
+            for child in 0..slots.len() {
+                let mut i = child;
+                for _ in 0..slots.len() {
+                    if twists.iter().any(|t| t.slot == i) {
+                        if i != child {
+                            twist_children.push((child, i));
+                        }
+                        break;
+                    }
+                    let bone = &part.bones[i];
+                    let parent = bone.parent_index as usize;
+                    if parent >= slots.len()
+                        || slots[i] != slots[parent]
+                        || slots[i].is_some_and(|r| bone.matches_name(&rig.bone_names[r]))
+                    {
+                        break;
+                    }
+                    i = parent;
+                }
+            }
+        }
+        Self {
+            slots,
+            twists,
+            twist_children,
+        }
     }
 
     pub fn palette(&self, delta: &[Mat4]) -> Vec<Mat4> {
@@ -222,6 +253,9 @@ impl PartSkin {
             let q = Quat::from_axis_angle(t.axis, if t.upper_arm { -angle } else { angle });
             result[t.slot] = base * Mat4::from_rotation_translation(q, t.pivot - q * t.pivot);
         }
+        for &(child, helper) in &self.twist_children {
+            result[child] = result[helper];
+        }
         result
     }
 }
@@ -231,6 +265,7 @@ fn twist_shares_roll_without_bending_the_segment() {
     let pivot = Vec3::Y;
     let skin = PartSkin {
         slots: vec![Some(0)],
+        twist_children: vec![],
         twists: vec![Twist {
             slot: 0,
             proximal: 0,
@@ -303,8 +338,61 @@ mod tests {
     }
 
     #[test]
+    fn unmapped_cloth_inherits_spine_motion_through_sparse_tracks() {
+        use ds2_formats::{NsaAnimationClip, NsaBoneTrack, morpheme::LocalPose};
+        let mut part = arm_part();
+        part.bones = vec![
+            test_bone("Pelvis", -1, Vec3::Y),
+            test_bone("Spine", 0, Vec3::Y),
+            test_bone("Hem", 3, Vec3::NEG_Y),
+            test_bone("Cloth", 1, Vec3::Z),
+        ];
+        part.header.bone_count = part.bones.len() as _;
+        let rig = MorphemeRig {
+            bone_names: vec!["Pelvis".into(), "Spine".into()],
+            parent_indices: vec![-1, 0],
+            bind_locals: vec![LocalPose::at(Vec3::Y); 2],
+            ..Default::default()
+        };
+        let rotation = Quat::from_rotation_y(0.8);
+        let clip = NsaAnimationClip {
+            name: "pose".into(),
+            clip_id: None,
+            duration: 1.,
+            sample_frequency: 1.,
+            rig_bone_count: 2,
+            root_motion: vec![],
+            tracks: vec![
+                NsaBoneTrack {
+                    bone_index: 0,
+                    translations: vec![Vec3::X],
+                    rotations: vec![],
+                },
+                NsaBoneTrack {
+                    bone_index: 1,
+                    translations: vec![],
+                    rotations: vec![rotation],
+                },
+            ],
+        };
+        let pose = rig.sample_pose(None, &clip, 0., false);
+        let delta = rig.deltas(&pose, &rig.inverse_bind().unwrap()).unwrap();
+        let palette = PartSkin::new(&part, &rig).palette(&delta);
+        let rest = part.compute_bind_pose_matrices();
+        let spine = Mat4::from_rotation_translation(rotation, Vec3::X + Vec3::Y);
+        for i in [2, 3] {
+            assert_eq!(palette[i], palette[1]);
+            let offset = rest[1].inverse() * rest[i];
+            assert!((palette[i] * rest[i]).abs_diff_eq(spine * offset, 1e-6));
+        }
+    }
+
+    #[test]
     fn sibling_helpers_follow_full_swing_and_half_roll() {
-        let part = arm_part();
+        let mut part = arm_part();
+        part.bones.push(test_bone("Cuff", 5, Vec3::Y));
+        part.bones.push(test_bone("Tassel", 9, Vec3::Z));
+        part.header.bone_count = part.bones.len() as i32;
         let rig =
             MorphemeRig::from_bone_names(part.bones[..4].iter().map(|b| b.name.clone()).collect());
         let skin = PartSkin::new(&part, &rig);
@@ -315,6 +403,8 @@ mod tests {
         let fore = upper * Mat4::from_rotation_z(-1.4);
         let hand = fore * Mat4::from_rotation_x(0.8);
         let palette = skin.palette(&[clavicle, upper, fore, hand]);
+        assert_eq!(palette[9], palette[5]);
+        assert_eq!(palette[10], palette[5]);
         for (slot, base, pivot, expected) in [
             (4, upper, Vec3::Y, swing * Mat4::from_rotation_x(-0.5)),
             (

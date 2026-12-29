@@ -189,6 +189,68 @@ fn verify_retail_majula_friendly_npc_models() {
         );
         let pose = npc.step(Some(&mut runtime), world, dt);
         assert!(pose.animated, "missing motion for {:?}", spec.visual);
+        if let NpcVisualSpec::BespokeRig {
+            model_id: 7005,
+            anim_id,
+            ..
+        } = spec.visual
+        {
+            let path = format!("morpheme4/chr/c{anim_id:04}.anibnd.dcx");
+            let bytes = vfs
+                .read_decompressed(&ds2_vfs::VfsPath::parse(&path).unwrap())
+                .unwrap();
+            let archive = ds2_formats::Bnd4Archive::parse(&bytes).unwrap();
+            let raw = archive
+                .entry_bytes_by_path(&format!("c{anim_id:04}.nmb"))
+                .unwrap();
+            let bundle = ds2_formats::MorphemeBundle::parse_simple_bundle(&raw).unwrap();
+            let rig = &bundle.rigs[0];
+            let mesh = &npc.visual.parts[0].mesh;
+            let bind = mesh.compute_bind_pose_matrices();
+            let drivers = rig.palette_indices(mesh);
+            let mut graph = runtime.clone();
+            for seconds in [0., 0.25, 0.5] {
+                let sample = npc.step(Some(&mut graph), world, seconds);
+                assert!(sample.animated);
+                let palette = &sample.palettes[0];
+                let packed = ds2_render::pack_palette(palette, bind.len());
+                assert_eq!(packed.len(), bind.len());
+                let point = |i: usize| {
+                    Mat4::from_cols_array_2d(&packed[i].matrix)
+                        .transform_point3(bind[i].w_axis.truncate())
+                };
+                let mut inherited = 0;
+                for (i, bone) in mesh.bones.iter().enumerate() {
+                    assert_eq!(packed[i].matrix, palette[i].to_cols_array_2d());
+                    let Ok(parent) = usize::try_from(bone.parent_index) else {
+                        continue;
+                    };
+                    // Animated cloth channels may key their own translations.
+                    // Arm roll helpers also have independent procedural drivers.
+                    let standing_skirt = graph.playback.as_ref().unwrap().selection.clip == 12
+                        && bone.name.contains("Skirt");
+                    if !standing_skirt
+                        && (drivers[i] != drivers[parent]
+                            || drivers[i].is_none()
+                            || matches!(
+                                bone.name.as_str(),
+                                "LUpArmTwist" | "RUpArmTwist" | "L_ForeTwist" | "R_ForeTwist"
+                            ))
+                    {
+                        continue;
+                    }
+                    let rest = bind[i].w_axis.distance(bind[parent].w_axis);
+                    assert!(
+                        (point(i).distance(point(parent)) - rest).abs() < 1e-4,
+                        "detached {} from {}",
+                        bone.name,
+                        mesh.bones[parent].name
+                    );
+                    inherited += usize::from(!standing_skirt);
+                }
+                assert!(inherited > 0);
+            }
+        }
         let parts: Vec<_> = npc
             .visual
             .parts

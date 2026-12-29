@@ -19,9 +19,9 @@ struct MaterialUniform {
     scale2: vec2<f32>,
 };
 
-struct BonePaletteUniform {
-    bones: array<mat4x4<f32>, 128>,
-    rigid: array<mat2x4<f32>, 128>,
+struct GpuBone {
+    matrix: mat4x4<f32>,
+    rigid: mat2x4<f32>,
 };
 
 @group(0) @binding(0)
@@ -43,7 +43,7 @@ var<uniform> material: MaterialUniform;
 var diffuse_tex2: texture_2d<f32>;
 
 @group(2) @binding(0)
-var<uniform> bone_palette: BonePaletteUniform;
+var<storage, read> bone_palette: array<GpuBone>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -94,11 +94,11 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
     var skinned_pos = vec4<f32>(vert.position, 1.0);
     var skinned_normal = vert.normal;
     let weights = vert.bone_weights;
-    let ids = min(vert.bone_indices, vec4<u32>(127u));
+    let ids = min(vert.bone_indices, vec4<u32>(arrayLength(&bone_palette) - 1u));
     let total = dot(weights, vec4<f32>(1.0));
     if (weights.x == 1.0 && total == 1.0) {
         // Static geometry and single-bone vertices need no blending.
-        let skin = bone_palette.bones[ids.x];
+        let skin = bone_palette[ids.x].matrix;
         skinned_pos = skin * skinned_pos;
         skinned_normal = (skin * vec4<f32>(vert.normal, 0.0)).xyz;
     } else if (total > 0.00001) {
@@ -107,13 +107,13 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
         for (var i = 1u; i < 4u; i++) {
             if (weights[i] > weights[major]) { major = i; }
         }
-        let anchor = bone_palette.rigid[ids[major]][0];
+        let anchor = bone_palette[ids[major]].rigid[0];
         var real = vec4<f32>(0.0);
         var dual = vec4<f32>(0.0);
         var rigid_pose = true;
         for (var i = 0u; i < 4u; i++) {
             if (weights[i] > 0.0) {
-                let dq = bone_palette.rigid[ids[i]];
+                let dq = bone_palette[ids[i]].rigid;
                 rigid_pose = rigid_pose && dot(dq[0], dq[0]) > 0.5;
                 let w = select(weights[i], -weights[i], dot(anchor, dq[0]) < 0.0);
                 real += dq[0] * w;
@@ -130,8 +130,8 @@ fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
             skinned_normal = rotate_by(q, vert.normal);
         } else {
             let w = weights / total;
-            let skin = bone_palette.bones[ids.x] * w.x + bone_palette.bones[ids.y] * w.y
-                     + bone_palette.bones[ids.z] * w.z + bone_palette.bones[ids.w] * w.w;
+            let skin = bone_palette[ids.x].matrix * w.x + bone_palette[ids.y].matrix * w.y
+                     + bone_palette[ids.z].matrix * w.z + bone_palette[ids.w].matrix * w.w;
             skinned_pos = skin * skinned_pos;
             skinned_normal = (skin * vec4<f32>(vert.normal, 0.0)).xyz;
         }
