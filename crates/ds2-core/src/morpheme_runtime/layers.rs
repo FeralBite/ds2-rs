@@ -530,6 +530,9 @@ fn retail_item_use() {
     assert!(r.request_item_use_loop(true));
     check(r.next_item_stage().unwrap(), 180202, None);
     assert!(r.next_item_stage().is_none());
+    check(r.begin_item_use(200, 1., true).unwrap(), 180200, None);
+    check(r.next_item_stage().unwrap(), 180202, None);
+    assert!(r.next_item_stage().is_none());
 }
 
 /// Independent playback keeps the underlying locomotion clock running.

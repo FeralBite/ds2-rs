@@ -1,5 +1,6 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
+mod consumables;
 mod encounter;
 mod inventory;
 use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
@@ -258,6 +259,7 @@ struct ViewerApp<'a> {
     cursor_grabbed: bool,
     right_mouse_held: bool,
     gilrs: Option<Gilrs>,
+    kit_status: Option<(Instant, String)>,
     last_frame: Instant,
     fatal_error: Option<anyhow::Error>,
 }
@@ -302,7 +304,7 @@ impl ViewerApp<'_> {
             player.clip_frames = assets.action_clip_frames();
             encounter.equip(assets, &mut player);
             println!(
-                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 Havel/previous armor, F7 Royal Soldier's Ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
+                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 Havel/previous armor, F7 consumables kit, F9 ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
             );
         }
 
@@ -352,6 +354,7 @@ impl ViewerApp<'_> {
             cursor_grabbed: false,
             right_mouse_held: false,
             gilrs,
+            kit_status: None,
             last_frame: Instant::now(),
             fatal_error: None,
         }
@@ -400,7 +403,7 @@ impl ViewerApp<'_> {
         }
         match key {
             KeyCode::F6 => a.swap_armor(),
-            KeyCode::F7 => a.toggle_ring(),
+            KeyCode::F9 => a.toggle_ring(),
             KeyCode::F8 => a.kit.loadout.cycle_test_vitality(),
             _ => {
                 let change = match key {
@@ -1851,7 +1854,18 @@ impl ViewerApp<'_> {
         if let Some(ez) = &self.ez
             && !self.menu.captures()
         {
-            inventory::draw_ezstate(&mut hud, ez, self.show_hud);
+            inventory::draw_ezstate(
+                &mut hud,
+                ez,
+                self.show_hud,
+                ds2_core::equipment::HudLayout::new(w, h),
+            );
+        }
+        if let Some((start, status)) = &self.kit_status
+            && start.elapsed() < Duration::from_secs(5)
+            && !self.menu.captures()
+        {
+            hud.text([0.25, 0.96], [0.0011, 0.0021], status, [1., 0.85, 0.5, 1.]);
         }
         gpu_scene.set_hud(renderer, &hud);
         self.encounter.draw(gpu_scene, renderer, &cam_uniform);
@@ -2015,13 +2029,29 @@ impl ApplicationHandler for ViewerApp<'_> {
                         return;
                     }
                     match code {
+                        KeyCode::F7 if pressed && !event.repeat && !self.ez_captures_menu() => {
+                            if let Some(a) = &mut self.scene.player_assets {
+                                let bag = self
+                                    .ez
+                                    .as_mut()
+                                    .map_or(&mut self.bag, |ez| &mut ez.world.bag);
+                                let status = consumables::grant(
+                                    &a.kit.catalog,
+                                    &a.kit.consumables,
+                                    bag,
+                                    &mut a.kit.loadout,
+                                );
+                                println!("{status}");
+                                self.kit_status = Some((Instant::now(), status));
+                            }
+                        }
                         KeyCode::KeyR if pressed && !event.repeat => self.request_use_belt_item(),
                         KeyCode::Digit3 if pressed && !event.repeat => self.cycle_belt(),
                         KeyCode::KeyX
                         | KeyCode::Digit1
                         | KeyCode::Digit2
                         | KeyCode::F6
-                        | KeyCode::F7
+                        | KeyCode::F9
                         | KeyCode::F8
                             if pressed && !event.repeat =>
                         {

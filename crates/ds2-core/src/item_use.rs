@@ -87,14 +87,13 @@ impl ItemUseController {
             return Unsupported;
         }
         let empty = ctx.bag.display_count(id) == 0;
-        let (motion, effect) = if empty {
-            if !item.special_reset || ctx.bag.count(id) == 0 || ty.item_id_when_failure <= 0 {
+        // Keep the refillable's category. Its machine branches on IsDrinkUp;
+        // item_id_when_failure may point to a completely different consumable.
+        let effect = if empty {
+            if !item.special_reset || ctx.bag.count(id) == 0 {
                 return Empty;
             }
-            let Some(fallback) = data.items.get(&(ty.item_id_when_failure as u32)) else {
-                return Empty;
-            };
-            (fallback, None)
+            None
         } else {
             let Some(usage) = item.item_usage else {
                 return Unsupported;
@@ -120,13 +119,10 @@ impl ItemUseController {
             {
                 return Rejected;
             }
-            (item, Some(key))
-        };
-        let Some(ty) = motion.item_type else {
-            return Unsupported;
+            Some(key)
         };
         let a = ctx.loadout.effective_attrs_with(Some(ctx.effects));
-        let speed = motion.motion_speed_rate
+        let speed = item.motion_speed_rate
             * data
                 .agility_speeds
                 .scale_for(DerivedStats::compute_agility(a.attunement, a.adaptability));
@@ -312,6 +308,37 @@ mod tests {
             leaf(13),
             leaf(14),
             Kind::Control(Value::Float(0.)),
+            Kind::Control(Value::Int(0)),
+            Kind::Machine(StateMachineDef {
+                initial: 0,
+                global: State::default(),
+                states: vec![
+                    State {
+                        node: 4,
+                        exits: vec![2],
+                        ..Default::default()
+                    },
+                    State {
+                        node: 9,
+                        ..Default::default()
+                    },
+                    State {
+                        node: 10,
+                        requires: vec![0],
+                        ..Default::default()
+                    },
+                ],
+                conditions: vec![Condition {
+                    type_id: 0,
+                    invert: false,
+                    test: Test::Control(7, Compare::Gt, Value::Int(0)),
+                }],
+            }),
+            leaf(15),
+            Kind::Transition {
+                duration: 0.,
+                sync: false,
+            },
         ]
         .into_iter()
         .enumerate()
@@ -324,11 +351,13 @@ mod tests {
             name: match i {
                 2 => "BT_ItemUse",
                 6 => "ControlParameters|ItemUseCategory",
+                7 => "ControlParameters|IsDrinkUp",
                 _ => "",
             }
             .into(),
             children: match i {
-                2 => vec![4, 5],
+                2 => vec![8, 5],
+                10 => vec![4, 9],
                 3 => vec![1, 2],
                 _ => vec![],
             },
@@ -417,7 +446,8 @@ mod tests {
                 },
             )
         };
-        let timelines = std::sync::Arc::new([(13, timeline()), (14, timeline())].into());
+        let timelines =
+            std::sync::Arc::new([(13, timeline()), (14, timeline()), (15, timeline())].into());
         run(
             &mut ItemUseController::default(),
             &mut ItemContext {
@@ -470,10 +500,10 @@ mod tests {
             assert!(!c.cancellable(x.timelines));
             advance(c, x, 38);
             assert!(c.cancellable(x.timelines));
-            advance(c, x, 30);
+            advance(c, x, 120);
             assert_eq!(x.effects.active.len(), 1);
             assert_eq!(c.try_start(x, &graph(), false, None), Started);
-            assert_eq!(
+            let clip = |c: &ItemUseController| {
                 c.route()
                     .unwrap()
                     .graph
@@ -481,10 +511,14 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .selection
-                    .clip,
-                14
-            );
-            advance(c, x, 95);
+                    .clip
+            };
+            assert_eq!(clip(c), 13);
+            advance(c, x, 90);
+            assert_eq!(clip(c), 15);
+            advance(c, x, 90);
+            assert!(!c.active());
+            assert_eq!(x.bag.count(11), 1);
             assert_eq!(x.effects.active.len(), 1);
             assert_eq!(x.bag.display_count(11), 0);
             x.bag.recharge_on_rest();

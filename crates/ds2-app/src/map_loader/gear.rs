@@ -2287,12 +2287,13 @@ fn retail_belt_playback() {
                 StartItemOutcome::Started
             );
             let mut commits = 0;
+            let mut stages = Vec::new();
             for _ in 0..1200 {
                 let Some(route) = c.route() else { break };
                 let clip = route.graph.playback.as_ref().unwrap().selection.clip as i32;
                 assert!(assets.clips_by_id.contains_key(&clip));
                 if attempt == 1 {
-                    assert_eq!(assets.timelines[&clip].id, 180040);
+                    stages.push(assets.timelines[&clip].id);
                 }
                 c.queue_repeat(&ctx);
                 let before = ctx.bag.display_count(id);
@@ -2300,6 +2301,10 @@ fn retail_belt_playback() {
                 commits += before - ctx.bag.display_count(id);
             }
             assert!(!c.active());
+            if attempt == 1 {
+                stages.dedup();
+                assert_eq!(stages, [180200, 180202]);
+            }
             assert_eq!(
                 commits,
                 if attempt == 1 {
