@@ -176,52 +176,45 @@ impl DebugLineVertex {
 /// Default alpha-cutout threshold for `_alp` / `_edge` materials.
 pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
 
-/// Maximum number of bones uploaded per GPU skeletal skinning palette (`12288` bytes).
-pub const MAX_SKIN_BONES: usize = 128;
-
-/// Uniform buffer storing up to [`MAX_SKIN_BONES`] skinning matrices (`@group(2) @binding(0)`).
+/// One entry in the vertex shader's runtime-sized, read-only skinning palette.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct BonePaletteUniform {
-    pub bones: [[[f32; 4]; 4]; MAX_SKIN_BONES],
+pub struct GpuBone {
+    pub matrix: [[f32; 4]; 4],
     // Real and dual xyzw. A zero real part selects matrix skinning for scaled poses.
-    pub rigid: [[[f32; 4]; 2]; MAX_SKIN_BONES],
+    pub rigid: [[f32; 4]; 2],
 }
 
-impl Default for BonePaletteUniform {
-    fn default() -> Self {
-        Self::identity()
-    }
-}
-
-impl BonePaletteUniform {
-    /// Returns a bone palette filled with identity matrices (used for static meshes and weapons).
-    pub fn identity() -> Self {
-        Self {
-            bones: [Mat4::IDENTITY.to_cols_array_2d(); MAX_SKIN_BONES],
-            rigid: [[[0., 0., 0., 1.], [0.; 4]]; MAX_SKIN_BONES],
-        }
-    }
-
-    /// Copies up to [`MAX_SKIN_BONES`] skinning matrices into a uniform buffer, padding unused
-    /// slots with identity matrices.
-    pub fn from_matrices(matrices: &[Mat4]) -> Self {
-        let mut out = Self::identity();
-        for (i, src) in matrices.iter().take(MAX_SKIN_BONES).enumerate() {
-            out.bones[i] = src.to_cols_array_2d();
-            let basis = Mat3::from_mat4(*src);
-            if basis.determinant() <= 0.
-                || !(basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 1e-4)
-            {
-                out.rigid[i] = [[0.; 4]; 2];
-                continue;
-            }
+impl From<Mat4> for GpuBone {
+    fn from(src: Mat4) -> Self {
+        let basis = Mat3::from_mat4(src);
+        let rigid = if basis.determinant() > 0.
+            && (basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 1e-4)
+        {
             let q = glam::Quat::from_mat3(&basis).normalize();
             let t = glam::Quat::from_vec4(src.w_axis.truncate().extend(0.));
-            out.rigid[i] = [q.to_array(), ((t * q) * 0.5).to_array()];
+            [q.to_array(), ((t * q) * 0.5).to_array()]
+        } else {
+            [[0.; 4]; 2]
+        };
+        Self {
+            matrix: src.to_cols_array_2d(),
+            rigid,
         }
-        out
     }
+}
+
+/// Reserve every FLVER slot even when the first pose is empty. A storage
+/// binding needs at least one entry, including for rigid geometry.
+pub fn pack_palette(matrices: &[Mat4], slots: usize) -> Vec<GpuBone> {
+    let mut palette: Vec<_> = matrices
+        .iter()
+        .take(slots)
+        .copied()
+        .map(GpuBone::from)
+        .collect();
+    palette.resize(slots.max(1), GpuBone::from(Mat4::IDENTITY));
+    palette
 }
 
 /// Composes an attached weapon/shield world matrix from the character's world transform and a
@@ -657,7 +650,7 @@ impl ScenePipeline {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -826,11 +819,11 @@ impl ScenePipeline {
             ..Default::default()
         });
 
-        let identity_palette = BonePaletteUniform::identity();
+        let identity_palette = GpuBone::from(Mat4::IDENTITY);
         let identity_bone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ds2-identity-bones"),
             contents: bytemuck::bytes_of(&identity_palette),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::STORAGE,
         });
         let identity_bone_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ds2-identity-bone-bg"),
@@ -1064,12 +1057,15 @@ impl GpuScene {
             if submeshes.is_empty() {
                 continue;
             }
-            let palette = BonePaletteUniform::from_matrices(part.skin_matrices);
+            let palette = pack_palette(
+                part.skin_matrices,
+                part.flver.bones.len().max(part.skin_matrices.len()),
+            );
             let bone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ds2-actor-bone-palette"),
-                contents: bytemuck::bytes_of(&palette),
+                contents: bytemuck::cast_slice(&palette),
                 usage: wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST,
             });
             let bone_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1161,10 +1157,13 @@ impl GpuScene {
                 .get(part.palette_index)
                 .copied()
                 .unwrap_or_default();
-            let palette = BonePaletteUniform::from_matrices(mats);
+            let palette = pack_palette(
+                mats,
+                part.bone_buffer.size() as usize / size_of::<GpuBone>(),
+            );
             renderer
                 .queue()
-                .write_buffer(&part.bone_buffer, 0, bytemuck::bytes_of(&palette));
+                .write_buffer(&part.bone_buffer, 0, bytemuck::cast_slice(&palette));
         }
         for (item, &world) in actor.attached_items.iter().zip(attached_worlds.iter()) {
             let inst = InstanceTransform::from_mat4(world);
@@ -2207,7 +2206,10 @@ mod tests {
             &[],
         )
         .unwrap();
-        let body = crate::tests::synthetic_map();
+        let mut body = crate::tests::synthetic_map();
+        // Exercise slots beyond the old fixed uniform and start without a pose.
+        body.bones.resize(257, body.bones[0].clone());
+        body.header.bone_count = body.bones.len() as _;
         let parts = [SkinnedMeshInput {
             skin_tint: [1.; 3],
             name: "body",
@@ -2221,10 +2223,12 @@ mod tests {
         }
         let transforms = [Mat4::from_translation(Vec3::X), Mat4::from_rotation_y(1.)];
         for (id, m) in transforms.iter().enumerate() {
-            scene.update_actor(id, &renderer, *m, &[std::slice::from_ref(m)], &[]);
+            let mut pose = vec![Mat4::IDENTITY; body.bones.len()];
+            *pose.last_mut().unwrap() = *m;
+            scene.update_actor(id, &renderer, *m, &[&pose], &[]);
         }
         let device = renderer.device();
-        let size = std::mem::size_of::<BonePaletteUniform>() as u64;
+        let size = (body.bones.len() * size_of::<GpuBone>()) as u64;
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: size * 2,
@@ -2247,10 +2251,10 @@ mod tests {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let bytes = read.slice(..).get_mapped_range().unwrap();
         for (data, m) in bytes.chunks_exact(size as usize).zip(transforms) {
-            assert_eq!(
-                data,
-                bytemuck::bytes_of(&BonePaletteUniform::from_matrices(&[m]))
-            );
+            let entries: &[GpuBone] = bytemuck::cast_slice(data);
+            assert_eq!(entries[127].matrix, Mat4::IDENTITY.to_cols_array_2d());
+            assert_eq!(entries.last().unwrap().matrix, m.to_cols_array_2d());
+            assert_eq!(entries.last().unwrap().rigid, GpuBone::from(m).rigid);
         }
     }
 

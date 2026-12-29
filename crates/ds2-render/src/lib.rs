@@ -8,9 +8,9 @@ use thiserror::Error;
 use tracing::info;
 
 pub use pipeline::{
-    AttachedItemInput, BonePaletteUniform, DEFAULT_ALPHA_CUTOFF, DebugAabbInput, GpuScene,
-    GpuTexture, GpuVertex, InstanceTransform, LightingUniform, MAX_SKIN_BONES, SceneModelInput,
-    ScenePipeline, SkinnedMeshInput, compose_attached_weapon_matrix, upload_dds_texture,
+    AttachedItemInput, DEFAULT_ALPHA_CUTOFF, DebugAabbInput, GpuBone, GpuScene, GpuTexture,
+    GpuVertex, InstanceTransform, LightingUniform, SceneModelInput, ScenePipeline,
+    SkinnedMeshInput, compose_attached_weapon_matrix, pack_palette, upload_dds_texture,
 };
 
 /// Depth buffer format used by all windowed and offscreen `ds2-render` passes.
@@ -552,15 +552,14 @@ mod tests {
         let twist = Mat4::from_translation(pivot)
             * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
             * Mat4::from_translation(-pivot);
-        let palette = BonePaletteUniform::from_matrices(&[
-            Mat4::IDENTITY,
-            twist,
-            Mat4::from_scale(Vec3::splat(2.)),
-        ]);
-        assert_eq!(palette.rigid[2], [[0.; 4]; 2]);
+        let palette = pack_palette(
+            &[Mat4::IDENTITY, twist, Mat4::from_scale(Vec3::splat(2.))],
+            3,
+        );
+        assert_eq!(palette[2].rigid, [[0.; 4]; 2]);
         let blend = |i: usize| {
-            glam::Vec4::from_array(palette.rigid[0][i])
-                + glam::Vec4::from_array(palette.rigid[1][i])
+            glam::Vec4::from_array(palette[0].rigid[i])
+                + glam::Vec4::from_array(palette[1].rigid[i])
         };
         let real = blend(0);
         let q = glam::Quat::from_vec4(real.normalize());
@@ -573,15 +572,15 @@ mod tests {
 
     #[test]
     fn validates_skeletal_skinning_palette_and_weapon_socket_render_pass() {
-        let palette = BonePaletteUniform::from_matrices(&[
-            Mat4::IDENTITY,
-            Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)),
-        ]);
-        assert_eq!(
-            std::mem::size_of::<BonePaletteUniform>(),
-            MAX_SKIN_BONES * 96
+        let palette = pack_palette(
+            &[
+                Mat4::IDENTITY,
+                Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            ],
+            2,
         );
-        assert_eq!(palette.bones[1][3][1], 2.0);
+        assert_eq!(size_of::<GpuBone>(), 96);
+        assert_eq!(palette[1].matrix[3][1], 2.0);
 
         let char_world = Mat4::from_translation(Vec3::new(10.0, 0.0, -5.0));
         let socket_local = Mat4::from_translation(Vec3::new(0.5, 1.2, 0.3));
