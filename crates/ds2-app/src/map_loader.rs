@@ -1,6 +1,23 @@
 //! VFS map scene loader combining `.msb` placements, `.tpfbhd`/`.tpfbdt` textures, and
 //! `.mapbhd`/`.mapbdt` `FLVER2` models.
 
+fn load_regulation_entry(
+    vfs: &VirtualFileSystem,
+    archive: &Bnd4Archive,
+    file_name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    for dir in ["param", "emevd"] {
+        if dir == "emevd" && !file_name.ends_with(".emevd") {
+            break;
+        }
+        let path = format!("{dir}/{file_name}");
+        if vfs.resolve_layer(&path).is_ok() {
+            return Ok(vfs.read(&path)?);
+        }
+    }
+    Ok(archive.entry_bytes_by_path(file_name)?.to_vec())
+}
+
 mod enemy;
 mod gear;
 pub mod npc;

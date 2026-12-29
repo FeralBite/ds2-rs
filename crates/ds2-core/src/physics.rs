@@ -685,6 +685,8 @@ pub struct ParryRequest {
 pub struct LocomotionInput {
     /// Raw stick/WASD vector (`x` right, `y` forward).
     pub move_stick: Vec2,
+    /// Blended maximum horizontal speed during a belt action.
+    pub movement_limit: Option<f32>,
     /// Camera yaw in radians used to project `move_stick` into world XZ.
     pub camera_yaw: f32,
     pub sprint: bool,
@@ -1417,10 +1419,22 @@ impl PlayerCharacterController {
                     } else {
                         forward(self.facing_yaw)
                     };
+                    if let Some(limit) = input.movement_limit {
+                        self.speed = self.speed.min(limit);
+                        if limit <= tune.walk && !input.strafe {
+                            self.gait = if limit > 0. {
+                                LocomotionGait::Walk
+                            } else {
+                                LocomotionGait::Idle
+                            };
+                        }
+                    }
                     horiz_vel = self.travel_direction * self.speed;
                     let _ = self.state_machine.transition(ActionState::Locomotion);
                 } else {
-                    self.speed = (self.speed - tune.braking * dt).max(0.);
+                    self.speed = (self.speed - tune.braking * dt)
+                        .max(0.)
+                        .min(input.movement_limit.unwrap_or(f32::INFINITY));
                     horiz_vel = self.travel_direction * self.speed;
                     self.gait = LocomotionGait::Idle;
                     let _ = self.state_machine.transition(ActionState::Idle);

@@ -476,3 +476,227 @@ mod tests {
         assert_eq!(clock.weight, 0.);
     }
 }
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR"]
+fn retail_item_use() {
+    let v = ds2_vfs::VirtualFileSystem::from_env(None).unwrap();
+    let bytes = v
+        .read_decompressed(&ds2_vfs::VfsPath::parse("morpheme4/chr/c0001.anibnd.dcx").unwrap())
+        .unwrap();
+    let binder = ds2_formats::Bnd4Archive::parse(&bytes).unwrap();
+    let raw = binder.entry_bytes_by_path("c0001.nmb").unwrap();
+    let bundle = ds2_formats::MorphemeBundle::parse_simple_bundle(&raw).unwrap();
+    let mut r = MorphemeRuntime::new(MorphemeNetwork::parse(&bundle, &raw).unwrap());
+    let bytes = v.read("timeact/chr/c000100_pl.tae").unwrap();
+    let bank = ds2_formats::timeact::TimeActBank::parse(&bytes).unwrap();
+    let timelines = crate::timeact::compile_bank(
+        &bank,
+        &ds2_formats::timeact::resolve_tracks(
+            &bank,
+            ds2_formats::timeact::clip_tracks(&bundle, &raw),
+            &binder,
+        ),
+    );
+    let check = |selection: Selection, id, commit: Option<f32>| {
+        let t = &timelines[&(selection.clip as i32)];
+        assert_eq!(t.id, id);
+        if let Some(at) = commit {
+            assert!(!t.crossed_item_commit(0., at - 0.0001));
+            assert!(t.crossed_item_commit(at - 0.0001, at));
+        } else {
+            assert!(!t.crossed_item_commit(-1., selection.seconds));
+        }
+    };
+    for (motion, id, at) in [
+        (50, 180050, Some(1.)),
+        (30, 180030, Some(1.)),
+        (170, 180170, None),
+        (40, 180040, Some(1.)),
+        (200, 180200, None),
+    ] {
+        check(
+            r.begin_item_use(motion, 1., matches!(motion, 40 | 170))
+                .unwrap(),
+            id,
+            at,
+        );
+        assert!(r.in_machine("BT_ItemUse"));
+        assert!(r.item_mask().is_some());
+    }
+    check(r.next_item_stage().unwrap(), 180201, Some(0.5));
+    assert!(r.request_item_use_loop(false));
+    check(r.next_item_stage().unwrap(), 180201, Some(0.5));
+    assert!(r.request_item_use_loop(true));
+    check(r.next_item_stage().unwrap(), 180202, None);
+    assert!(r.next_item_stage().is_none());
+}
+
+/// Independent playback keeps the underlying locomotion clock running.
+#[derive(Clone, Debug)]
+pub struct ItemUseRoute {
+    pub graph: MorphemeRuntime,
+    pub blend: f32,
+}
+impl MorphemeRuntime {
+    fn item_message(&self, name: &str) -> Option<u32> {
+        self.network
+            .messages
+            .iter()
+            .find(|(_, n)| n.as_str() == name)
+            .map(|(&id, _)| id)
+    }
+    pub fn set_drink_up(&mut self, empty: bool) {
+        if let Some(id) = self.pin("IsDrinkUp") {
+            self.set(id, Value::Int(i32::from(empty)))
+        }
+    }
+    pub fn set_item_move_blend(&mut self, blend: f32) {
+        self.set_float("ItemUse_MoveBlend", blend.clamp(0., 1.))
+    }
+    pub fn item_mask(&self) -> Option<&[f32]> {
+        self.playback
+            .as_ref()?
+            .selection
+            .path
+            .iter()
+            .find_map(|&id| self.mask(id))
+    }
+    pub fn request_item_use_loop(&mut self, drink_up: bool) -> bool {
+        self.set_drink_up(drink_up);
+        let (Some(a), Some(b)) = (
+            self.item_message("ItemUseLoop"),
+            self.item_message("ItemUse"),
+        ) else {
+            return false;
+        };
+        self.request(a);
+        if !drink_up {
+            self.request(b);
+        }
+        true
+    }
+    pub fn begin_item_use(
+        &mut self,
+        motion_type: u32,
+        speed: f32,
+        drink_up: bool,
+    ) -> Option<Selection> {
+        let pin = self.pin("ItemUseCategory")?;
+        self.set(pin, Value::Float(motion_type as f32));
+        self.set_float("ItemUse_Speed", speed);
+        self.set_drink_up(drink_up);
+        self.set_item_move_blend(0.);
+        let msg = self.item_message("ItemUse")?;
+        self.request(msg);
+        let entry = self.network.nodes.iter().find_map(|n| {
+            let m = self.machine(n.id)?;
+            let (dest, _, _) = self.next(m, m.initial, &[], Some(msg))?;
+            let root = m.states.get(dest as usize)?.node;
+            self.node(root)?
+                .name
+                .split('|')
+                .any(|s| s == "BT_ItemUse")
+                .then_some(root)
+        });
+        self.messages.remove(&msg);
+        let mut id = entry?;
+        let mut path = Vec::new();
+        // The outer switch partitions ranges. Only exact knots in the inner
+        // switches represent actions. Nearest-neighbor selection can play a different good.
+        while path.len() < 64 && !path.contains(&id) {
+            let n = self.node(id)?;
+            path.push(id);
+            id = match &n.kind {
+                Kind::Machine(m) => {
+                    let initial = m.states.get(m.initial as usize)?.node;
+                    if matches!(self.node(initial)?.kind, Kind::Opaque(_))
+                        && self.node(initial)?.children.is_empty()
+                    {
+                        m.states
+                            .get(self.next(m, m.initial, &[], None)?.0 as usize)?
+                            .node
+                    } else {
+                        initial
+                    }
+                }
+                Kind::Switch(knots) if n.inputs.first()?.0 == pin => {
+                    let x = motion_type as f32;
+                    let idx = knots.iter().position(|&k| k == x).or_else(|| {
+                        n.children.iter().position(|&child|{
+ matches!(self.node(child).map(|c|&c.kind),Some(Kind::Switch(values)) if values.contains(&x))
+ })
+                    })?;
+                    let child = *n.children.get(idx)?;
+                    if matches!(self.node(child)?.kind, Kind::Switch(_)) {
+                        child
+                    } else {
+                        if self.machine(child).is_some() {
+                            self.states.remove(&child);
+                        }
+                        let selection = self.trace_selection(child, Branch::Action, &mut path)?;
+                        return Some(self.install_item(selection, speed));
+                    }
+                }
+                _ => *n.children.first()?,
+            };
+        }
+        None
+    }
+    fn install_item(&mut self, selection: Selection, speed: f32) -> Selection {
+        self.playback = Some(Playback {
+            selection: selection.clone(),
+            elapsed: 0.,
+            normalized: 0.,
+            complete: false,
+            blend: 1.,
+            speed,
+            transition_seconds: None,
+        });
+        selection
+    }
+    pub fn next_item_stage(&mut self) -> Option<Selection> {
+        let p = self.playback.as_mut()?;
+        p.complete = true;
+        p.normalized = 1.;
+        let speed = p.speed;
+        let path = &self.playback.as_ref()?.selection.path;
+        let switch = path
+            .iter()
+            .rposition(|&id| matches!(self.node(id).map(|n| &n.kind), Some(Kind::Switch(_))))?;
+        let machine = *path.get(switch + 1)?;
+        let m = self.machine(machine)?;
+        let state = m
+            .states
+            .iter()
+            .find(|s| Some(&s.node) == path.get(switch + 2))?;
+        // At a clip boundary, prefer explicit message edges. The parser leaves
+        // the network's end-of-clip predicates opaque (610/611).
+        let mut automatic = None;
+        let mut requested = None;
+        for &exit in &state.exits {
+            let edge = m.states.get(exit as usize)?;
+            let mut message = false;
+            if !edge.requires.iter().all(|&i| {
+                m.conditions.get(i as usize).is_some_and(|c| {
+                    message |= matches!(c.test, Test::Message(_));
+                    (matches!(c.test, Test::Unknown) && matches!(c.type_id, 610 | 611) && !c.invert)
+                        || self.matches(c, &[])
+                })
+            }) {
+                continue;
+            }
+            let target = *self.node(edge.node)?.children.get(1)?;
+            if message {
+                requested = Some(target);
+                break;
+            }
+            automatic.get_or_insert(target);
+        }
+        let mut prefix = path[..switch + 2].to_vec();
+        self.messages.clear();
+        let selection =
+            self.trace_selection(requested.or(automatic)?, Branch::Action, &mut prefix)?;
+        Some(self.install_item(selection, speed))
+    }
+}

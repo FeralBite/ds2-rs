@@ -2,7 +2,7 @@
 mod dispatch;
 pub use dispatch::*;
 mod layers;
-pub use layers::{GuardClock, GuardRoute, SwapRoute};
+pub use layers::{GuardClock, GuardRoute, ItemUseRoute, SwapRoute};
 mod talk;
 mod tree;
 use crate::equipment::{Gear, InventoryCatalog, PlayerLoadout, WeaponStance};

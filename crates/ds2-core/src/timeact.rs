@@ -58,6 +58,12 @@ pub struct CancelWindow {
     pub kind: CancelKind,
     pub time: Window,
 }
+#[derive(Clone, Copy, Debug)]
+pub enum TimeActEvent {
+    ItemConsumeCommit { trigger_sec: f32 },
+    ItemUseLockWindow { start_sec: f32, end_sec: f32 },
+}
+pub type ClipTimeline = ActionTimeline;
 #[derive(Default, Debug)]
 pub struct ActionTimeline {
     pub id: u32,
@@ -70,6 +76,7 @@ pub struct ActionTimeline {
     pub armor: Vec<HyperArmorWindow>,
     pub cancels: Vec<CancelWindow>,
     pub swap: Option<SwapTriggerTime>,
+    pub item_events: Vec<TimeActEvent>,
     pub unknown: usize,
 }
 pub fn compile_bank(bank: &TimeActBank, bindings: &HashMap<i32, ClipTracks>) -> Timelines {
@@ -85,8 +92,21 @@ pub fn compile_bank(bank: &TimeActBank, bindings: &HashMap<i32, ClipTracks>) -> 
     )
 }
 impl ActionTimeline {
+    pub fn crossed_item_commit(&self, prev_sec: f32, now_sec: f32) -> bool {
+        self.item_events.iter().any(|e| {
+            matches!(*e, TimeActEvent::ItemConsumeCommit { trigger_sec }
+ if prev_sec < trigger_sec && trigger_sec <= now_sec)
+        })
+    }
+    pub fn item_lock_active(&self, now_sec: f32) -> bool {
+        self.item_events.iter().any(|e| {
+            matches!(*e, TimeActEvent::ItemUseLockWindow { start_sec, end_sec }
+ if start_sec <= now_sec && now_sec < end_sec)
+        })
+    }
     pub fn mapped(&self) -> usize {
         self.speed_windows.iter().flatten().count()
+            + self.item_events.len()
             + self.hits.len()
             + self.iframes.len()
             + self.parries.len()
@@ -114,6 +134,13 @@ impl ActionTimeline {
                 end: e.end,
             };
             match e.kind {
+                220000 => a.item_events.push(TimeActEvent::ItemConsumeCommit {
+                    trigger_sec: e.start,
+                }),
+                220100 => a.item_events.push(TimeActEvent::ItemUseLockWindow {
+                    start_sec: e.start,
+                    end_sec: e.end,
+                }),
                 2200 if e.args.0.len() >= 4 => a.hits.push(HitboxWindow {
                     time,
                     selector: u32::from_le_bytes(e.args.0[..4].try_into().unwrap()),
