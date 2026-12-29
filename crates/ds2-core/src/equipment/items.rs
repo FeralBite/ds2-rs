@@ -344,6 +344,14 @@ impl ItemBag {
     pub fn flask_max_charges(&self) -> u32 {
         self.flask_capacities[self.flask_level]
     }
+    /// Debug kits can also run with a fallback bag lacking a level table.
+    pub fn refill_for_test_kit(&mut self, minimum: u32) {
+        while self.flask_max_charges() < minimum && !self.flask_at_max_strength() {
+            self.flask_level += 1;
+        }
+        self.flask_capacities[self.flask_level] = self.flask_max_charges().max(minimum);
+        self.recharge_on_rest();
+    }
     pub fn recharge_on_rest(&mut self) {
         let max = self.flask_max_charges();
         for charges in self.entries.values_mut().filter_map(|e| e.charges.as_mut()) {

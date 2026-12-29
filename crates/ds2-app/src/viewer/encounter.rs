@@ -1350,7 +1350,7 @@ fn retail_majula_melee() -> anyhow::Result<()> {
             ds2_core::equipment::WeaponStance::OneHanded
         );
     }
-    for key in [Digit1, Digit1, Digit1, F6, F7, Digit2] {
+    for key in [Digit1, Digit1, Digit1, F6, F9, Digit2] {
         app.gear(key, false);
         for _ in 0..30 {
             app.tick(Vec2::ZERO);
