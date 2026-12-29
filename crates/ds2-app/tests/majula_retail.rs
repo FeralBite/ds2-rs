@@ -167,6 +167,13 @@ fn verify_retail_majula_friendly_npc_models() {
     let mut genders = HashSet::new();
     let mut skin_tints = std::collections::HashMap::new();
     let mut humans = HashSet::new();
+    let talk_table = ds2_formats::ParamFile::parse(
+        &vfs.read(&format!("param/npctalkparam_{DEFAULT_MAP_ID}.param"))
+            .unwrap(),
+    )
+    .unwrap();
+    let line_ids: std::collections::BTreeSet<_> =
+        talk_table.table().rows.iter().map(|row| row.id).collect();
     let mut conversations = HashSet::new();
     let mut smiths = HashSet::new();
     let mut bespoke = std::collections::HashMap::new();
@@ -309,6 +316,7 @@ fn verify_retail_majula_friendly_npc_models() {
             assert_eq!(mask & (3 << 20), if gen_id == 122 { 3 << 20 } else { 0 });
             assert!(!pose.can_turn);
         }
+        let mut world_state = ds2_core::ezstate::EzStateWorld::default();
         if matches!(gen_id, 100 | 105 | 120 | 135 | 205) {
             conversations.insert(gen_id);
             let mut talk = EzStateRuntime::new(&scripts);
@@ -350,17 +358,49 @@ fn verify_retail_majula_friendly_npc_models() {
             if gen_id == 135 {
                 assert!(d.talk_anim_id.is_some());
             }
+            world_state = talk.world;
+        }
+        if matches!(gen_id, 100 | 105 | 120 | 135 | 205 | 270) {
             let mut rt = runtime.clone();
             let startup = runtime.playback.as_ref().unwrap().selection.clip;
-            let changed = rt.trigger_talk_action(d.talk_anim_id);
-            // The seated smith has no outgoing idle edge for his first line.
-            assert_eq!(changed, gen_id != 120);
-            let clip = rt.playback.as_ref().unwrap().selection.clip;
-            assert_eq!(clip != startup, changed);
-            assert!(!rt.network.clips[&clip].is_empty());
-            assert!(npc.step(Some(&mut rt), world, dt).animated);
-            assert_eq!(rt.playback.as_ref().unwrap().selection.clip, clip);
-            rt.return_to_startup_idle(spec.start_up_state_type);
+            let (prefix, looping) = match gen_id {
+                100 => ("a77_03_0041_", true),
+                105 | 135 => ("a77_04_0040_", false),
+                120 => ("a75_01_7111_", false),
+                205 => ("a75_01_7101_", false),
+                // The placed startup has only damage exits and global pose selectors.
+                270 => ("a75_01_7120_", true),
+                _ => unreachable!(),
+            };
+            let d = world_state.dialogue.get_or_insert_default();
+            d.speaker = gen_id;
+            // The gated speaker uses the opening row from its talk group.
+            let first = d.line_id.unwrap_or(77700000);
+            let lines: Vec<_> = line_ids.range(first..).copied().take(3).collect();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0], first);
+            let mut previous = 0.;
+            let mut clip = None;
+            for line in lines {
+                let d = world_state.dialogue.as_mut().unwrap();
+                d.line_id = Some(line);
+                d.talk_anim_id = scripts.talk_animations.get(&line).copied();
+                assert!(rt.sync_conversation(spec.start_up_state_type, gen_id, Some(&world_state)));
+                assert!(npc.step(Some(&mut rt), world, dt).animated);
+                let p = rt.playback.as_ref().unwrap();
+                let name = &rt.network.clips[&p.selection.clip];
+                assert!(name.starts_with(prefix), "{gen_id} selected {name}");
+                assert_eq!(p.selection.looping, looping);
+                assert_eq!(*clip.get_or_insert(p.selection.clip), p.selection.clip);
+                assert!(p.elapsed > previous);
+                previous = p.elapsed;
+            }
+            let seconds = rt.playback.as_ref().unwrap().selection.seconds;
+            assert!(npc.step(Some(&mut rt), world, seconds + dt).animated);
+            assert_eq!(rt.playback.as_ref().unwrap().selection.clip, clip.unwrap());
+            world_state.dialogue = None;
+            world_state.talk_actions.remove(&gen_id);
+            assert!(!rt.sync_conversation(spec.start_up_state_type, gen_id, Some(&world_state)));
             assert_eq!(rt.playback.as_ref().unwrap().selection.clip, startup);
             assert!(npc.step(Some(&mut rt), world, dt).animated);
         }
