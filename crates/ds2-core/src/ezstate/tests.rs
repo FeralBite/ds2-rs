@@ -907,3 +907,260 @@ fn soul_commands_compare_balance_and_memory_separately() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation configuration"]
+fn retail_merchant_shops() {
+    let vfs = ds2_vfs::VirtualFileSystem::from_env(None).unwrap();
+    let mut requested = false;
+    let map = MapScripts::load("m10_04_00_00", "english", |p| {
+        requested |= p == "param/ShopLineupParam.param";
+        vfs.read_decompressed(&ds2_vfs::VfsPath::parse(p).ok()?)
+            .ok()
+    })
+    .unwrap();
+    assert!(requested && !map.shop_lineup.is_empty());
+    for (owner, line) in [(105, 76100000), (415, 77700400)] {
+        let mut rt = EzStateRuntime::new(&map);
+        let pos = map.generators[&owner];
+        rt.world.wallet.grant_souls(100000);
+        for _ in 0..900 {
+            if rt.world.service.is_some() {
+                break;
+            }
+            let input = if let Some(d) = rt.world.dialogue.as_ref() {
+                if let Some(i) = d.choices.iter().position(|c| c.result == data::BUY) {
+                    Input {
+                        movement: i as i32 - d.selected as i32,
+                        ..YES
+                    }
+                } else {
+                    YES
+                }
+            } else if rt.world.prompt.as_ref().is_some_and(|p| p.entity == owner) {
+                YES
+            } else {
+                IDLE
+            };
+            rt.step(DT, pos, input);
+        }
+        let service = rt.world.service.unwrap();
+        let ServiceMenuKind::Shop { npc_event_id } = service.kind else {
+            panic!("expected shop")
+        };
+        let entries = rt.visible_shop_entries();
+        let entry = entries.iter().find(|e| e.lineup_id == line).unwrap();
+        assert_eq!(entry.price, if owner == 105 { 1200 } else { 13400 });
+        assert_eq!(entry.remaining, if owner == 105 { None } else { Some(1) });
+        assert!(rt.try_purchase_shop_item(line, 1));
+        assert_eq!(rt.world.bag.count(entry.item_id), 1);
+        assert_eq!(rt.world.wallet.spent_souls[&npc_event_id], entry.price);
+        rt.step(DT, pos, IDLE);
+        let local = &mut rt
+            .instances
+            .iter_mut()
+            .find(|i| i.local.event.id == service.event_id)
+            .unwrap()
+            .local;
+        let mut host = Host {
+            world: &mut rt.world,
+            registry: &rt.registry,
+            local,
+            data: &map,
+            debug: &mut rt.debug,
+        };
+        assert_eq!(
+            host.eval_function(0, 130453, &[]).unwrap(),
+            EsdValue::Int(1)
+        );
+        if owner == 415 {
+            assert!(!rt.try_purchase_shop_item(line, 1));
+            assert!(
+                !rt.visible_shop_entries()
+                    .iter()
+                    .any(|e| e.lineup_id == line)
+            );
+            assert_eq!(rt.world.shop_sold[&line], 1);
+        } else {
+            assert_eq!(rt.world.globals.read(227), 1200);
+            assert!(!entries.iter().any(|e| e.lineup_id == 76100211));
+            // The merchant's tier event evaluates on map entry. Carry the earned
+            // global into a fresh set of machines and let retail ESD set the flags.
+            let mut reload = EzStateRuntime::new(&map);
+            reload.world.globals = rt.world.globals.clone();
+            for _ in 0..60 {
+                reload.step(DT, pos, IDLE);
+            }
+            assert_eq!(reload.world.flags.read(102611), 1);
+            reload.world.service = Some(service);
+            assert!(
+                reload
+                    .visible_shop_entries()
+                    .iter()
+                    .any(|e| e.lineup_id == 76100211)
+            );
+        }
+        rt.close_shop_overlay();
+        assert!(rt.world.service.is_none());
+        assert!(!rt.world.dialogue.unwrap().choices.is_empty());
+    }
+}
+
+#[test]
+fn shop_gates_prices_stock_and_atomic_spend() {
+    let mut data = fixture(
+        true,
+        vec![
+            state(0, vec![cmd(1, 130408, &[9, 77])], query(132003)),
+            state(
+                1,
+                vec![cmd(1, 130407, &[]), cmd(1, 130461, &[5, 0, 0, 72])],
+                closed(130451),
+            ),
+            state(2, vec![], vec![]),
+        ],
+    );
+    data.generators.insert(42, Vec3::ZERO);
+    data.guides.insert(77, (label(50), 2., 1.));
+    data.menus.insert(
+        72,
+        vec![Choice {
+            result: data::BUY,
+            label: label(322),
+        }],
+    );
+    let mut npc = [0; 48];
+    npc[0] = 1;
+    npc[4] = 81;
+    npc[8] = 82;
+    npc[31] = 1;
+    npc[32] = 53;
+    data.npc_events = NpcEventRecord::parse(&param("NPC_EVENT_PARAM", 1, &[(72, None, &npc)]));
+    let mut row = [0; 36];
+    row[0] = 61;
+    row[4] = 7;
+    row[8] = 41;
+    row[12] = 43;
+    row[16] = 47;
+    row[20] = 48;
+    row[28..32].copy_from_slice(&1.5f32.to_le_bytes());
+    row[32] = 2;
+    let mut unlimited = [0; 36];
+    unlimited[0] = 62;
+    unlimited[4] = 4;
+    unlimited[32] = 255;
+    data.shop_lineup = ShopLineupRecord::parse(&param(
+        "SHOP_LINEUP_PARAM",
+        1,
+        &[
+            (81, None, &row),
+            (82, None, &unlimited),
+            (83, None, &unlimited),
+        ],
+    ));
+    for (id, price) in [(61, 5), (62, 0)] {
+        data.items.insert(
+            id,
+            ItemParamRecord {
+                id,
+                price,
+                max_num: 3,
+                ..Default::default()
+            },
+        );
+    }
+    let mut rt = EzStateRuntime::new(&data);
+    for input in [IDLE, IDLE, YES, YES, IDLE] {
+        rt.step(DT, Vec3::ZERO, input);
+    }
+    assert!(rt.world.captures_menu());
+    assert_eq!(rt.visible_shop_entries().len(), 1);
+    assert!(!rt.try_purchase_shop_item(81, 1));
+    rt.world.flags.write(41, 1);
+    assert_eq!(rt.visible_shop_entries().len(), 1);
+    rt.world.bag.add(47, 1, &data.items);
+    rt.world.bag.add(48, 1, &data.items);
+    assert_eq!(rt.visible_shop_entries().len(), 1);
+    rt.world.bag.remove(48, 1);
+    let entries = rt.visible_shop_entries();
+    assert_eq!((entries[0].price, entries[1].price), (8, 4));
+    assert!(!rt.try_purchase_shop_item(81, 1));
+    rt.world.wallet.grant_souls(100);
+    for (id, n) in [(81, 0), (81, 3), (82, 4), (83, 1)] {
+        assert!(!rt.try_purchase_shop_item(id, n));
+    }
+    assert_eq!(rt.world.wallet.souls, 100);
+    assert!(rt.world.shop_sold.is_empty() && rt.world.wallet.spent_souls.is_empty());
+    assert_eq!(rt.world.globals.read(53), 0);
+    assert!(rt.try_purchase_shop_item(81, 1));
+    assert_eq!(rt.visible_shop_entries()[0].remaining, Some(1));
+    assert_eq!(rt.world.flags.read(43), 0);
+    assert!(rt.try_purchase_shop_item(81, 1));
+    assert_eq!(rt.world.flags.read(43), 1);
+    assert!(!rt.try_purchase_shop_item(81, 1));
+    assert!(rt.try_purchase_shop_item(82, 3));
+    assert!(!rt.try_purchase_shop_item(82, 1));
+    assert_eq!(rt.visible_shop_entries()[0].remaining, None);
+    assert_eq!(rt.world.bag.count(61), 2);
+    assert_eq!(rt.world.wallet.souls, 72);
+    assert_eq!(rt.world.wallet.spent_souls[&72], 28);
+    assert_eq!(rt.world.globals.read(53), 28);
+    rt.close_shop_overlay();
+    assert!(!rt.try_purchase_shop_item(82, 1));
+    assert!(rt.world.captures_menu());
+    rt.step(DT, Vec3::ZERO, YES);
+    assert!(rt.world.service.is_some());
+}
+
+#[test]
+fn global_variable_conditions_compare_literals_and_ids() {
+    for (op, rhs) in [(0, 10), (1, 9), (2, 9), (3, 10), (4, 11), (5, 10)] {
+        let data = fixture(
+            false,
+            vec![
+                state(
+                    0,
+                    vec![
+                        cmd(1, 130122, &[31, 12]),
+                        cmd(1, 130124, &[31, -2]),
+                        cmd(1, 130121, &[32, rhs]),
+                        cmd(1, 140311, &[8, 0, 31, rhs, op]),
+                        cmd(1, 140321, &[8, 0, 31, 1, 32, op]),
+                    ],
+                    call(140001, &[8]),
+                ),
+                state(1, vec![cmd(1, 130101, &[36, 1])], vec![]),
+            ],
+        );
+        let mut rt = EzStateRuntime::new(&data);
+        rt.step(DT, Vec3::ZERO, IDLE);
+        assert_eq!(rt.world.flags.read(36), 1, "operator {op}");
+        assert!(rt.debug.unhandled.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and regulation configuration"]
+fn retail_shop_lineup_override_precedes_regulation() {
+    let vfs = ds2_vfs::VirtualFileSystem::from_env(None).unwrap();
+    let mut row = [0; 36];
+    row[0] = 57;
+    row[32] = 13;
+    let map = MapScripts::load("m10_04_00_00", "english", |path| {
+        if path == "param/ShopLineupParam.param" {
+            return Some(ds2_formats::param::encode_param_table(
+                "SHOP_LINEUP_PARAM",
+                1,
+                true,
+                false,
+                &[(91, None, &row)],
+            ));
+        }
+        vfs.read_decompressed(&ds2_vfs::VfsPath::parse(path).ok()?)
+            .ok()
+    })
+    .unwrap();
+    assert_eq!(map.shop_lineup.len(), 1);
+    assert_eq!(map.shop_lineup[&91].item_id, 57);
+    assert_eq!(map.shop_lineup[&91].stock, 13);
+}

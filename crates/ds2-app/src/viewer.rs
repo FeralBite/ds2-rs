@@ -4,7 +4,7 @@ mod consumables;
 mod encounter;
 mod inventory;
 use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
-use ds2_core::ezstate::{EzStateRuntime, Input as EzInput, MapScripts};
+use ds2_core::ezstate::{EzStateRuntime, Input as EzInput, MapScripts, ServiceMenuKind, ShopEntry};
 use ds2_core::stats::{LevelUpSession, SoulWallet};
 use ds2_vfs::{VfsPath, VirtualFileSystem};
 
@@ -214,13 +214,50 @@ struct NpcActorInstance {
     runtime: Option<ds2_core::morpheme_runtime::MorphemeRuntime>,
 }
 
+struct ShopMenuState {
+    entries: Vec<ShopEntry>,
+    selected: usize,
+    quantity: u32,
+    notice: &'static str,
+}
+impl ShopMenuState {
+    fn move_by(&mut self, delta: i32) {
+        self.selected =
+            (self.selected as i32 + delta).rem_euclid(self.entries.len().max(1) as i32) as usize;
+        self.quantity = 1;
+    }
+    fn update(&mut self, ez: &mut EzStateRuntime<'_>, confirm: bool) {
+        let selected = self.entries.get(self.selected).map(|e| e.lineup_id);
+        if confirm && let Some(id) = selected {
+            self.notice = if ez.try_purchase_shop_item(id, self.quantity) {
+                "Purchased"
+            } else {
+                "Cannot buy - check souls, stock and bag capacity"
+            };
+            self.quantity = 1;
+        }
+        self.entries = ez.visible_shop_entries();
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| Some(e.lineup_id) == selected)
+        {
+            self.selected = i;
+        } else {
+            self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+            self.quantity = 1;
+        }
+    }
+}
+
 struct ViewerApp<'a> {
     npcs: Vec<NpcActorInstance>,
     ez: Option<EzStateRuntime<'a>>,
     bag: ItemBag,
     wallet: SoulWallet,
+    shop_ui: Option<ShopMenuState>,
     level_up_ui: Option<LevelUpSession>,
-    level_stick: Option<Axis>,
+    service_stick: Option<Axis>,
     ez_input: EzInput,
     vfs: VirtualFileSystem,
     menu: EquipmentMenuState,
@@ -317,8 +354,9 @@ impl ViewerApp<'_> {
             ez: None,
             bag: Default::default(),
             wallet: Default::default(),
+            shop_ui: None,
             level_up_ui: None,
-            level_stick: None,
+            service_stick: None,
             ez_input: Default::default(),
             vfs: VirtualFileSystem::new(),
             menu: Default::default(),
@@ -635,6 +673,23 @@ impl ViewerApp<'_> {
             .map_or(&mut self.wallet, |ez| &mut ez.world.wallet)
     }
 
+    fn service_key(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        if let Some(ui) = &mut self.shop_ui {
+            match key {
+                ArrowUp | KeyW => ui.move_by(-1),
+                ArrowDown | KeyS => ui.move_by(1),
+                ArrowLeft | KeyA => ui.quantity = ui.quantity.saturating_sub(1).max(1),
+                ArrowRight | KeyD => ui.quantity = ui.quantity.saturating_add(1),
+                Enter | NumpadEnter | KeyE => self.ez_input.confirm = true,
+                Escape | Backspace => self.ez_input.cancel = true,
+                _ => return,
+            }
+            ui.notice = "";
+            return;
+        }
+        self.level_key(key);
+    }
     fn level_key(&mut self, key: KeyCode) {
         use KeyCode::*;
         let (Some(ui), Some(a), Some(ez)) =
@@ -679,9 +734,9 @@ impl ViewerApp<'_> {
 
     fn menu_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         use KeyCode::*;
-        if self.level_up_ui.is_some() {
+        if self.level_up_ui.is_some() || self.shop_ui.is_some() {
             if pressed && !repeat {
-                self.level_key(code);
+                self.service_key(code);
             }
             return true;
         }
@@ -749,15 +804,15 @@ impl ViewerApp<'_> {
             events.push(event);
         }
         for event in events {
-            if self.level_up_ui.is_some()
+            if (self.level_up_ui.is_some() || self.shop_ui.is_some())
                 && let EventType::AxisChanged(axis, v, _) = event.event
                 && matches!(axis, Axis::LeftStickX | Axis::LeftStickY)
             {
-                if v.abs() < 0.3 && self.level_stick == Some(axis) {
-                    self.level_stick = None;
-                } else if v.abs() > 0.65 && self.level_stick.is_none() {
-                    self.level_stick = Some(axis);
-                    self.level_key(match (axis, v > 0.) {
+                if v.abs() < 0.3 && self.service_stick == Some(axis) {
+                    self.service_stick = None;
+                } else if v.abs() > 0.65 && self.service_stick.is_none() {
+                    self.service_stick = Some(axis);
+                    self.service_key(match (axis, v > 0.) {
                         (Axis::LeftStickX, true) => KeyCode::ArrowRight,
                         (Axis::LeftStickX, false) => KeyCode::ArrowLeft,
                         (_, true) => KeyCode::ArrowUp,
@@ -1447,7 +1502,32 @@ impl ViewerApp<'_> {
             let input = std::mem::take(&mut self.ez_input);
             ez.step(FIXED_DT_60HZ, self.player.foot_position(), input);
             // Resolve input after the distance check, before refreshing the HUD.
-            if ez.world.service.is_none() {
+            let shop = matches!(
+                ez.world.service.map(|s| s.kind),
+                Some(ServiceMenuKind::Shop { .. })
+            );
+            if !shop {
+                self.shop_ui = None;
+            }
+            if shop {
+                self.level_up_ui = None;
+                if let Some(ui) = &mut self.shop_ui {
+                    if input.cancel {
+                        ez.close_shop_overlay();
+                        self.shop_ui = None;
+                    } else {
+                        ui.update(ez, input.confirm);
+                    }
+                } else {
+                    self.service_stick = None;
+                    self.shop_ui = Some(ShopMenuState {
+                        entries: ez.visible_shop_entries(),
+                        selected: 0,
+                        quantity: 1,
+                        notice: "",
+                    });
+                }
+            } else if ez.world.service.is_none() {
                 self.level_up_ui = None;
             } else if let Some(a) = &mut self.scene.player_assets {
                 if let Some(ui) = &self.level_up_ui {
@@ -1464,7 +1544,7 @@ impl ViewerApp<'_> {
                         self.level_up_ui = None;
                     }
                 } else {
-                    self.level_stick = None;
+                    self.service_stick = None;
                     self.level_up_ui = Some(LevelUpSession::new(a.kit.loadout.attrs));
                 }
             } else {
@@ -1956,6 +2036,7 @@ impl ViewerApp<'_> {
                 Self::active_bag(&self.ez, &self.bag),
                 souls,
                 self.level_up_ui.as_ref(),
+                self.shop_ui.as_ref(),
                 &self.player,
                 &self.encounter,
                 self.blender.guard_frame,
@@ -1964,6 +2045,7 @@ impl ViewerApp<'_> {
         }
         if let Some(ez) = &self.ez
             && !self.menu.captures()
+            && self.shop_ui.is_none()
         {
             inventory::draw_ezstate(
                 &mut hud,
@@ -2525,4 +2607,38 @@ fn retail_friendly_gpu_lifecycle() {
         assert!(app.npcs.iter().all(|a| gpu.has_actor(a.actor_id) == active));
         assert_eq!(app.encounter.enemies.len(), combat_count);
     }
+}
+
+#[test]
+fn shop_captures_pause_and_gameplay_until_cancel() {
+    let data = MapScripts::default();
+    let mut ez = EzStateRuntime::new(&data);
+    ez.world.service = Some(ds2_core::ezstate::ActiveServiceMenu {
+        event_id: 9,
+        speaker: 7,
+        kind: ServiceMenuKind::Shop { npc_event_id: 3 },
+        max_distance: None,
+    });
+    let mut app = ViewerApp::with_gamepad(Default::default(), false, None);
+    app.camera_mode = CameraMode::ThirdPerson;
+    app.ez = Some(ez);
+    app.tick(Vec2::ZERO);
+    assert!(app.shop_ui.is_some());
+    let start = app.player.position;
+    for key in [
+        KeyCode::Tab,
+        KeyCode::KeyW,
+        KeyCode::ArrowRight,
+        KeyCode::KeyR,
+    ] {
+        assert!(app.menu_key(key, true, false));
+    }
+    assert_eq!(app.shop_ui.as_ref().unwrap().quantity, 2);
+    assert!(!app.menu.captures());
+    app.tick(Vec2::Y);
+    assert_eq!(app.player.position.x, start.x);
+    assert_eq!(app.player.position.z, start.z);
+    assert!(app.menu_key(KeyCode::Escape, true, false));
+    app.tick(Vec2::ZERO);
+    assert!(app.shop_ui.is_none() && !app.ez_captures_menu());
 }

@@ -17,6 +17,7 @@ pub struct Host<'a> {
 }
 pub(super) enum Condition {
     Flag(u32, bool),
+    CompareValue(i32, u32, ValueOperand, i32),
     Group(i32),
     InMap(bool),
     Completed(u32, bool),
@@ -28,7 +29,31 @@ pub(super) enum Condition {
     Souls(bool, i32, i32),
     Unsupported,
 }
+#[derive(Clone, Copy)]
+pub(super) enum ValueOperand {
+    Literal(i32),
+    Variable(i32, u32),
+}
+fn compare<T: Ord>(lhs: T, rhs: T, op: i32) -> bool {
+    match op {
+        0 => lhs == rhs,
+        1 => lhs != rhs,
+        2 => lhs > rhs,
+        3 => lhs >= rhs,
+        4 => lhs < rhs,
+        5 => lhs <= rhs,
+        _ => false,
+    }
+}
 impl Host<'_> {
+    fn event_value(&self, kind: i32, id: u32) -> Option<i64> {
+        match kind {
+            0 => Some(self.world.globals.read(id)),
+            1 => Some(self.world.variables.read(id)),
+            _ => None,
+        }
+    }
+
     pub fn owner(&self) -> u32 {
         self.local.event.owner
     }
@@ -74,15 +99,22 @@ impl Host<'_> {
                     w.wallet.souls
                 } as i128;
                 let rhs = i128::from(rhs);
-                match op {
-                    0 => lhs == rhs,
-                    1 => lhs != rhs,
-                    2 => lhs > rhs,
-                    3 => lhs >= rhs,
-                    4 => lhs < rhs,
-                    5 => lhs <= rhs,
-                    _ => false,
-                }
+                compare(lhs, rhs, op)
+            }
+            Condition::CompareValue(kind, id, rhs, op) => {
+                let Some(lhs) = self.event_value(kind, id) else {
+                    return false;
+                };
+                let rhs = match rhs {
+                    ValueOperand::Literal(n) => i64::from(n),
+                    ValueOperand::Variable(k, i) => {
+                        let Some(v) = self.event_value(k, i) else {
+                            return false;
+                        };
+                        v
+                    }
+                };
+                compare(lhs, rhs, op)
             }
             Condition::Group(id) => self.group(id, depth, budget),
             Condition::Flag(id, on) => (w.flags.read(id) != 0) == on,
@@ -269,6 +301,42 @@ impl EsdBindingRegistry {
                 }
             });
         }
+        r.command(1, 130124, |h, a| {
+            if let [Int(id), Int(delta)] = a {
+                let id = *id as u32;
+                let g = &mut h.world.globals;
+                g.write(id, g.read(id).saturating_add(i64::from(*delta)));
+            }
+        });
+        r.command(1, 140311, |h, a| {
+            if let [Int(group), Int(kind), Int(id), Int(n), Int(op)] = a {
+                h.add(
+                    *group,
+                    Condition::CompareValue(*kind, *id as u32, ValueOperand::Literal(*n), *op),
+                );
+            }
+        });
+        r.command(1, 140321, |h, a| {
+            if let [
+                Int(group),
+                Int(kind),
+                Int(id),
+                Int(other),
+                Int(rhs),
+                Int(op),
+            ] = a
+            {
+                h.add(
+                    *group,
+                    Condition::CompareValue(
+                        *kind,
+                        *id as u32,
+                        ValueOperand::Variable(*other, *rhs as u32),
+                        *op,
+                    ),
+                );
+            }
+        });
         r.command(1, 130001, |h, _| h.local.done = true);
         r.command(1, 130002, |h, _| h.local.restart = true);
         r.command(1, 140301, |h, a| {
@@ -414,6 +482,7 @@ impl EsdBindingRegistry {
             });
         }
         r.command(1, 130461, |h, a| {
+            h.local.npc_event_id = Some(arg(a, 3) as u32);
             let choices = h
                 .data
                 .menus
@@ -431,6 +500,7 @@ impl EsdBindingRegistry {
             d.selected = 0;
         });
         r.command(1, 130462, |h, _| {
+            h.local.npc_event_id = None;
             if let Some(d) = &mut h.world.dialogue {
                 d.choices.clear()
             }
