@@ -1522,6 +1522,7 @@ impl ViewerApp<'_> {
                     .iter()
                     .zip(&pose.palettes)
                     .map(|(part, skin_matrices)| SkinnedMeshInput {
+                        skin_tint: npc.spec.visual.skin_tint(),
                         name: &part.name,
                         flver: &part.mesh,
                         skin_matrices,
@@ -1567,6 +1568,7 @@ impl ViewerApp<'_> {
                 .iter()
                 .zip(palettes.iter())
                 .map(|((name, flver), mats)| SkinnedMeshInput {
+                    skin_tint: [1.; 3],
                     name,
                     flver,
                     skin_matrices: mats,
@@ -1615,6 +1617,7 @@ impl ViewerApp<'_> {
         if let Some(assets) = &self.scene.enemy_assets {
             for e in &self.encounter.enemies {
                 let part = SkinnedMeshInput {
+                    skin_tint: [1.; 3],
                     name: "c1000.flv",
                     flver: &assets.mesh,
                     skin_matrices: &e.palette,

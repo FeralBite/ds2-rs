@@ -165,6 +165,7 @@ fn verify_retail_majula_friendly_npc_models() {
     let mut collision = scene.build_collision_world();
     let mut active = 0;
     let mut genders = HashSet::new();
+    let mut skin_tints = std::collections::HashMap::new();
     let mut humans = HashSet::new();
     let mut conversations = HashSet::new();
     let mut smiths = HashSet::new();
@@ -194,6 +195,7 @@ fn verify_retail_majula_friendly_npc_models() {
             .iter()
             .chain(npc.visual.items.iter().map(|a| &a.part))
             .map(|part| ds2_render::SkinnedMeshInput {
+                skin_tint: spec.visual.skin_tint(),
                 name: &part.name,
                 flver: &part.mesh,
                 skin_matrices: &[],
@@ -326,6 +328,35 @@ fn verify_retail_majula_friendly_npc_models() {
             } => {
                 genders.insert(gender);
                 humans.insert(npc_status_id);
+                if matches!(npc_status_id, 7410 | 7660) {
+                    let tint = spec.visual.skin_tint();
+                    eprintln!("status {npc_status_id} linear skin factor {tint:?}");
+                    assert!(tint.iter().all(|&c| c > 0. && c < 1.));
+                    skin_tints.insert(npc_status_id, tint);
+                    let mut body = false;
+                    let mut scalp = false;
+                    let mut baked = false;
+                    for part in &parts {
+                        for mat in &part.flver.materials {
+                            let factor =
+                                ds2_render::pipeline::material_skin_tint(mat, part.skin_tint);
+                            let stem = mat.diffuse_texture_stem().unwrap_or_default();
+                            match stem.as_str() {
+                                "bd_1001_m_1_d" => body = true,
+                                "fg_2001_a_d" => scalp = true,
+                                _ => {
+                                    baked |= stem == format!("fc_{npc_status_id}_m_d");
+                                    assert_eq!(factor, [1.; 3]);
+                                    continue;
+                                }
+                            }
+                            assert!(mat.mtd_path.contains("Human[Skin]"));
+                            assert_eq!(factor, tint);
+                        }
+                    }
+                    assert!(body && baked);
+                    assert_eq!(scalp, npc_status_id == 7410);
+                }
                 if !hide_face {
                     let prefix = match face_type {
                         0 => "fc_",
@@ -341,6 +372,7 @@ fn verify_retail_majula_friendly_npc_models() {
             }
         }
     }
+    assert_ne!(skin_tints[&7410], skin_tints[&7660]);
     assert_eq!(conversations, HashSet::from([100, 105, 120, 135, 205]));
     assert_eq!(smiths, HashSet::from([120, 122]));
     assert!(active > 0);
