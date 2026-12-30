@@ -738,6 +738,10 @@ fn retail_herald_level_up_returns_to_menu() {
                 rt.debug.focused, rt.world.dialogue
             )
         });
+        let choice = &rt.world.dialogue.as_ref().unwrap().choices[row];
+        assert_eq!(choice.label.id, 10119);
+        assert!(choice.label.text.eq_ignore_ascii_case("Level up"));
+        assert!(!choice.label.text.eq_ignore_ascii_case("Give equipment"));
         rt.step(
             DT,
             p,
@@ -982,7 +986,13 @@ fn retail_merchant_shops() {
             );
             assert_eq!(rt.world.shop_sold[&line], 1);
         } else {
-            assert_eq!(rt.world.globals.read(227), 1200);
+            // Maughlin's unlimited equipment stays available after the first copy.
+            let item = &map.items[&entry.item_id];
+            assert!(item.weapon_param_id > 0 || item.armor_param_id > 0);
+            assert_eq!(item.max_num, 1);
+            assert!(rt.try_purchase_shop_item(line, 1));
+            assert_eq!(rt.world.bag.count(entry.item_id), 2);
+            assert_eq!(rt.world.globals.read(227), 2400);
             assert!(!entries.iter().any(|e| e.lineup_id == 76100211));
             // The merchant's tier event evaluates on map entry. Carry the earned
             // global into a fresh set of machines and let retail ESD set the flags.
@@ -1007,7 +1017,31 @@ fn retail_merchant_shops() {
 }
 
 #[test]
-fn shop_gates_prices_stock_and_atomic_spend() {
+fn npc_menu_uses_localized_offsets_independent_of_results() {
+    let mut npc = [0; 48];
+    npc[0] = 1;
+    npc[3] = 5;
+    let events = NpcEventRecord::parse(&param("NPC_EVENT_PARAM", 1, &[(72, None, &npc)]));
+    let labels = ds2_formats::FmgTable {
+        version: 1,
+        big_endian: false,
+        strings: [302, 316, 317, 319, 321]
+            .into_iter()
+            .map(|id| (id, format!("loc-{id}")))
+            .collect(),
+    };
+    let choices = events[&72].menu(&labels, 300);
+    assert_eq!(
+        choices
+            .iter()
+            .map(|c| (c.result, c.label.id))
+            .collect::<Vec<_>>(),
+        [(2, 302), (21, 319), (16, 316), (17, 317)]
+    );
+    assert_eq!(choices[1].label.text, "loc-319");
+}
+
+fn shop_fixture() -> MapScripts {
     let mut data = fixture(
         true,
         vec![
@@ -1058,17 +1092,48 @@ fn shop_gates_prices_stock_and_atomic_spend() {
             (83, None, &unlimited),
         ],
     ));
-    for (id, price) in [(61, 5), (62, 0)] {
-        data.items.insert(
-            id,
-            ItemParamRecord {
-                id,
-                price,
-                max_num: 3,
-                ..Default::default()
-            },
-        );
+    data
+}
+
+fn shop_items(reference: usize) -> Map<u32, ItemParamRecord> {
+    let mut equipment = [0; 84];
+    equipment[reference] = 7;
+    equipment[48] = 5;
+    equipment[74] = 1;
+    let mut consumable = [0; 84];
+    consumable[74] = 3;
+    ItemParamRecord::parse(
+        &param(
+            "ITEM_PARAM",
+            1,
+            &[(61, None, &equipment), (62, None, &consumable)],
+        ),
+        &param("ITEM_TYPE_PARAM", 1, &[(0, None, &[0; 28])]),
+    )
+}
+
+#[test]
+fn unlimited_equipment_and_spells_allow_repeated_purchases() {
+    for reference in [20, 24, 32, 36] {
+        let mut data = shop_fixture();
+        data.items = shop_items(reference);
+        data.shop_lineup.get_mut(&82).unwrap().item_id = 61;
+        let mut rt = EzStateRuntime::new(&data);
+        for input in [IDLE, IDLE, YES, YES, IDLE] {
+            rt.step(DT, Vec3::ZERO, input);
+        }
+        rt.world.wallet.grant_souls(100);
+        for count in 1..=3 {
+            assert!(rt.try_purchase_shop_item(82, 1));
+            assert_eq!(rt.world.bag.count(61), count);
+        }
     }
+}
+
+#[test]
+fn shop_gates_prices_stock_and_atomic_spend() {
+    let mut data = shop_fixture();
+    data.items = shop_items(20);
     let mut rt = EzStateRuntime::new(&data);
     for input in [IDLE, IDLE, YES, YES, IDLE] {
         rt.step(DT, Vec3::ZERO, input);

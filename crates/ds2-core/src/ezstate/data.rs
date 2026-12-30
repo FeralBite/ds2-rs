@@ -227,33 +227,21 @@ impl MapScripts {
         scripts.shop_lineup = ShopLineupRecord::parse(&table("ShopLineupParam")?);
         let fires = table("MapObjectBonfireParam")?;
         // The first bofire section and the NPC menu share a section origin.
-        // Offsets are engine option codes. Resolve labels only when present.
         if let Some((&base, _)) = fire.strings.first_key_value() {
-            let option = |t: &FmgTable, result: i32| {
-                Some(Choice {
-                    result,
-                    label: label(t, base.checked_add(result as u32)?)?,
-                })
-            };
             scripts.fire_menu = [2, 1, 3, 4, LEAVE]
                 .into_iter()
-                .filter_map(|code| option(&fire, code))
+                .filter_map(|result| {
+                    Some(Choice {
+                        result,
+                        label: label(&fire, base.checked_add(result as u32)?)?,
+                    })
+                })
                 .collect();
-            for (&id, r) in &scripts.npc_events {
-                let mut menu = vec![];
-                // Only expose actions with script result branches supported here.
-                if r.menu_flags[0] & 1 != 0 {
-                    menu.extend(option(&npc, BUY));
-                }
-                if r.menu_flags[3] & 4 != 0 {
-                    menu.extend(option(&npc, 21));
-                }
-                if r.menu_flags[3] & 1 != 0 {
-                    menu.extend(option(&npc, 16));
-                }
-                menu.extend(option(&npc, 17));
-                scripts.menus.insert(id, menu);
-            }
+            scripts.menus = scripts
+                .npc_events
+                .iter()
+                .map(|(&id, event)| (id, event.menu(&npc, base)))
+                .collect();
         }
         let mut param = |name: &str| -> LoadResult<_> {
             let path = format!("param/{name}_{map}.param");
@@ -503,6 +491,26 @@ pub struct NpcEventRecord {
     pub trade_end: u32,
 }
 impl NpcEventRecord {
+    pub(super) fn menu(&self, npc: &FmgTable, base: u32) -> Vec<Choice> {
+        // NpcEventParam gate, ESD result, localized FMG section offset.
+        // The level-up branch returns 21 but uses the nineteenth label.
+        [
+            (self.menu_flags[0] & 1 != 0, BUY, 2),
+            (self.menu_flags[3] & 4 != 0, 21, 19),
+            (self.menu_flags[3] & 1 != 0, 16, 16),
+            (true, 17, 17),
+        ]
+        .into_iter()
+        .filter(|&(enabled, _, _)| enabled)
+        .filter_map(|(_, result, offset)| {
+            Some(Choice {
+                result,
+                label: label(npc, base.checked_add(offset)?)?,
+            })
+        })
+        .collect()
+    }
+
     pub fn parse(p: &ParamFile) -> Map<u32, Self> {
         if p.table().param_type != "NPC_EVENT_PARAM" {
             return Map::new();
