@@ -70,6 +70,21 @@ pub struct ItemParamRecord {
     pub special_reset: bool,
 }
 impl ItemParamRecord {
+    fn ownership_limit(&self) -> u32 {
+        if self.special_reset {
+            1
+        } else if self.weapon_param_id > 0
+            || self.armor_param_id > 0
+            || self.ring_param_id > 0
+            || self.spell_param_id > 0
+        {
+            // Equipment and spells have separate copies. Ammo still stacks.
+            u32::MAX
+        } else {
+            u32::from(self.max_num.max(1))
+        }
+    }
+
     pub fn sp_effect_target_region(&self) -> u8 {
         self.effect_fields[0]
     }
@@ -297,7 +312,8 @@ impl ItemBag {
             .map_or(0, |e| e.charges.unwrap_or(e.count))
     }
     fn remaining(&self, id: u32, defs: &Map<u32, ItemParamRecord>) -> u32 {
-        u32::from(defs.get(&id).map_or(u16::MAX, |d| d.max_num.max(1)))
+        defs.get(&id)
+            .map_or(u32::from(u16::MAX), ItemParamRecord::ownership_limit)
             .saturating_sub(self.count(id))
     }
     pub fn can_add(&self, id: u32, qty: u32, defs: &Map<u32, ItemParamRecord>) -> bool {
@@ -518,11 +534,13 @@ mod tests {
             45,
             ItemParamRecord {
                 special_reset: true,
+                max_num: 8,
                 ..Default::default()
             },
         )]);
         assert!(!bag.consume_one(45));
-        bag.add(45, 1, &defs);
+        assert_eq!(bag.add(45, 2, &defs), 1);
+        assert!(!bag.can_add(45, 1, &defs));
         assert_eq!(bag.entries[&45].reinforce_level, 0);
         bag.entries.get_mut(&45).unwrap().reinforce_level = 3;
         assert!(bag.consume_one(45));
