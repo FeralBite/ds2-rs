@@ -1173,6 +1173,7 @@ fn retail_majula_melee() -> anyhow::Result<()> {
             .unwrap();
         assert!(!route.is_empty());
     }
+    let start_hp = app.encounter.max_hp;
     let mut ran = false;
     let mut walked = false;
     for _ in 0..280 {
@@ -1183,12 +1184,12 @@ fn retail_majula_melee() -> anyhow::Result<()> {
                 walked |= !e.ai.running;
             }
         }
-        if app.encounter.player.hp < 750 {
+        if app.encounter.player.hp < start_hp {
             break;
         }
     }
     assert!(ran && walked);
-    assert!(app.encounter.player.hp < 750);
+    assert!(app.encounter.player.hp < start_hp);
     app.respawn();
     for _ in 0..30 {
         app.tick(Vec2::ZERO);
@@ -1271,7 +1272,8 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     let e = &app.encounter.enemies[i];
     println!("dead chest {:?}", e.chest);
     assert!(e.chest.y - e.foot.y < 0.7);
-    for _ in 0..600 {
+    // Allow the remaining enemy time to deplete the derived HP pool.
+    for _ in 0..1800 {
         if app.encounter.player.hp == 0 {
             break;
         }
@@ -1284,7 +1286,7 @@ fn retail_majula_melee() -> anyhow::Result<()> {
             break;
         }
     }
-    assert_eq!(app.encounter.player.hp, 750);
+    assert_eq!(app.encounter.player.hp, app.encounter.max_hp);
     assert_eq!(app.player.position, MAJULA_PLAYER_SPAWN);
     assert_eq!(app.player.stamina, app.player.max_stamina);
     for e in &mut app.encounter.enemies {
@@ -1619,7 +1621,7 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     for _ in 0..80 {
         app.tick(Vec2::ZERO);
     }
-    assert_eq!(app.encounter.player.hp, 750);
+    assert_eq!(app.encounter.player.hp, app.encounter.max_hp);
     assert_eq!(app.player.stamina, app.player.max_stamina - 31.5);
     app.key_block = false;
     for _ in 0..300 {
@@ -1635,7 +1637,7 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         app.player.state_machine.state(),
         ActionState::Parry { .. }
     ));
-    assert_eq!(app.encounter.player.hp, 750);
+    assert_eq!(app.encounter.player.hp, app.encounter.max_hp);
     app.queued.attack_pressed = true;
     for _ in 0..54 {
         if matches!(
