@@ -1097,10 +1097,12 @@ fn shop_fixture() -> MapScripts {
 
 fn shop_items(reference: usize) -> Map<u32, ItemParamRecord> {
     let mut equipment = [0; 84];
+    equipment[0] = 99;
     equipment[reference] = 7;
     equipment[48] = 5;
     equipment[74] = 1;
     let mut consumable = [0; 84];
+    consumable[20..44].fill(255);
     consumable[74] = 3;
     ItemParamRecord::parse(
         &param(

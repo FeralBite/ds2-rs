@@ -250,6 +250,11 @@ pub struct EzStateRuntime<'a> {
 
 impl<'a> EzStateRuntime<'a> {
     pub fn new(data: &'a MapScripts) -> Self {
+        Self::with_bag(data, ItemBag::new(data.flask_levels.clone()))
+    }
+
+    /// Move the live inventory into the script world without replaying initial grants.
+    pub fn with_bag(data: &'a MapScripts, bag: ItemBag) -> Self {
         let mut debug = EzStateDebugSummary {
             scripts: usize::from(data.event.is_some()) + usize::from(data.talk.is_some()),
             ..Default::default()
@@ -268,7 +273,7 @@ impl<'a> EzStateRuntime<'a> {
         Self {
             registry: EsdBindingRegistry::retail(),
             world: EzStateWorld {
-                bag: ItemBag::new(data.flask_levels.clone()),
+                bag,
                 ..Default::default()
             },
             debug,

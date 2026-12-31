@@ -186,7 +186,13 @@ pub fn run_with_vfs(
     .map_err(|e| warn!(%e,"map EZState unavailable"))
     .ok();
     let mut app = ViewerApp::new(scene, t_pose);
-    app.ez = scripts.as_ref().map(EzStateRuntime::new);
+    app.ez = scripts.as_ref().map(|scripts| {
+        if app.scene.player_assets.is_some() {
+            EzStateRuntime::with_bag(scripts, std::mem::take(&mut app.bag))
+        } else {
+            EzStateRuntime::new(scripts)
+        }
+    });
     app.vfs = vfs;
     event_loop.run_app(&mut app)?;
     if let Some(err) = app.fatal_error {
@@ -320,7 +326,7 @@ impl ViewerApp<'_> {
 
         Self::with_gamepad(scene, t_pose_enabled, gilrs)
     }
-    fn with_gamepad(scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
+    fn with_gamepad(mut scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
         let mut collision_world = scene.build_collision_world();
         let npcs = scene
             .friendly_npcs
@@ -345,14 +351,18 @@ impl ViewerApp<'_> {
             player.clip_frames = assets.action_clip_frames();
             encounter.equip(assets, &mut player);
             println!(
-                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 Havel/previous armor, F7 consumables and souls, F9 ring, F8 VIT 22/10 (overload Havel)/40 (ring makes Havel fast). X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance (two daggers) or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
+                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 heavy/previous armor, F7 consumables and souls, F9 ring, F8 cycle attainable load bands. X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
             );
         }
 
         Self {
             npcs,
             ez: None,
-            bag: Default::default(),
+            bag: scene
+                .player_assets
+                .as_mut()
+                .and_then(|a| a.kit.take_initial_bag())
+                .unwrap_or_default(),
             wallet: Default::default(),
             shop_ui: None,
             level_up_ui: None,

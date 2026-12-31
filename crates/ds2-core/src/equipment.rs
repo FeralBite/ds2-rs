@@ -556,6 +556,29 @@ pub struct WeaponSpec {
 }
 
 impl WeaponSpec {
+    /// In uninfused reinforcement rows a repeated physical base in all
+    /// four elemental columns represents alternative infusion bases.
+    /// Preserve distinct authored splits and their scaling.
+    pub fn uninfused(mut self) -> Self {
+        let b = self.base_damage;
+        let s = self.scaling;
+        if b.physical > 0.
+            && [b.magic, b.fire, b.lightning, b.dark] == [b.physical; 4]
+            && [s.fire_scaling, s.lightning_scaling, s.dark_scaling] == [s.magic_scaling; 3]
+        {
+            self.base_damage = ElementalSplit {
+                physical: b.physical,
+                ..Default::default()
+            };
+            self.scaling = WeaponScalingFactors {
+                str_scaling: s.str_scaling,
+                dex_scaling: s.dex_scaling,
+                ..Default::default()
+            };
+        }
+        self
+    }
+
     /// Builds a [`WeaponSpec`] at reinforcement `level` from `PARAM`-backed records.
     pub fn from_records(
         weapon: &WeaponParamRecord,

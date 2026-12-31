@@ -11,13 +11,8 @@ pub enum WeaponStance {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeaponClass {
-    Knife,
-    StraightSword,
-    Greatsword,
-    /// Other retail motion families use generic timing until their clips are fitted.
     Other(u32),
     Shield,
-    Greatshield,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,17 +36,7 @@ pub struct EquippedWeapon {
 }
 impl WeaponClass {
     pub fn is_shield(self) -> bool {
-        matches!(self, Self::Shield | Self::Greatshield)
-    }
-    pub fn from_motion(weapon_type: u32, motion: u32) -> Self {
-        match (weapon_type, motion / 1_000_000) {
-            (460..=466, 46) => Self::Greatshield,
-            (410..=466 | 580, _) => Self::Shield,
-            (_, 21) => Self::Knife,
-            (_, 29) => Self::StraightSword,
-            (_, 31) => Self::Greatsword,
-            (_, family) => Self::Other(family),
-        }
+        matches!(self, Self::Shield)
     }
 }
 impl EquippedWeapon {
@@ -62,18 +47,8 @@ impl EquippedWeapon {
             _ => 1,
         };
         let costs = self.costs[index];
-        // Timing estimates in ticks relative to the measured knife swings.
-        // Action categories identify attacks, but do not contain frame events.
-        let delay = match self.class {
-            WeaponClass::Knife => 0,
-            WeaponClass::Other(22 | 23) => 2,
-            WeaponClass::Other(26 | 32 | 36 | 37) => 10,
-            WeaponClass::Other(24 | 25 | 27 | 28 | 30 | 33 | 34 | 35) => 6,
-            WeaponClass::StraightSword | WeaponClass::Other(_) => 4,
-            WeaponClass::Greatsword => 10,
-            WeaponClass::Greatshield => 10,
-            WeaponClass::Shield => 6,
-        } + index as u32 * 2;
+        // Contact timing is fitted to the bound clip and its TimeAct handoffs.
+        let delay = index as u32 * 2;
         let mut moves = MovesetSpec::baseline();
         let tune = |step: &mut crate::AttackStepSpec, i: usize| {
             step.stamina_cost = self.stamina * costs[i];
@@ -114,6 +89,9 @@ pub type EquippedRing = (RingParamRecord, RingEffectModifiers);
 #[derive(Clone, Debug)]
 pub struct PlayerLoadout {
     pub attrs: Attributes,
+    strike_motions: Option<std::sync::Arc<std::collections::HashSet<u32>>>,
+    vitality_cycle: Option<(u32, usize)>,
+    pub palm_sockets: [Option<i16>; 2],
     pub right: [Option<EquippedWeapon>; 3],
     pub left: [Option<EquippedWeapon>; 3],
     /// Head, chest, hands and legs, in retail slot order.
@@ -194,6 +172,9 @@ impl PlayerLoadout {
     pub fn new(attrs: Attributes, unarmed: EquippedWeapon) -> Self {
         Self {
             attrs,
+            strike_motions: None,
+            vitality_cycle: None,
+            palm_sockets: [None; 2],
             unarmed,
             right: [None; 3],
             left: [None; 3],
@@ -217,17 +198,17 @@ impl PlayerLoadout {
         self.left[0].unwrap_or_else(|| self.unarmed())
     }
 
-    /// c0001 palm dummies in AttackCtrl channel order. In the paired
-    /// fist clips selector 5 extends the right hand and 0 extends the left.
+    /// Map the available palm dummies into AttackCtrl channel order.
     pub fn fist_sockets(&self) -> [Option<i16>; 2] {
         use WeaponStance::*;
+        let [r, l] = self.palm_sockets;
         match self.stance() {
-            Powerstance if self.primary().is_none() => [Some(2), Some(1)],
-            TwoHandedLeft => [self.left[0].is_none().then_some(2), None],
-            TwoHandedRight => [self.right[0].is_none().then_some(1), None],
+            Powerstance if self.primary().is_none() => [l, r],
+            TwoHandedLeft => [l.filter(|_| self.left[0].is_none()), None],
+            TwoHandedRight => [r.filter(|_| self.right[0].is_none()), None],
             _ => [
-                self.right[0].is_none().then_some(1),
-                self.left[0].is_none().then_some(2),
+                r.filter(|_| self.right[0].is_none()),
+                l.filter(|_| self.left[0].is_none()),
             ],
         }
     }
@@ -250,14 +231,31 @@ impl PlayerLoadout {
         }
     }
 
-    /// Viewer test presets. At 68.5 units VIT 10 overloads the kit,
-    /// while VIT 40 lets the Royal Soldier's Ring cross the fast threshold.
+    /// Re-evaluate remaining bands each time so equipment changes are reflected.
     pub fn cycle_test_vitality(&mut self) {
-        self.attrs.vitality = match self.attrs.vitality {
-            22 => 10,
-            10 => 40,
-            _ => 22,
-        };
+        use crate::RollTier;
+        let (original, next) = self
+            .vitality_cycle
+            .take()
+            .unwrap_or((self.attrs.vitality, 0));
+        let mut probe = self.clone();
+        for band in next..3 {
+            if let Some(v) = (1..=99).find(|&v| {
+                probe.attrs.vitality = v;
+                let tier = probe.defense_and_load().1.roll_tier;
+                match band {
+                    0 => tier.overloaded(),
+                    1 => tier == RollTier::Fat,
+                    _ => tier == RollTier::Fast,
+                }
+            }) && v != self.attrs.vitality
+            {
+                self.vitality_cycle = Some((original, band + 1));
+                self.attrs.vitality = v;
+                return;
+            }
+        }
+        self.attrs.vitality = original;
     }
 
     pub fn powerstance_shortfall(&self) -> (u32, u32) {
@@ -275,21 +273,36 @@ impl PlayerLoadout {
     pub fn left_melee(&self) -> Option<EquippedWeapon> {
         (self.stance() == WeaponStance::OneHanded).then(|| self.combat_left())
     }
+    /// Nonempty PARAM motion banks can include guard and utility actions.
+    /// Index authored hit windows once when the player TimeAct bank is bound.
+    pub fn bind_strike_motions(&mut self, timelines: &crate::timeact::Timelines) {
+        self.strike_motions = Some(std::sync::Arc::new(
+            timelines
+                .values()
+                .filter(|t| !t.hits.is_empty())
+                .map(|t| t.id)
+                .collect(),
+        ));
+        self.settle_stance();
+    }
     pub fn eligible(&self) -> bool {
         let (Some(r), Some(l)) = (self.right[0], self.left[0]) else {
             return self.right[0].is_none() && self.left[0].is_none();
         };
-        if r.class.is_shield() || l.class.is_shield() || self.powerstance_shortfall() != (0, 0) {
+        if let Some(strikes) = &self.strike_motions
+            && (!strikes.contains(&r.motions[0][0]) || !strikes.contains(&l.extra.left[0].0))
+        {
             return false;
         }
-        if r.graph.category == 0 && l.graph.category == 0 {
-            return r.class == l.class && !matches!(r.class, WeaponClass::Other(_));
+        if self.powerstance_shortfall() != (0, 0) {
+            return false;
         }
         // The two hand-specific switches must agree on the pose family.
         // Both action categories must supply dual light and heavy motions.
         let right = r.graph.poses[6];
         let left = l.graph.poses[7];
-        (r.class == l.class || (right != 0 && right == left))
+        (r.graph.weapon_type == l.graph.weapon_type && r.graph.category == l.graph.category
+            || (right != 0 && right == left))
             && [r, l]
                 .iter()
                 .all(|w| w.motions[2][..3].iter().all(|&x| x != 0))
@@ -426,7 +439,13 @@ mod tests {
     fn weapon(class: WeaponClass, stamina: f32) -> EquippedWeapon {
         EquippedWeapon {
             extra: Default::default(),
-            graph: Default::default(),
+            graph: ds2_formats::morpheme_network::WeaponGraphParams {
+                weapon_type: match class {
+                    WeaponClass::Other(n) => n,
+                    WeaponClass::Shield => 991,
+                },
+                ..Default::default()
+            },
             id: 1,
             item_id: 1,
             name: "test",
@@ -436,7 +455,11 @@ mod tests {
             stamina,
             costs: [[1.; 10]; 3],
             speeds: [[[1.; 2]; 7]; 3],
-            motions: [[0; 7]; 3],
+            motions: if class.is_shield() {
+                [[71; 7], [71; 7], [0; 7]]
+            } else {
+                [[71; 7]; 3]
+            },
             spec: WeaponSpec {
                 req_str: 7,
                 req_dex: 9,
@@ -517,7 +540,7 @@ mod tests {
                     base + 7,
                 ],
             );
-            let mut w = weapon(WeaponClass::Knife, 1.);
+            let mut w = weapon(WeaponClass::Other(617), 1.);
             w.graph = WeaponGraphParams::read(&weapons, &types, base).unwrap();
             let mut slots = [0; 64];
             slots[0] = base + 10;
@@ -570,8 +593,8 @@ mod tests {
         let mut l = PlayerLoadout::default();
         l.attrs.strength = 99;
         l.attrs.dexterity = 99;
-        let mut right = weapon(WeaponClass::StraightSword, 10.);
-        let mut left = weapon(WeaponClass::Knife, 10.);
+        let mut right = weapon(WeaponClass::Other(723), 10.);
+        let mut left = weapon(WeaponClass::Other(617), 10.);
         right.graph.category = 1;
         left.graph.category = 2;
         right.graph.poses[6] = 42;
@@ -604,7 +627,7 @@ mod tests {
 
     #[test]
     fn cycle_includes_exactly_one_empty_slot_per_hand() {
-        let w = Some(weapon(WeaponClass::Knife, 12.));
+        let w = Some(weapon(WeaponClass::Other(617), 12.));
         for left in [false, true] {
             for (slots, expected) in [
                 ([w, None, None], &[1, 0][..]),
@@ -640,7 +663,7 @@ mod tests {
                 0..6 => Gear::Hand(EquippedWeapon {
                     id,
                     item_id: id,
-                    ..weapon(WeaponClass::Knife, 12.)
+                    ..weapon(WeaponClass::Other(617), 12.)
                 }),
                 6..10 => Gear::Armor((
                     ArmorParamRecord {
@@ -755,7 +778,7 @@ mod tests {
         let mut menu = EquipmentMenuState::default();
         let l = PlayerLoadout::default();
         let mut c = InventoryCatalog::default();
-        let mut w = weapon(WeaponClass::Greatsword, 30.);
+        let mut w = weapon(WeaponClass::Other(822), 30.);
         w.spec.weight = 100.;
         c.0[0].push(InventoryItem {
             gear: Gear::Hand(w),
@@ -860,9 +883,9 @@ mod tests {
         use WeaponClass::*;
         let world = crate::CollisionWorld::new();
         for (class, clip, startup, active, recovery) in [
-            (Knife, 508, 12, 8, 42),
-            (StraightSword, 505, 18, 6, 35),
-            (Greatsword, 347, 30, 10, 39),
+            (Other(617), 508, 12, 8, 42),
+            (Other(723), 505, 18, 6, 35),
+            (Other(822), 347, 30, 10, 39),
         ] {
             for stance in [TwoHandedRight, TwoHandedLeft] {
                 let mut l = PlayerLoadout {
@@ -929,7 +952,7 @@ mod tests {
         let mut l = PlayerLoadout::default();
         l.attrs.strength = 20;
         l.attrs.dexterity = 20;
-        l.right[0] = Some(weapon(WeaponClass::Knife, 20.));
+        l.right[0] = Some(weapon(WeaponClass::Other(617), 20.));
         l.left[0] = l.right[0];
         for stance in [OneHanded, Powerstance] {
             l.stance = stance;
@@ -968,7 +991,7 @@ mod tests {
     #[test]
     fn stance_requirements_and_swaps() {
         let mut l = PlayerLoadout::default();
-        let sword = weapon(WeaponClass::StraightSword, 21.);
+        let sword = weapon(WeaponClass::Other(723), 21.);
         l.right[0] = Some(sword);
         l.left[0] = Some(sword);
         assert!(!l.eligible());
@@ -1011,12 +1034,12 @@ mod tests {
         assert_eq!(l.stance(), OneHanded);
     }
     #[test]
-    fn dagger_kit_and_load_presets() {
+    fn synthetic_dual_weapons_and_attainable_load_bands() {
         let mut l = PlayerLoadout::default();
         l.attrs.strength = 20;
         l.attrs.dexterity = 15;
         l.attrs.vitality = 22;
-        let dagger = weapon(WeaponClass::Knife, 12.);
+        let dagger = weapon(WeaponClass::Other(617), 12.);
         l.right[0] = Some(dagger);
         l.left[0] = Some(dagger);
         assert!(l.eligible());
@@ -1024,23 +1047,14 @@ mod tests {
         assert!(l.two_handed());
         l.toggle(true);
         assert_eq!(l.stance(), Powerstance);
-        let load = |l: &PlayerLoadout, weight| {
-            compute_equip_load_state(l.attrs.vitality, weight, &[], 0.)
-                .roll_tier
-                .clip_id()
-        };
-        assert_eq!(load(&l, 32.6), Some(593));
-        assert_eq!(load(&l, 68.5), Some(592));
+        l.right[0].as_mut().unwrap().spec.weight = 65.5;
+        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fat);
         l.cycle_test_vitality();
-        assert_eq!(load(&l, 68.5), Some(590));
+        assert!(l.defense_and_load().1.roll_tier.overloaded());
         l.cycle_test_vitality();
-        assert_eq!(load(&l, 68.5), Some(592));
-        assert_eq!(
-            compute_equip_load_state(l.attrs.vitality, 68.7, &[1.1], 0.)
-                .roll_tier
-                .clip_id(),
-            Some(593)
-        );
+        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fat);
+        l.cycle_test_vitality();
+        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fast);
         l.cycle_test_vitality();
         assert_eq!(l.attrs.vitality, 22);
     }
@@ -1048,9 +1062,8 @@ mod tests {
     #[test]
     fn greatshield_guards_and_bashes_from_either_hand() {
         use crate::AttackKind;
-        for ty in [460, 461, 465, 466] {
-            let class = WeaponClass::from_motion(ty, 46_320_010);
-            assert_eq!(class, WeaponClass::Greatshield);
+        {
+            let class = WeaponClass::Shield;
             let mut l = PlayerLoadout::default();
             l.left[0] = Some(weapon(class, 10.));
             l.right[0] = Some(weapon(class, 10.));
@@ -1145,7 +1158,7 @@ mod tests {
         use crate::ActionState::*;
         use GearChange::*;
         let mut l = PlayerLoadout::default();
-        let knife = weapon(WeaponClass::Knife, 12.);
+        let knife = weapon(WeaponClass::Other(617), 12.);
         l.right = [Some(knife); 3];
         l.left = [Some(weapon(WeaponClass::Shield, 12.)), Some(knife), None];
         l.attrs.strength = 99;
@@ -1185,7 +1198,7 @@ mod tests {
     fn equipment_totals_follow_every_slot() {
         let mut l = PlayerLoadout::default();
         let (base, empty) = l.defense_and_load();
-        l.right[2] = Some(weapon(WeaponClass::Knife, 14.));
+        l.right[2] = Some(weapon(WeaponClass::Other(617), 14.));
         l.armor[1] = Some((
             ArmorParamRecord {
                 item_id: 1,
@@ -1258,7 +1271,7 @@ mod tests {
     #[test]
     fn unmeasured_category_clips_allow_followups() {
         for family in 21..=37 {
-            let class = WeaponClass::from_motion(140, family * 1_000_000);
+            let class = WeaponClass::Other(family);
             for id in [987, 654] {
                 let mut w = weapon(class, 12.);
                 w.id = id;
@@ -1284,15 +1297,14 @@ mod tests {
     #[test]
     fn bare_parts_and_catalog() {
         assert_eq!(PlayerLoadout::default().bare_parts(), [true; 6]);
-        for model in [1001, 1002] {
-            assert!(!InventoryCatalog::player_armor(
-                model,
-                Some("internal"),
-                false
-            ));
-        }
-        assert!(!InventoryCatalog::player_armor(55, None, true));
-        assert!(InventoryCatalog::player_armor(55, Some("test"), true));
+        let mut item = ItemParamRecord {
+            armor_param_id: 57,
+            flags: [0, 0, 4, 0],
+            ..Default::default()
+        };
+        assert!(item.internal_armor());
+        item.sort_id = 3;
+        assert!(!item.internal_armor());
     }
     #[test]
     fn pause_hierarchy() {
@@ -1325,16 +1337,22 @@ mod tests {
         }
     }
     #[test]
-    fn category_and_stance_select_costs_and_windows() {
+    fn costs_follow_stance_and_contact_windows_follow_bound_clips() {
         let [a, b, c] = [
-            (WeaponClass::Knife, 14.4),
-            (WeaponClass::StraightSword, 21.),
-            (WeaponClass::Greatsword, 30.3),
+            (WeaponClass::Other(617), 14.4),
+            (WeaponClass::Other(723), 21.),
+            (WeaponClass::Other(822), 30.3),
         ]
         .map(|(class, cost)| weapon(class, cost).moveset(OneHanded).r1_chain[0]);
-        assert!(a.startup < b.startup && b.startup < c.startup);
+        assert_eq!([a.startup, b.startup], [c.startup; 2]);
+        let windows = [(617, 19), (723, 30), (822, 42)].map(|(category, peak)| {
+            let mut moves = weapon(WeaponClass::Other(category), 12.).moveset(OneHanded);
+            moves.fit_clip(crate::AttackKind::Light(0), 110, peak);
+            moves.r1_chain[0].startup
+        });
+        assert!(windows[0] < windows[1] && windows[1] < windows[2]);
         assert!(a.stamina_cost < b.stamina_cost && b.stamina_cost < c.stamina_cost);
-        let mut w = weapon(WeaponClass::Knife, 12.);
+        let mut w = weapon(WeaponClass::Other(617), 12.);
         w.costs[2][0] = 1.5;
         assert_eq!(w.moveset(Powerstance).r1_chain[0].stamina_cost, 18.);
     }

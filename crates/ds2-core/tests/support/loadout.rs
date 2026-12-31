@@ -1,6 +1,6 @@
 use ds2_core::equipment::*;
 pub fn loadout() -> PlayerLoadout {
-    PlayerLoadout::new(
+    let mut l = PlayerLoadout::new(
         ds2_core::Attributes::default(),
         EquippedWeapon {
             id: 0,
@@ -42,5 +42,7 @@ pub fn loadout() -> PlayerLoadout {
                 weight: 0.,
             },
         },
-    )
+    );
+    l.palm_sockets = [Some(1), Some(2)];
+    l
 }

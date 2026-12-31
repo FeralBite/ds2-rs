@@ -57,6 +57,7 @@ pub struct NpcHandEquipSpec {
 }
 
 pub struct NpcTables<'a> {
+    pub items: Option<&'a std::collections::BTreeMap<u32, ds2_core::equipment::ItemParamRecord>>,
     pub generators: &'a ParamFile,
     pub registrations: &'a ParamFile,
     pub enemy_culling: Option<&'a ParamFile>,
@@ -79,23 +80,42 @@ pub fn resolve_friendly_npc_specs(
     let weapon_def = WeaponParamRecord::sotfs_paramdef();
     let armor = |id: i32| {
         let id = u32::try_from(id).ok().filter(|&i| i > 0)?;
-        let key = if id >= 20_000_000 && t.armor.table().find_row(id).is_none() {
-            id - 10_000_000
+        // NPC status may reference an ArmorParam row directly. Check the
+        // reverse item link too so bare-body placeholders never act as helmets.
+        let key = if t.armor.table().find_row(id).is_some() {
+            if t.items.is_some_and(|items| {
+                items
+                    .values()
+                    .any(|d| d.armor_param_id == id as i32 && d.internal_armor())
+            }) {
+                return None;
+            }
+            id
+        } else if let Some(item) = t.items.and_then(|items| items.get(&id)) {
+            if item.internal_armor() {
+                return None;
+            }
+            u32::try_from(item.armor_param_id).ok()?
         } else {
             id
         };
         let r = t.armor.decode_row(key, &armor_def).ok()?;
         let set = r.req_u32("Armor Set ID").ok()?;
-        if matches!(set, 0 | 1001 | 1002) {
+        if set == 0 {
             return None;
         }
         Some((set, r.req_u32("Equip Interfere ID").ok()))
     };
     let weapon = |id: i32| {
         let weapon_id = u32::try_from(id).ok()?;
-        if weapon_id == 0 || (gear::UNARMED..=3_408_000).contains(&weapon_id) {
-            return None;
-        }
+        let weapon_id = if let Some(item) = t.items.and_then(|items| items.get(&weapon_id)) {
+            if item.internal_weapon() {
+                return None;
+            }
+            u32::try_from(item.weapon_param_id).ok()?
+        } else {
+            weapon_id
+        };
         let r = t.weapons.decode_row(weapon_id, &weapon_def).ok()?;
         let model_id = u32::try_from(r.req_i32("Weapon Model ID").ok()?).ok()?;
         // The VFS resolves weapon vs shield when the part is mounted.
@@ -1002,6 +1022,7 @@ pub(super) fn load(
     let specs = resolve_friendly_npc_specs(
         &scripts,
         &NpcTables {
+            items: player.map(|a| &a.kit.consumables.items),
             generators: &generators,
             registrations: &local("generatorregistparam")?,
             enemy_culling: global("EnemyCullingParam").ok().as_ref(),
@@ -1242,6 +1263,7 @@ mod tests {
         let specs = resolve_friendly_npc_specs(
             &scripts,
             &NpcTables {
+                items: None,
                 generators: &generators,
                 registrations: &table("GENERATOR_REGIST_PARAM", 7, &registrations),
                 enemy_culling: None,
