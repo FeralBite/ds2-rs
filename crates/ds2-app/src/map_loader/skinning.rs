@@ -18,16 +18,17 @@ struct Twist {
     axis: Vec3,
 }
 
-/// Without the cloth simulation, the Imported cape's limb influences drag
+/// Without the cloth simulation, a cape's limb influences drag
 /// the fabric across the back during swings. Distribute torso motion from the
 /// upper spine to the hem so adjacent rows cannot follow opposing limbs.
-pub(super) fn bind_imported_cape(part: &mut Flver2) {
+pub(super) fn bind_cape(part: &mut Flver2) {
     for i in 0..part.meshes.len() {
         let mesh = &part.meshes[i];
-        if !part.materials.get(mesh.material_index).is_some_and(|m| {
-            m.name
-                .eq_ignore_ascii_case("BD_1100_M_2_Twoside_cloth_cape")
-        }) {
+        if !part
+            .materials
+            .get(mesh.material_index)
+            .is_some_and(|m| m.name.to_ascii_lowercase().ends_with("_cloth_cape"))
+        {
             continue;
         }
         let find = |name| part.bones.iter().position(|b| b.matches_name(name));
@@ -120,7 +121,7 @@ pub(super) fn bind_imported_cape(part: &mut Flver2) {
     }
 }
 
-/// Coincident vertices on the Imported manchette's elbow use different
+/// Coincident vertices on a sleeve's elbow use different
 /// weights across material boundaries. Match by global bone, since each
 /// submesh has its own compact palette.
 pub(super) fn weld_manchette_weights(part: &mut Flver2) {
@@ -129,7 +130,7 @@ pub(super) fn weld_manchette_weights(part: &mut Flver2) {
         if !part
             .materials
             .get(mesh.material_index)
-            .is_some_and(|m| m.name.to_ascii_lowercase().starts_with("am_1100_m"))
+            .is_some_and(|m| m.name.to_ascii_lowercase().starts_with("am_"))
         {
             continue;
         }
@@ -433,10 +434,7 @@ mod tests {
     #[test]
     fn cape_anchors_do_not_change_sleeve_slots() {
         let mut part = arm_part();
-        for name in [
-            "BD_1100_M_2_Twoside_cloth_cape",
-            "BD_1100_M_1_Twoside_cloth_sode",
-        ] {
+        for name in ["sample_cloth_cape", "sample_cloth_sode"] {
             part.meshes.push(FlverMesh {
                 is_dynamic: true,
                 material_index: part.materials.len(),
@@ -469,7 +467,7 @@ mod tests {
                 textures: vec![],
             });
         }
-        bind_imported_cape(&mut part);
+        bind_cape(&mut part);
         let cape = &part.meshes[0];
         assert_eq!(
             cape.resolve_vertex_skinning(&cape.vertices[1]).0,

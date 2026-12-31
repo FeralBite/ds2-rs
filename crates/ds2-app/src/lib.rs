@@ -208,6 +208,10 @@ fn render_headless_frame(
 }
 
 #[cfg(test)]
+#[path = "../../ds2-core/tests/support/loadout.rs"]
+mod test_loadout;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
 

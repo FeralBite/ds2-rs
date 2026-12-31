@@ -570,7 +570,7 @@ impl Encounter {
         self.second = None;
         println!(
             "Gear {:?} | {stance:?} | AR {} | poise {:.1} | VIT {} | Powerstance eligible={} STR/DEX shortfall {:?}",
-            [l.right[0], l.left[0]].map(|v| v.map(|w| w.id)),
+            [l.right[0], l.left[0]].map(|v| v.map(|w| w.item_id)),
             l.rating(w, l.two_handed()).total_display(),
             def.max_poise,
             l.effective_attrs().vitality,
@@ -1106,7 +1106,12 @@ impl Encounter {
 fn retail_majula_melee() -> anyhow::Result<()> {
     let mut vfs = ds2_vfs::VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
-    let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let mut scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    scene
+        .player_assets
+        .as_mut()
+        .unwrap()
+        .equip_retail_combat_fixture(&vfs);
     let enemy = scene.enemy_assets.as_ref().unwrap();
     let spec = ds2_core::ai::AiBehaviorSpec::default();
     for (clip, speed) in [(&enemy.walk, spec.walk_speed), (&enemy.run, spec.run_speed)] {
@@ -1190,7 +1195,11 @@ fn retail_majula_melee() -> anyhow::Result<()> {
     }
     assert!(ran && walked);
     assert!(app.encounter.player.hp < start_hp);
+    let starting_items = app.bag.entries.clone();
+    assert!(!starting_items.is_empty());
     app.respawn();
+    assert_eq!(*app.bag.entries, *starting_items);
+
     for _ in 0..30 {
         app.tick(Vec2::ZERO);
     }
@@ -1555,7 +1564,12 @@ fn retail_majula_rock_approach() -> anyhow::Result<()> {
 fn retail_defense_and_criticals() -> anyhow::Result<()> {
     let mut vfs = ds2_vfs::VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
-    let scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let mut scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    scene
+        .player_assets
+        .as_mut()
+        .unwrap()
+        .equip_retail_combat_fixture(&vfs);
     let assets = scene.player_assets.as_ref().unwrap();
     let (name, shield) = assets.shield.as_ref().unwrap();
     assert!(name.to_lowercase().ends_with("sd_1230_m.flv"));
@@ -1939,6 +1953,11 @@ fn moving_blocking_r1_prioritizes_riposte_and_rechecks_grab() {
 fn retail_unarmed_majula() -> anyhow::Result<()> {
     let vfs = ds2_vfs::VirtualFileSystem::from_env(None)?;
     let mut scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    scene
+        .player_assets
+        .as_mut()
+        .unwrap()
+        .equip_retail_combat_fixture(&vfs);
     let assets = scene.player_assets.as_mut().unwrap();
     assets.kit.loadout.right[1..].fill(None);
     assets.kit.loadout.left[1..].fill(None);
@@ -2088,7 +2107,7 @@ fn retail_unarmed_majula() -> anyhow::Result<()> {
 #[test]
 fn level_up_refresh_preserves_deficits_and_updates_combat() {
     use ds2_core::stats::{Attributes, DerivedStats};
-    let mut l = ds2_core::equipment::PlayerLoadout::default();
+    let mut l = crate::test_loadout::loadout();
     let mut weapon = l.unarmed();
     weapon.spec.scaling.str_scaling = 1.;
     l.right[0] = Some(weapon);

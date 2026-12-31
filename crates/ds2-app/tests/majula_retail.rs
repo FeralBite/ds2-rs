@@ -43,7 +43,7 @@ fn loads_and_renders_retail_majula_m10_04_00_00() {
 
 #[test]
 #[ignore = "requires local DS2_GAME_DIR retail Dark Souls II: SotFS installation"]
-fn loads_majula_collision_and_player_character_with_weapon_from_retail() {
+fn loads_majula_collision_and_unarmed_player_from_retail() {
     let game_dir = resolve_game_dir(std::env::var_os(DS2_GAME_DIR_ENV))
         .unwrap_or_else(|e| panic!("set {DS2_GAME_DIR_ENV} to run this test: {e}"));
 
@@ -118,8 +118,8 @@ fn loads_majula_collision_and_player_character_with_weapon_from_retail() {
         "expected right-hand weapon Dummy socket (ref 20) in c0001.flv"
     );
     assert!(
-        player.right_weapon.is_some(),
-        "expected at least one weapon FLVER loaded for right-hand socket"
+        player.right_weapon.is_none() && player.shield.is_none(),
+        "unarmed prologue must not attach weapon meshes"
     );
     assert!(
         !player.clips.is_empty(),

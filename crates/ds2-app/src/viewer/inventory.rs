@@ -19,6 +19,7 @@ const LABELS: [&str; 24] = [
     "BELT 8", "BELT 9", "BELT 10",
 ];
 struct Canvas<'a> {
+    catalog: &'a InventoryCatalog,
     bag: &'a ItemBag,
     layout: HudLayout,
     hud: &'a mut Hud,
@@ -54,13 +55,7 @@ fn texture(v: &VirtualFileSystem, id: u32) -> Option<DdsImage> {
             .ok()?);
     }
     let icon = |key: u32| tpf(&v.read(&format!("menu/tex/icon/ic_{key:010}.tpf")).ok()?);
-    icon(id).or_else(|| {
-        if id >= 40_000_000 {
-            icon(id / 10 * 10)
-        } else {
-            None
-        }
-    })
+    icon(id)
 }
 impl Canvas<'_> {
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Color) {
@@ -108,6 +103,7 @@ impl Canvas<'_> {
             );
         }
         if let Some((icon, item)) = id {
+            let icon = self.catalog.1.get(&item).map_or(icon, |i| i.gear.icon_id());
             if let Some(id) = [icon, item].into_iter().find(|&id| {
                 id > 4
                     && self
@@ -844,6 +840,7 @@ pub(super) fn draw(
     let (w, h) = renderer.surface_size().unwrap_or((1280, 720));
     let layout = HudLayout::new(w, h);
     let mut ui = Canvas {
+        catalog: &assets.kit.catalog,
         bag,
         layout,
         hud,
@@ -880,8 +877,8 @@ pub(super) fn draw(
     }
     for (dx, dy, id) in [
         (0., -1., l.spell),
-        (-1., 0., l.left[0].map(|w| w.id)),
-        (1., 0., l.right[0].map(|w| w.id)),
+        (-1., 0., l.left[0].map(|w| w.item_id)),
+        (1., 0., l.right[0].map(|w| w.item_id)),
     ] {
         let x = 99. + dx * 72.;
         let y = h - 183. + dy * 72.;

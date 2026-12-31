@@ -701,7 +701,7 @@ impl WeaponGraphControlBridge {
                 return None;
             };
             (v.model == w.model
-                && v.class == w.class
+                && v.class.is_shield() == w.class.is_shield()
                 && v.graph.category.checked_sub(1) == Some(w.graph.category)
                 && v.graph.weapon_type != w.graph.weapon_type
                 && v.motions[0][..2] == w.motions[0][..2]

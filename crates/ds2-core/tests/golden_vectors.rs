@@ -84,7 +84,7 @@ fn golden_deprived_starting_stats_and_sl838_caps() {
     let ps_decoded = ps_file.decode_row(9, &ps_def).unwrap();
     let ps_rec = PlayerStatusParamRecord::from_param_row(&ps_decoded).unwrap();
     let deprived = ps_rec.to_attributes();
-    assert_eq!(deprived, Attributes::deprived());
+    assert_eq!(deprived, Attributes::from_array([6; 9]));
 
     let stats = DerivedStats::from_attributes(&deprived);
     assert_eq!(stats.base_hp, 776);
@@ -592,7 +592,7 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
     let attacker_attrs = Attributes {
         strength: 10,
         dexterity: 40,
-        ..Attributes::deprived()
+        ..Attributes::from_array([6; 9])
     };
     let spec = WeaponSpec::from_records(&w_rec, &wr_rec, &wsa_rec, 10);
     // 1H fails STR 12 requirement, 2H (effective STR 15 >= 12) meets it!
@@ -606,7 +606,7 @@ fn golden_weapon_ar_scaling_curves_and_param_fmg_combat_pipeline() {
     assert!((ar_2h.physical - 296.40).abs() < 1e-3);
 
     // Defender with Deprived stats + Elite Knight Armor +10 + Royal Soldier's Ring +2
-    let def_attrs = Attributes::deprived();
+    let def_attrs = Attributes::from_array([6; 9]);
     let (def_profile, equip_state) = aggregate_armor_and_rings(
         &def_attrs,
         0.0,

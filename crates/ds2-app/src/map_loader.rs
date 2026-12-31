@@ -51,29 +51,13 @@ pub const CLIP_ID_FAST_ROLL: i32 = ds2_core::RollTier::Fast.clip_id().unwrap();
 pub const CLIP_ID_FAT_ROLL: i32 = ds2_core::RollTier::Fat.clip_id().unwrap();
 pub const CLIP_ID_BACKSTEP: i32 = 767;
 
-/// SotFS prologue starter equipment: **Imported Set** (`c0001` base rig).
-const IMPORTED_SET_PARTS: &[(&str, u32, &str)] = &[
-    (
-        "Imported Hood",
-        21_100_100,
-        "model/parts/head/hd_1100_m.bnd",
-    ),
-    (
-        "Imported Tunic",
-        21_100_101,
-        "model/parts/body/bd_1100_m.bnd",
-    ),
-    (
-        "Imported Manchettes",
-        21_100_102,
-        "model/parts/arm/am_1100_m.bnd",
-    ),
-    (
-        "Imported Trousers",
-        21_100_103,
-        "model/parts/leg/lg_1100_m.bnd",
-    ),
-];
+pub use gear::Kit as PlayerKit;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartOwner {
+    Rig,
+    Base(u32),
+    Armor(u32),
+}
 const BASE_PARTS: [(&str, u32, &str); 6] = [
     ("Face", 1001, "model/parts/face/fg_1001_m.bnd"),
     ("Scalp", 1002, "model/parts/face/fg_2001_m.bnd"),
@@ -224,7 +208,7 @@ pub struct LoadedPlayerAssets {
     pub rig: Option<Arc<MorphemeRig>>,
     pub anim_to_rig: Option<Vec<u16>>,
     pub parts: Vec<(String, Flver2)>,
-    pub loaded_part_ids: Vec<(String, u32)>,
+    pub loaded_part_ids: Vec<(String, PartOwner)>,
     pub shield: Option<(String, Flver2)>,
     pub weapon_grip: Mat4,
     pub shield_grip: Mat4,
@@ -357,6 +341,7 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
         "c0001 ({} bones) FastRoll {time:.3}s, FLVER Y-up metres, world quaternion xyzw",
         bind.len()
     );
+    let kit = gear::Kit::load(vfs)?;
     for (index, names) in [
         (1, &[][..]),
         (
@@ -374,7 +359,10 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
             ][..],
         ),
     ] {
-        let path = IMPORTED_SET_PARTS[index].2;
+        let Some(path) = kit.armor_path(vfs, index) else {
+            continue;
+        };
+        let path = path.as_str();
         let bytes = vfs.read_decompressed(&VfsPath::parse(path)?)?;
         let bnd = Bnd4Archive::parse(&bytes)?;
         let entry = bnd
@@ -454,32 +442,6 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-const DAGGER_CLIPS: [(AttackKind, &str, &str, i32); 7] = [
-    (AttackKind::Light(0), "R1_1", "a21_01_0010_", 389),
-    (AttackKind::Light(1), "R1_2", "a21_01_0020_", 377),
-    (AttackKind::Heavy(0), "R2_1", "a21_01_0030_", 407),
-    (AttackKind::Heavy(1), "R2_2", "a21_01_0031_", 243),
-    (
-        AttackKind::RunningAttack,
-        "RunningAttack",
-        "a21_01_0210_",
-        500,
-    ),
-    (
-        AttackKind::BackstepAttack,
-        "BackstepAttack",
-        "a21_01_0210_",
-        500,
-    ),
-    (
-        AttackKind::RollingAttack,
-        "RollingAttack",
-        "a21_01_0220_",
-        484,
-    ),
-];
 
 fn resolve_role<'a>(
     clips: &'a HashMap<String, NsaAnimationClip>,
@@ -712,10 +674,50 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
 
     if !skeleton.meshes.is_empty() {
         parts.push(("c0001.flv".to_owned(), skeleton.clone()));
-        loaded_part_ids.push(("Base Rig Mesh".to_owned(), 1));
+        loaded_part_ids.push(("Base Rig Mesh".to_owned(), PartOwner::Rig));
     }
 
-    for &(label, part_id, part_path) in IMPORTED_SET_PARTS.iter().chain(&BASE_PARTS) {
+    let mut kit = gear::Kit::load(vfs)?;
+    // The palm dummy sits closest to the hand joint. Other dummies on the
+    // same bone can be offset along a weapon or an effect attachment.
+    kit.loadout.palm_sockets = ["R_Hand", "L_Hand"].map(|name| {
+        skeleton
+            .dummies
+            .iter()
+            .filter(|d| {
+                d.reference_id >= 0
+                    && d.position.is_finite()
+                    && skeleton
+                        .bones
+                        .get(d.parent_bone_index as usize)
+                        .is_some_and(|bone| bone.name == name)
+            })
+            .min_by(|a, b| {
+                a.position
+                    .length_squared()
+                    .total_cmp(&b.position.length_squared())
+            })
+            .map(|d| d.reference_id)
+    });
+    let mut paths = Vec::new();
+    for i in 0..4 {
+        if let Some(g) = kit.loadout.equipped(i + 6) {
+            let path = kit
+                .armor_path(vfs, i)
+                .context("missing starting armor model")?;
+            paths.push((
+                kit.catalog.get(g).unwrap().name.clone(),
+                PartOwner::Armor(g.id()),
+                path,
+            ));
+        }
+    }
+    paths.extend(
+        BASE_PARTS.map(|(name, id, path)| (name.to_owned(), PartOwner::Base(id), path.to_owned())),
+    );
+    for (label, part_id, path) in paths {
+        let part_path = path.as_str();
+        let before = parts.len();
         if let Ok(vp) = VfsPath::parse(part_path)
             && let Ok(bytes) = vfs.read_decompressed(&vp)
             && let Ok(bnd) = Bnd4Archive::parse(&bytes)
@@ -731,13 +733,12 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     if let Ok(raw) = bnd.entry_bytes(entry.index)
                         && let Ok(mut flver) = Flver2::parse(&raw)
                     {
-                        if part_id >= 20_000_000 {
-                            skinning::bind_imported_cape(&mut flver);
+                        if matches!(part_id, PartOwner::Armor(_)) {
+                            skinning::bind_cape(&mut flver);
                             skinning::weld_manchette_weights(&mut flver);
                         }
                         info!(
-                            set = "Imported Set",
-                            part_id,
+                            ?part_id,
                             label,
                             bnd_path = part_path,
                             flver_name = entry_name,
@@ -761,12 +762,16 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
             }
         } else {
             warn!(
-                part_id,
+                ?part_id,
                 label,
                 bnd_path = part_path,
                 "player part missing from VFS"
             );
         }
+        anyhow::ensure!(
+            !matches!(part_id, PartOwner::Armor(_)) || parts.len() > before,
+            "missing starting armor {part_id:?} at {path}"
+        );
     }
 
     info!(
@@ -813,16 +818,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
 
         item
     };
-    let mut kit = gear::Kit::load(vfs)?;
-    kit.meshes(&mut load_item)?;
-    anyhow::ensure!(
-        loaded_part_ids
-            .iter()
-            .filter(|(_, id)| (21100100..=21100103).contains(id))
-            .count()
-            == 4,
-        "incomplete Imported Set"
-    );
+    kit.meshes(vfs, &mut load_item)?;
     let common_textures = Arc::new(npc::common_textures(vfs));
     for (stem, image) in common_textures.iter() {
         textures
@@ -926,6 +922,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         })
         .collect();
     anyhow::ensure!(!timelines.is_empty(), "missing c0001 graph or TimeAct bank");
+    kit.loadout.bind_strike_motions(&timelines);
     let mut assets = LoadedPlayerAssets {
         common_textures,
         graph: graph.context("missing c0001 NetworkDef")?,
@@ -1440,15 +1437,15 @@ mod tests {
     }
 
     #[test]
-    fn dagger_roles_prefer_prefix_and_reject_stance_fallbacks() {
+    fn synthetic_roles_prefer_prefix_and_reject_stance_fallbacks() {
         let mut clips = HashMap::new();
-        for (_, _, prefix, id) in DAGGER_CLIPS {
+        for (prefix, id) in [("synthetic_light", 83121), ("synthetic_heavy", 89111)] {
             let clip = |duration| {
                 NsaAnimationClip::from_synthetic_tracks("test", duration, 30., 0, vec![], vec![])
                     .with_clip_id(id)
             };
             clips.clear();
-            for (name, duration) in [("a21_41_pose", 2.), ("a21_43_pose", 2.), ("short", 0.033)] {
+            for (name, duration) in [("test_41_pose", 2.), ("test_43_pose", 2.), ("short", 0.033)] {
                 clips.insert(name.to_owned(), clip(duration));
             }
             assert_eq!(resolve_role(&clips, prefix, id, true), None);

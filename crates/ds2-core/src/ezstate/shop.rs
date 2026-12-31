@@ -36,6 +36,9 @@ impl EzStateRuntime<'_> {
             return None;
         }
         let item = self.data.items.get(&row.item_id)?;
+        if item.internal_weapon() {
+            return None;
+        }
         let remaining = match row.stock {
             -1 => None,
             1.. => Some(

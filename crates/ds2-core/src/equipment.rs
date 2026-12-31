@@ -556,6 +556,29 @@ pub struct WeaponSpec {
 }
 
 impl WeaponSpec {
+    /// In uninfused reinforcement rows a repeated physical base in all
+    /// four elemental columns represents alternative infusion bases.
+    /// Preserve distinct authored splits and their scaling.
+    pub fn uninfused(mut self) -> Self {
+        let b = self.base_damage;
+        let s = self.scaling;
+        if b.physical > 0.
+            && [b.magic, b.fire, b.lightning, b.dark] == [b.physical; 4]
+            && [s.fire_scaling, s.lightning_scaling, s.dark_scaling] == [s.magic_scaling; 3]
+        {
+            self.base_damage = ElementalSplit {
+                physical: b.physical,
+                ..Default::default()
+            };
+            self.scaling = WeaponScalingFactors {
+                str_scaling: s.str_scaling,
+                dex_scaling: s.dex_scaling,
+                ..Default::default()
+            };
+        }
+        self
+    }
+
     /// Builds a [`WeaponSpec`] at reinforcement `level` from `PARAM`-backed records.
     pub fn from_records(
         weapon: &WeaponParamRecord,
@@ -672,6 +695,8 @@ fn missing_ratio(have: u32, req: u32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ArmorParamRecord {
     #[serde(default)]
+    pub item_id: u32,
+    #[serde(default)]
     pub effect: RingEffectModifiers,
     #[serde(default)]
     pub hide_face: bool,
@@ -739,6 +764,7 @@ impl ArmorParamRecord {
     /// Populates an [`ArmorParamRecord`] from a decoded `ARMOR_PARAM` row.
     pub fn from_param_row(row: &DecodedParamRow) -> Result<Self, CoreParamError> {
         Ok(Self {
+            item_id: row.id,
             id: row.id,
             effect: Default::default(),
             hide_face: false,
@@ -871,6 +897,8 @@ impl ArmorReinforceRecord {
 /// Typed `RING_PARAM` row record.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RingParamRecord {
+    #[serde(default)]
+    pub item_id: u32,
     pub id: u32,
     pub weight: f32,
     pub durability: f32,
@@ -895,6 +923,7 @@ impl RingParamRecord {
     /// Populates a [`RingParamRecord`] from a decoded `RING_PARAM` row.
     pub fn from_param_row(row: &DecodedParamRow) -> Result<Self, CoreParamError> {
         Ok(Self {
+            item_id: row.id,
             id: row.id,
             weight: row.req_f32("Weight")?.max(0.0),
             durability: row.req_f32("Durability")?.max(0.0),
@@ -1169,3 +1198,6 @@ impl RingEffectModifiers {
         Some(r)
     }
 }
+
+mod player_start;
+pub use player_start::*;

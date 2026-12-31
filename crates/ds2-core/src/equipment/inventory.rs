@@ -11,9 +11,9 @@ pub enum Gear {
 impl Gear {
     pub fn id(self) -> u32 {
         match self {
-            Self::Hand(w) => w.id,
-            Self::Armor((a, _)) => a.id + 10_000_000,
-            Self::Ring((r, _)) => r.id,
+            Self::Hand(w) => w.item_id,
+            Self::Armor((a, _)) => a.item_id,
+            Self::Ring((r, _)) => r.item_id,
             Self::Belt(b) => b.id,
         }
     }
@@ -70,9 +70,6 @@ fn group(slot: usize) -> usize {
     }
 }
 impl InventoryCatalog {
-    pub fn player_armor(model: u32, name: Option<&str>, localized: bool) -> bool {
-        !matches!(model, 1001 | 1002) && (!localized || name.is_some_and(|s| !s.trim().is_empty()))
-    }
     pub fn items(&self, slot: usize) -> &[InventoryItem] {
         &self.0[group(slot)]
     }
@@ -563,6 +560,7 @@ fn goods_browser_excludes_equipment_even_with_item_metadata() {
     c.0[5].push(InventoryItem {
         gear: Gear::Ring((
             RingParamRecord {
+                item_id: 71,
                 id: 71,
                 weight: 0.,
                 durability: 1.,
@@ -580,4 +578,78 @@ fn goods_browser_excludes_equipment_even_with_item_metadata() {
     let goods = menu.browser_with_bag(&c, Some(&bag));
     assert_eq!(goods.len(), 1);
     assert_eq!(goods[0].gear.id(), 72);
+}
+
+#[derive(Debug, Clone)]
+pub struct ArmorSwap(pub [Option<ArmorPiece>; 4]);
+impl ArmorSwap {
+    pub fn toggle(&mut self, loadout: &mut PlayerLoadout) {
+        std::mem::swap(&mut loadout.armor, &mut self.0);
+    }
+}
+
+impl InventoryCatalog {
+    /// Keep asset loading in the caller. A failed piece discards the whole candidate.
+    pub fn discover_armor<T>(
+        &self,
+        mut read: impl FnMut(usize, &InventoryItem) -> Option<T>,
+    ) -> Option<(ArmorSwap, Vec<T>)> {
+        self.armor_sets().into_iter().find_map(|set| {
+            let assets = set
+                .iter()
+                .enumerate()
+                .map(|(i, p)| read(i, self.get(Gear::Armor(*p))?))
+                .collect::<Option<Vec<_>>>()?;
+            Some((ArmorSwap(set.map(Some)), assets))
+        })
+    }
+
+    /// Ranked complete sets. The caller verifies availability of the actual assets.
+    fn armor_sets(&self) -> Vec<[ArmorPiece; 4]> {
+        let mut sets = std::collections::BTreeMap::new();
+        for entry in self.0[1..5].iter().flatten() {
+            let Gear::Armor(piece) = entry.gear else {
+                continue;
+            };
+            let Some(i) = piece.0.slot_category.checked_sub(1).filter(|&i| i < 4) else {
+                continue;
+            };
+            let slots = sets.entry(entry.model).or_insert([None::<ArmorPiece>; 4]);
+            let slot = &mut slots[i as usize];
+            if slot.is_none_or(|p| p.0.weight < piece.0.weight) {
+                *slot = Some(piece);
+            }
+        }
+        let mut complete: Vec<_> = sets
+            .into_values()
+            .filter_map(|slots| match slots {
+                [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
+                _ => None,
+            })
+            .collect();
+        let weight = |set: &[ArmorPiece; 4]| set.iter().map(|p| p.0.weight).sum::<f32>();
+        complete.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
+        complete
+    }
+    pub fn load_ring(&self, l: &PlayerLoadout) -> Option<EquippedRing> {
+        let mut test = l.clone();
+        test.rings = [None; 4];
+        let mut best = test.defense_and_load().1.max_equip_load;
+        let mut selected = None;
+        for entry in &self.0[5] {
+            let Gear::Ring(ring) = entry.gear else {
+                continue;
+            };
+            if l.rings.iter().flatten().any(|r| r.0.id == ring.0.id) {
+                continue;
+            }
+            test.rings[0] = Some(ring);
+            let capacity = test.defense_and_load().1.max_equip_load;
+            if capacity.is_finite() && capacity > best {
+                best = capacity;
+                selected = Some(ring);
+            }
+        }
+        selected
+    }
 }
