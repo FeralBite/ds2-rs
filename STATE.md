@@ -1,11 +1,103 @@
 # ds2-rs Project State
 
-## Phase 9 — Clean-room `ESD` runtime and gameplay
+**Current phase · 9C** — Finish character, inventory and hub services. Start with 9C-1, removing the remaining hardcoded player identifiers.
 
-### Phase 9B-2 — Playable gameplay systems · Active
+## Phase 9B-2 — Complete
 
-- Let players use belt consumables and drink Estus, applying each item’s associated `SpEffects`.
-- Add bonfire and NPC service submenus.
+### Slice 1 — Belt consumables and shared `SpEffectRuntime`
+
+- **Effects** (PR #66, `a4bee7a`). The EVD decoder reads `Ring`, `Armor`, `ActiveItem` and `MustSub` bytecode. Equipment and consumables share a 60 Hz runtime for healing over time and elemental and stamina buffs.
+- **Belt use** (PR #67, `cc862fe`). Morpheme drives `BT_ItemUse`. The effect commits at `TimeAct` event `220000`.
+- **Estus and movement** (PR #68, `e041a40` and PR #69, `ff5c31e`). Drinking the last charge exits normally. Starting at zero charges triggers the empty shake. `ItemTypeParam` caps walking speed during use. `F4` gives ESD and consumable telemetry separate rows, and `F7` grants a data-driven test kit.
+
+### Slice 2 — Souls economy, Emerald Herald and merchant shops
+
+- **Souls and stats** (PR #70, `d2e72bf`). `SoulWallet` tracks `souls`, `soul_memory` and per-merchant `spent_souls`. The HUD shows live `SOULS`. `PlayerLevelUpSoulsParam` sets costs, `LevelUpSession` handles stat changes and `derived_maxima_with` recalculates live HP and stamina maxima.
+- **Emerald Herald** (PR #70, `d2e72bf` and PR #73, `9b275d2`). ESD opens `LEVEL UP` with `130455`, checks menu state with `130434` and reads usage with `130453`. Commands `130463`/`130464`/`130465` clear both results, selection only or usage only, respectively. The “Level up” label comes independently from `npcmenu.fmg`.
+- **Majula purchases** (PR #71, `dcc895e` and PR #73, `9b275d2`). `ShopLineupParam` and 48-byte `NpcEventParam` rows drive Maughlin and Sweet Shalquoir. Prices use `ItemParam.price × price_rate`, falling back to the lineup price for nonpositive base prices. Finite stock persists across visits, unlimited stock stays available and `ItemBag` tracks multiple equipment copies. Maughlin’s spending tiers use the DS2 ESD comparison table for `140311`/`140321`.
+- **Encounter regression** (PR #72, `2b25464`). Retail encounter tests use derived maximum HP.
+
+## Regression gates and parity rules
+
+**Headless baseline at `9b275d2`** — 306 passed, 0 failed, 33 ignored across the workspace. Run in CI without retail assets.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+```
+
+**Optional local retail gate** — All ignored suites in `ds2-core` and `ds2-app` were reported passing locally against `DS2_GAME_DIR`. Keep asset-dependent tests marked `#[ignore]`.
+
+```sh
+cargo test -p ds2-core -p ds2-app -- --ignored --nocapture
+```
+
+### Do Not Defer
+
+- Remove hardcoded runtime IDs. Keep numeric lookups open to custom data and honor `ds2-vfs` overrides without Rust edits.
+- Use authored enemy spawns and AI. Bind gameplay timing and decisions to `TimeAct` and ESD through the single retail runtime.
+- Enforce equipment ownership and quantities. Verify combat, status and progression math, hollowing, bloodstains and native saves with headless CI regressions.
+
+## Sequential roadmap · Phases 9–14
+
+Keep commits small and limit each PR to one or two crates. Run the headless gate for every step and the optional retail gate when assets are available.
+
+### Phase 9C — Finish character, inventory and hub services · Current
+
+- **9C-1** (`ds2-core`, `ds2-app`) — Resolve unarmed and starter gear in `gear.rs`, roll clips in `stats.rs` and the death clip in `viewer.rs` from data. Test relocated IDs and VFS overrides.
+- **9C-2** (`ds2-core`, `ds2-app`) — Separate the full catalog from weapons, shields, armor and rings owned in `ItemBag`. Check quantities on equip and isolate `F6`–`F9` developer grants from normal play.
+- **9C-3** (`ds2-core`, `ds2-app`) — Wire bonfire `ITEM BOX` and `BURN` (Sublime Bone Dust) and Emerald Herald capacity upgrades with Estus Flask Shards. Optionally decode consumable Soul EMEVD `100130[1]` / `101130[0]` in a separate `ds2-formats` and `ds2-core` PR.
+
+### Phase 10 — Data-driven enemies, authored AI and combat parity
+
+- **10A** (`ds2-formats`, `ds2-core`) — Parse enemy generators, character resources, defenses, rewards and attack references.
+- **10B** (`ds2-core`, `ds2-app`) — Spawn actors from generators. Replace the fixed `c1000` skeleton loader in `enemy.rs` and manual coordinates in `encounter.rs`.
+- **10C** (`ds2-core`, `ds2-app`) — Audit retail AI sources including `ai/*.esd`. Land parser changes separately first if needed, then bind authored perception, targeting and actions to Morpheme and `TimeAct`.
+- **10D** (`ds2-formats`, `ds2-core`) — Resolve stamina and poise damage, multi-hit definitions and mitigation vectors.
+- **10E** (`ds2-core`, `ds2-app`) — Replace prototype combat stats with resolved actor data and use authored `TimeAct` hit windows in live combat.
+
+### Phase 11 — Rewards, respawn rules, hollowing and bloodstains
+
+- **11A** (`ds2-core`, `ds2-app`) — Award enemy souls and `ItemLotParam` drops through `SoulWallet` and `ItemBag`. Guard against duplicate rewards.
+- **11B** (`ds2-core`, `ds2-app`) — Distinguish rest, death and developer resets. Apply authored respawn limits and defeat counters while preserving flags and one-time rewards.
+- **11C** (`ds2-core`, `ds2-app`) — Complete the **first in-memory loop** with hollowing, maximum HP loss, Human Effigy restoration, soul loss, bloodstain placement and recovery across consecutive deaths.
+
+### Phase 12 — Native saves and the first persistent playable loop
+
+- **12A** (`ds2-core`) — Version a native snapshot separate from retail `.sl2`. Cover character, wallet, inventory, flags, checkpoints and encounters with round-trip and corruption tests.
+- **12B** (`ds2-core`, `ds2-app`) — Implement New Game, Continue, map and character restoration and atomic autosaves at gameplay boundaries.
+- **12C** (`ds2-core`, `ds2-app`) — Run a deterministic headless regression covering acquire → equip → fight → earn → die → recover → rest → level up → save/reload.
+
+### Phase 13 — Extended core mechanics and bosses
+
+- **13A–13B** — Status buildup, resistance, activation, decay, cures and live gauges.
+- **13C–13D** — Blacksmith reinforcement, infusion, durability, repair and merchant sell-back (`bUptrade`).
+- **13E–13F** — Projectile simulation, bullets, ammo, aiming, bows, crossbows and throwables.
+- **13G–13H** — Magic data and live casting with attunement, catalysts, cast counts and replenishment.
+- **13I–13J** — `.msb` treasure pickups, doors, chests, levers and fog gates, then boss triggers, arena state, phases and permanent rewards.
+
+### Phase 14 — Multi-map world and campaign traversal
+
+- **14A** (`ds2-formats`, `ds2-core`) — Parse world connections.
+- **14B** (`ds2-core`, `ds2-app`) — Stage, publish and safely unload maps.
+- **14C** — Connect the first map pair with crossing detection, continuous collision and actor migration.
+- **14D** — Populate bonfire `TRAVEL` with discovered destinations and validate warps.
+- **14E–14F** — Persist state across maps and run campaign regressions.
+
+## Deferred polish and post-parity backlog
+
+- **Use speed** — Walking during Lifegem and other item use works in 9B-2. Tune the speed reduction curve to match retail.
+- **Consumable Souls** — Decode EMEVD `100130[1]` / `101130[0]` if still open after 9C-3.
+
+### Post-parity
+
+- **Rendering** — Full retail lighting, normal and specular maps, GI, shadows, particles and environmental VFX. Polish hair tint, cloth, bare loincloth textures and skin seams.
+- **UI and dialogue** — Match retail `.ccm` fonts, HUD ornaments, gauges, header spacing, Start Menu medallions and equipment/status proportions. Crossfade dialogue exits instead of resetting `startup_type` to frame 0. Keep bespoke rigs without talk gestures in `SM_StartUp` idle to avoid Lenigrast’s wake-up transition.
+- **Presentation** — Full audio playback (preserve event hooks now), cinematics and the character appearance editor.
+- **World and tools** — Bulk all-map loading, retail `.sl2` import/export, live Lua/WASM scripting SDK, modding GUI, multiplayer/online and broad performance optimization.
+
+## Earlier Phase 9 milestones
 
 ### Phase 9B-1 — Majula interactions and NPCs · Complete
 
@@ -22,13 +114,6 @@ The `ds2-core` stack VM evaluates EZState bytecode and executes state machines. 
 ### Phase 9 Prep — Complete · PR #51
 
 `ds2-formats` parses `.esd` (EZState) binaries in `esd.rs` and decodes bytecode in `esd_bytecode.rs`.
-
-### Deferred Polish / Parity Backlog
-
-- Keep bespoke `cXXXX` rigs without an authored talk gesture in their `SM_StartUp` idle. Lenigrast currently plays the `Idle` aggro/wake-up stand transition when addressed.
-- Crossfade NPC poses through Morpheme when dialogue ends. The current exit resets `startup_type` to frame 0.
-- Match retail normal and specular lighting at `c0001` skin seams.
-- Remove legacy starter kit IDs from `crates/ds2-app/src/map_loader/gear.rs`.
 
 ### Public Repository Readiness — Complete · `db7fd5f`, `6687423`
 
@@ -81,18 +166,6 @@ The repository is public with a [license](LICENSE) and `.gitignore` safeguards f
 - **Stances.** The state machine supports `OneHanded`, `TwoHandedRight`, `TwoHandedLeft` and `Powerstance`. Upper-body stance changes and weapon swaps blend over ongoing locomotion.
 - **Combat inputs.** In 1H, `L1` and `L2` trigger light and heavy attacks with a left-hand melee weapon. Two-handed guard and parry inputs mirror with the active hand. Shields support parries or bashes. Retail animation timing governs action commitment and buffered follow-ups.
 - **Equip load and stamina.** Live load changes affect dodge physics and select `FastRoll` or `FatRoll`, fast or fat backsteps, and overloaded dodge clips above 100% load. Stamina recovery follows SotFS tuning for regeneration, post-action delay, the guard penalty and the deficit after exhaustion.
-
-## Roadmap after Phase 9
-
-### Deferred UI / Material Polish Backlog
-
-- Replace the pixel debug font with the retail `.ccm` serif font, fix header-bar overlap and align HUD gauges.
-- Slice the six exact retail Start Menu medallions and match retail Equipment and Player Status screen proportions.
-- Add a default hair-color tint uniform for currently white, untinted hair. Resolve the bare loincloth diffuse texture to eliminate its white fallback.
-
-### Phase 10 — World, audio, saves and modding
-
-Stream all 28 maps with warp transitions, integrate `kira` audio, support `.sl2` saves, finish visual and UI polish and deliver the `ds2-mod` scripting and override SDK.
 
 ## Implementation guide
 
