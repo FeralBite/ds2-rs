@@ -49,3 +49,10 @@ pub use stats::{
     compute_magic_bonus, compute_roll_distance_multiplier, compute_stamina_regen_rate,
     compute_str_bonus,
 };
+
+#[cfg(test)]
+extern crate self as ds2_core;
+
+#[cfg(test)]
+#[path = "../tests/support/loadout.rs"]
+mod test_loadout;

@@ -1,4 +1,4 @@
-use ds2_core::equipment::{PlayerLoadout, WeaponStance::*};
+use ds2_core::equipment::WeaponStance::*;
 use ds2_core::morpheme_runtime::*;
 use ds2_formats::{morpheme_network::*, *};
 #[test]
@@ -32,7 +32,7 @@ fn verify_retail_moveset_parity_matrix() {
     let r = MorphemeRuntime::new(g);
 
     let item = |id| {
-        let mut item = PlayerLoadout::default().unarmed();
+        let mut item = test_loadout::loadout().unarmed();
         item.id = id;
         item.graph = WeaponGraphParams::read(&w, &t, id).unwrap();
         let slots = WeaponActionCategoryParam::read(&c, item.graph.category).unwrap();
@@ -181,3 +181,7 @@ fn verify_retail_moveset_parity_matrix() {
     }
     assert!(missing.is_empty(), "{missing:?}");
 }
+
+#[cfg(test)]
+#[path = "support/loadout.rs"]
+mod test_loadout;

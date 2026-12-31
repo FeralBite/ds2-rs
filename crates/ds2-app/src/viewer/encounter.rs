@@ -2088,7 +2088,7 @@ fn retail_unarmed_majula() -> anyhow::Result<()> {
 #[test]
 fn level_up_refresh_preserves_deficits_and_updates_combat() {
     use ds2_core::stats::{Attributes, DerivedStats};
-    let mut l = ds2_core::equipment::PlayerLoadout::default();
+    let mut l = crate::test_loadout::loadout();
     let mut weapon = l.unarmed();
     weapon.spec.scaling.str_scaling = 1.;
     l.right[0] = Some(weapon);

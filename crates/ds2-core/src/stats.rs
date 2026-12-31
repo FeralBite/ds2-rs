@@ -231,21 +231,6 @@ impl Attributes {
             .clamp(1, MAX_SOUL_LEVEL)
     }
 
-    /// Deprived starting class (Soul Level 1, all nine attributes at `6`).
-    pub fn deprived() -> Self {
-        Self {
-            vigor: 6,
-            endurance: 6,
-            vitality: 6,
-            attunement: 6,
-            strength: 6,
-            dexterity: 6,
-            adaptability: 6,
-            intelligence: 6,
-            faith: 6,
-        }
-    }
-
     /// Returns `true` when Strength and Dexterity meet the 1.5x Powerstance threshold.
     pub fn can_powerstance(&self, req_str: u32, req_dex: u32) -> bool {
         self.strength >= (req_str.saturating_mul(3)) / 2
@@ -711,7 +696,7 @@ fn level_up_costs_and_atomic_commit() {
     );
     assert_eq!(costs.staged_cost(1, 3), Some(32));
     assert_eq!(costs.staged_cost(1, 4), None);
-    let base = Attributes::deprived();
+    let base = Attributes::from_array([6; 9]);
     assert_eq!(base.soul_level(), 1);
     let mut wallet = SoulWallet::default();
     wallet.grant_souls(32);
@@ -719,7 +704,7 @@ fn level_up_costs_and_atomic_commit() {
         let mut cancel = LevelUpSession::new(base);
         assert!(cancel.step_attr(1, &costs, wallet.souls));
     }
-    assert_eq!(base, Attributes::deprived());
+    assert_eq!(base, Attributes::from_array([6; 9]));
     assert_eq!(wallet.souls, 32);
     let mut session = LevelUpSession::new(base);
     assert_eq!(session.commit(&costs, &mut wallet), None);

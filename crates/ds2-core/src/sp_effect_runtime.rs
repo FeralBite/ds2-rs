@@ -369,6 +369,7 @@ mod tests {
         let mut l = PlayerLoadout::default();
         l.rings[0] = Some((
             RingParamRecord {
+                item_id: 42,
                 id: 42,
                 weight: 0.,
                 durability: 1.,

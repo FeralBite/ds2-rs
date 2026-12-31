@@ -11,9 +11,9 @@ pub enum Gear {
 impl Gear {
     pub fn id(self) -> u32 {
         match self {
-            Self::Hand(w) => w.id,
-            Self::Armor((a, _)) => a.id + 10_000_000,
-            Self::Ring((r, _)) => r.id,
+            Self::Hand(w) => w.item_id,
+            Self::Armor((a, _)) => a.item_id,
+            Self::Ring((r, _)) => r.item_id,
             Self::Belt(b) => b.id,
         }
     }
@@ -563,6 +563,7 @@ fn goods_browser_excludes_equipment_even_with_item_metadata() {
     c.0[5].push(InventoryItem {
         gear: Gear::Ring((
             RingParamRecord {
+                item_id: 71,
                 id: 71,
                 weight: 0.,
                 durability: 1.,

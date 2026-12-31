@@ -25,6 +25,7 @@ pub struct EquippedWeapon {
     /// Independent off-hand and support motions with their authored rates.
     pub extra: crate::morpheme_runtime::ExtraMotions,
     pub graph: ds2_formats::morpheme_network::WeaponGraphParams,
+    pub item_id: u32,
     pub id: u32,
     pub name: &'static str,
     pub model: u32,
@@ -110,7 +111,7 @@ impl EquippedWeapon {
 
 pub type ArmorPiece = (ArmorParamRecord, ArmorReinforceRecord);
 pub type EquippedRing = (RingParamRecord, RingEffectModifiers);
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PlayerLoadout {
     pub attrs: Attributes,
     pub right: [Option<EquippedWeapon>; 3],
@@ -118,7 +119,7 @@ pub struct PlayerLoadout {
     /// Head, chest, hands and legs, in retail slot order.
     pub armor: [Option<ArmorPiece>; 4],
     pub rings: [Option<EquippedRing>; 4],
-    unarmed: Option<EquippedWeapon>,
+    unarmed: EquippedWeapon,
     stance: WeaponStance,
     active: [usize; 2],
     pub spell: Option<u32>,
@@ -190,53 +191,24 @@ pub fn strafe_clip(stick: glam::Vec2) -> i32 {
 }
 
 impl PlayerLoadout {
-    /// Keep the combat profile separate from inventory, meshes and equip load.
-    pub fn set_unarmed(&mut self, weapon: EquippedWeapon) {
-        self.unarmed = Some(weapon);
+    pub fn new(attrs: Attributes, unarmed: EquippedWeapon) -> Self {
+        Self {
+            attrs,
+            unarmed,
+            right: [None; 3],
+            left: [None; 3],
+            armor: [None; 4],
+            rings: [None; 4],
+            stance: WeaponStance::OneHanded,
+            active: [0; 2],
+            spell: None,
+            belt: [None; 10],
+            active_belt: 0,
+        }
     }
-
     pub fn unarmed(&self) -> EquippedWeapon {
-        self.unarmed.unwrap_or_else(|| EquippedWeapon {
-            id: 0,
-            model: 0,
-            name: "Unarmed",
-            class: WeaponClass::Other(0),
-            graph: Default::default(),
-            guard: Default::default(),
-            extra: crate::morpheme_runtime::ExtraMotions {
-                left: [
-                    (1_010_001, [1.; 2]),
-                    (1_010_002, [1.; 2]),
-                    (1_010_003, [1.; 2]),
-                    (1_010_003, [1.; 2]),
-                ],
-                support: [(0, [1.; 2]), (1_010_003, [1.; 2])],
-            },
-            stamina: 12.,
-            costs: [[1.; 10]; 3],
-            speeds: [[[1.; 2]; 7]; 3],
-            // Synthetic motion identifiers for simulations without regulation.
-            motions: [[
-                1_010_001, 1_010_002, 1_010_004, 1_010_005, 1_010_001, 1_010_001, 1_010_001,
-            ]; 3],
-            spec: WeaponSpec {
-                req_str: 0,
-                req_dex: 0,
-                req_int: 0,
-                req_fth: 0,
-                base_damage: ElementalSplit {
-                    physical: 12.,
-                    ..Default::default()
-                },
-                scaling: Default::default(),
-                physical_type: PhysicalDamageType::Strike,
-                poise_damage: 5.,
-                counter_strength: 100,
-                weight: 0.,
-            },
-        })
+        self.unarmed
     }
-
     pub fn combat_primary(&self) -> EquippedWeapon {
         self.primary().unwrap_or_else(|| self.unarmed())
     }
@@ -441,6 +413,13 @@ pub fn mirrored_grip(
 }
 
 #[cfg(test)]
+impl Default for PlayerLoadout {
+    fn default() -> Self {
+        crate::test_loadout::loadout()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use WeaponStance::*;
@@ -449,6 +428,7 @@ mod tests {
             extra: Default::default(),
             graph: Default::default(),
             id: 1,
+            item_id: 1,
             name: "test",
             model: 1,
             class,
@@ -659,10 +639,12 @@ mod tests {
             let g = match slot {
                 0..6 => Gear::Hand(EquippedWeapon {
                     id,
+                    item_id: id,
                     ..weapon(WeaponClass::Knife, 12.)
                 }),
                 6..10 => Gear::Armor((
                     ArmorParamRecord {
+                        item_id: id,
                         effect: Default::default(),
                         hide_face: false,
                         hide_hair: false,
@@ -691,6 +673,7 @@ mod tests {
                 }),
                 _ => Gear::Ring((
                     RingParamRecord {
+                        item_id: id,
                         id,
                         weight: 1.,
                         durability: 1.,
@@ -1205,6 +1188,7 @@ mod tests {
         l.right[2] = Some(weapon(WeaponClass::Knife, 14.));
         l.armor[1] = Some((
             ArmorParamRecord {
+                item_id: 1,
                 effect: Default::default(),
                 hide_face: false,
                 hide_hair: false,
@@ -1231,6 +1215,7 @@ mod tests {
         assert_eq!(load.equipped_weight, 15.);
         l.rings[3] = Some((
             RingParamRecord {
+                item_id: 1,
                 id: 1,
                 weight: 0.2,
                 durability: 100.,

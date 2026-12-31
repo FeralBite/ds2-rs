@@ -121,7 +121,7 @@ fn retail_consumables_kit() {
     assert!(!status.contains("unavailable"), "{status}");
     use ds2_core::item_use::{ItemContext, ItemUseController, StartItemOutcome};
     for slot in kit.loadout.belt.iter().flatten() {
-        let mut loadout = PlayerLoadout::default();
+        let mut loadout = crate::test_loadout::loadout();
         loadout.belt[0] = Some(*slot);
         let ctx = ItemContext {
             data: &kit.consumables,
@@ -238,7 +238,7 @@ fn kit_matches_decoded_effects_and_preserves_occupied_slots() {
         ..Default::default()
     };
     let mut bag = ItemBag::new(levels);
-    let mut loadout = PlayerLoadout::default();
+    let mut loadout = crate::test_loadout::loadout();
     grant(&catalog, &data, &mut bag, &mut loadout);
     assert_eq!(bag.flask_max_charges(), 1);
     assert_eq!(

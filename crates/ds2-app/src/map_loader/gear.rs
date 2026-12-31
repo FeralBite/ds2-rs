@@ -222,6 +222,7 @@ impl Kit {
                 extra,
                 graph,
                 id,
+                item_id: id,
                 name,
                 model,
                 class,
@@ -256,11 +257,21 @@ impl Kit {
                 })
                 .unwrap_or_default()
         };
+        let mut definitions = ItemParamRecord::parse_with_usage(
+            &table("Item")?,
+            &table("ItemType")?,
+            &table("ItemUsage")?,
+        );
+        let armor_items: HashMap<_, _> = definitions
+            .values()
+            .filter_map(|d| Some((u32::try_from(d.armor_param_id).ok()?, d.id)))
+            .collect();
         let mut face_masks = HashMap::new();
         let decorate = |mut piece: ArmorParamRecord,
                         d: &ds2_formats::DecodedParamRow,
                         face_masks: &mut HashMap<u32, u64>| {
-            piece.effect = passive(&armor_events, piece.id + 10_000_000);
+            piece.item_id = armor_items[&piece.id];
+            piece.effect = passive(&armor_events, piece.item_id);
             if piece.slot_category == 1
                 && let Ok(key) = d.req_u32("Equip Interfere ID")
                 && let Ok(mask) = row(&masks, key, 72)
@@ -279,7 +290,8 @@ impl Kit {
                     armor.decode_row(base + i as u32, &ArmorParamRecord::sotfs_paramdef())?;
                 let piece = ArmorParamRecord::from_param_row(&decoded)?;
                 ensure!(
-                    piece.slot_category as usize == i + 1
+                    armor_items.contains_key(&piece.id)
+                        && piece.slot_category as usize == i + 1
                         && decoded.req_u32("Armor Set ID")? == (base - 10000100) / 1000,
                     "unexpected armor model or slot"
                 );
@@ -294,8 +306,7 @@ impl Kit {
             &table("Ring")?.decode_row(40030000, &RingParamRecord::sotfs_paramdef())?,
         )?;
         let effects = scripts("SpEffectRing.emevd")?;
-        let mut loadout = PlayerLoadout::default();
-        loadout.set_unarmed(weapon(UNARMED, "Unarmed")?);
+        let mut loadout = PlayerLoadout::new(Default::default(), weapon(UNARMED, "Unarmed")?);
         loadout.attrs.strength = 20;
         loadout.attrs.dexterity = 15;
         loadout.attrs.vitality = 22;
@@ -345,7 +356,7 @@ impl Kit {
             }
         }
         for r in &armor.table().rows {
-            if r.id < 10_000_000 {
+            if !armor_items.contains_key(&r.id) {
                 continue;
             }
             let Ok(d) = armor.decode_row(r.id, &ArmorParamRecord::sotfs_paramdef()) else {
@@ -359,7 +370,7 @@ impl Kit {
                 && let Ok(def) = ArmorReinforceRecord::from_param_row(&row)
                 && InventoryCatalog::player_armor(
                     model,
-                    text.item_name(r.id + 10_000_000),
+                    text.item_name(armor_items[&r.id]),
                     localized,
                 )
             {
@@ -381,11 +392,6 @@ impl Kit {
                 add(Gear::Ring((piece, effect)), 0, r.id);
             }
         }
-        let mut definitions = ItemParamRecord::parse_with_usage(
-            &table("Item")?,
-            &table("ItemType")?,
-            &table("ItemUsage")?,
-        );
         join_flask_levels(&mut definitions, &table("EstusFlaskLvData")?);
         for (&id, d) in &definitions {
             let gear = Gear::Belt(BeltItem {
