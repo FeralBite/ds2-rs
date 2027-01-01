@@ -362,16 +362,6 @@ impl RollTier {
     pub const fn overloaded(self) -> bool {
         matches!(self, Self::Overburdened | Self::Encumbered)
     }
-
-    /// c0001 NSA ids. ShortTired gives heavy loads a distinct recovery.
-    /// The 70% assignment is tuned, not encoded by the clip names.
-    pub const fn clip_id(self) -> Option<i32> {
-        match self {
-            Self::Fast => Some(593),
-            Self::Fat => Some(592),
-            _ => Some(590),
-        }
-    }
 }
 
 /// Complete equip-load mobility and stamina recovery snapshot.

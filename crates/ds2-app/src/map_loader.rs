@@ -42,15 +42,8 @@ use ds2_vfs::{VfsPath, VirtualFileSystem};
 use glam::Mat4;
 use tracing::{debug, info, warn};
 
-/// Verified `c0001.anibnd.dcx` Morpheme clip entry IDs (male default locomotion & dodge set).
-pub const CLIP_ID_IDLE: i32 = 5;
-pub const CLIP_ID_WALK: i32 = 47;
-pub const CLIP_ID_JOG: i32 = 46;
-pub const CLIP_ID_SPRINT: i32 = 43;
-pub const CLIP_ID_FAST_ROLL: i32 = ds2_core::RollTier::Fast.clip_id().unwrap();
-pub const CLIP_ID_FAT_ROLL: i32 = ds2_core::RollTier::Fat.clip_id().unwrap();
-pub const CLIP_ID_BACKSTEP: i32 = 767;
-
+use ds2_core::RollTier;
+use ds2_core::morpheme_runtime::{DodgeRequest, MorphemeRuntime};
 pub use gear::Kit as PlayerKit;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartOwner {
@@ -188,7 +181,8 @@ pub(crate) struct GraphPose {
 pub struct LoadedPlayerAssets {
     common_textures: Arc<HashMap<String, DdsImage>>,
     pub(crate) graph: ds2_core::morpheme_runtime::MorphemeRuntime,
-    pub(crate) scripted: HashMap<u32, i32>,
+    pub(crate) reactions:
+        std::collections::BTreeMap<ds2_core::morpheme_runtime::PlayerReaction, i32>,
     pub(crate) motions: HashMap<i32, ds2_core::morpheme_runtime::MotionRoute>,
     pub(crate) swap: Option<ds2_core::morpheme_runtime::SwapRoute>,
     pub(crate) previous_stance: [Option<GraphPose>; 3],
@@ -302,35 +296,37 @@ fn full_channel_map(bundle: &MorphemeBundle) -> Option<&[u16]> {
 pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     let bytes = vfs.read_decompressed(&VfsPath::parse(PLAYER_ANIBND)?)?;
     let animations = Bnd4Archive::parse(&bytes)?;
-    let mut bundle = None;
-    let mut roll = None;
-    for entry in animations.entries() {
-        let file = entry
-            .name
-            .as_deref()
-            .or(entry.virtual_path.as_deref())
-            .unwrap_or_default()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if file == "c0001.nmb" {
-            bundle = Some(MorphemeBundle::parse_simple_bundle(
-                &animations.entry_bytes(entry.index)?,
-            )?);
-        } else if file.ends_with(".nsa")
-            && (entry.id == Some(CLIP_ID_FAST_ROLL)
-                || (roll.is_none() && file.starts_with("a00_12_0021")))
-        {
-            roll = Some(NsaAnimationClip::parse(
-                file,
-                &animations.entry_bytes(entry.index)?,
-            )?);
-        }
-    }
-    let bundle = bundle.context("missing c0001.nmb")?;
+    let raw = animations.entry_bytes_by_path("c0001.nmb")?;
+    let bundle = MorphemeBundle::parse_simple_bundle(&raw)?;
+    let graph = MorphemeRuntime::player(
+        ds2_formats::morpheme_network::MorphemeNetwork::parse(&bundle, &raw)?,
+        &bundle,
+        &raw,
+    );
+    let route = graph
+        .resolve_dodge(DodgeRequest {
+            step: false,
+            tier: RollTier::Fast,
+            direction_deg: 0.,
+            locked: false,
+        })
+        .context("missing fast dodge route")?;
+    let id = i32::try_from(route.selection.clip)?;
+    let entry = animations
+        .entries()
+        .iter()
+        .find(|e| e.id == Some(id))
+        .context("missing fast dodge animation")?;
+    let clip = NsaAnimationClip::parse(
+        graph
+            .network
+            .clips
+            .get(&route.selection.clip)
+            .context("missing animation name")?
+            .clone(),
+        &animations.entry_bytes(entry.index)?,
+    )?;
     let rig = bundle.rigs.first().context("missing AnimRigDef")?;
-    let clip = roll.context("missing FastRoll")?;
     let time = clip.duration * 0.5;
     let pose = rig.sample_pose(full_channel_map(&bundle), &clip, time, false);
     let bind = rig
@@ -443,26 +439,31 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_role<'a>(
-    clips: &'a HashMap<String, NsaAnimationClip>,
-    prefix: &str,
-    id: i32,
-    attack: bool,
-) -> Option<&'a str> {
-    clips
-        .iter()
-        .filter(|(name, c)| {
-            !attack || (c.duration >= 0.1 && !name.contains("_41_") && !name.contains("_43_"))
-        })
-        .filter_map(|(name, c)| {
-            let exact = name.starts_with(prefix);
-            (exact || c.clip_id == Some(id)).then_some((!exact, name.as_str()))
-        })
-        .min()
-        .map(|(_, name)| name)
-}
-
 impl LoadedPlayerAssets {
+    pub fn player_kit(&self) -> &PlayerKit {
+        &self.kit
+    }
+    pub fn bind_player_actions(&self, p: &mut ds2_core::PlayerCharacterController) {
+        p.action_graph = Some(self.graph.clone());
+        p.action_clips = self.clips_by_id.clone();
+        p.timelines = self.timelines.clone();
+    }
+    pub fn battle_selection(
+        &self,
+        jog: bool,
+        angle: f32,
+    ) -> Option<ds2_core::morpheme_runtime::Selection> {
+        use ds2_core::physics::{JOG_SPEED, WALK_SPEED};
+        let (root, speed) = if jog {
+            (self.gait_trees[1]?, JOG_SPEED)
+        } else {
+            (self.graph.locomotion_root("battle")?, WALK_SPEED)
+        };
+        self.graph.movement(root, speed, angle)
+    }
+    pub fn player_graph(&self) -> &MorphemeRuntime {
+        &self.graph
+    }
     pub(crate) fn action_clip_frames(&self) -> ds2_core::physics::ActionClipFrames {
         let frames = |key: &Option<String>| {
             self.clips
@@ -480,26 +481,6 @@ impl LoadedPlayerAssets {
             landing: frames(&clips.landing),
             ..Default::default()
         }
-    }
-
-    /// Finds the first clip key matching any of `prefixes` (sorted deterministically).
-    pub fn find_clip_by_prefixes(&self, prefixes: &[&str]) -> Option<&str> {
-        let mut keys: Vec<&str> = self.clips.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        for prefix in prefixes {
-            if let Some(k) = keys.iter().copied().find(|k| k.starts_with(prefix)) {
-                return Some(k);
-            }
-        }
-        None
-    }
-
-    /// Resolves a clip by verified archive/Morpheme ID first, falling back to `prefixes`.
-    pub fn find_clip_by_id_or_prefixes(&self, clip_id: i32, prefixes: &[&str]) -> Option<&str> {
-        self.clips_by_id
-            .get(&clip_id)
-            .map(String::as_str)
-            .or_else(|| self.find_clip_by_prefixes(prefixes))
     }
 
     /// Evaluates bone transforms for `clip_name` at `time_sec` (looping), returning
@@ -866,7 +847,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     messages = net.messages.len(),
                     "loaded player NetworkDef"
                 );
-                graph = Some(ds2_core::morpheme_runtime::MorphemeRuntime::new(net));
+                graph = Some(MorphemeRuntime::player(net, &bundle, &raw));
 
                 timelines = load_timelines(vfs, "timeact/chr/c000100_pl.tae", &bundle, &raw, &bnd);
                 if let Some(first_rig) = bundle.rigs.first() {
@@ -888,6 +869,9 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     .unwrap_or(entry_name)
                     .trim_end_matches(".nsa");
                 if let Ok(clip) = NsaAnimationClip::parse(stem, &raw) {
+                    if !clip.duration.is_finite() || clip.duration <= 0. {
+                        continue;
+                    }
                     let clip = if let Some(id) = entry.id {
                         clips_by_id.insert(id, stem.to_owned());
                         clip.with_clip_id(id)
@@ -926,7 +910,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let mut assets = LoadedPlayerAssets {
         common_textures,
         graph: graph.context("missing c0001 NetworkDef")?,
-        scripted: HashMap::new(),
+        reactions: Default::default(),
         motions: HashMap::new(),
         swap: None,
         previous_stance: [None; 3],
@@ -963,74 +947,52 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     };
 
     assets.sync_body();
-    let log_clip = |role: &str, found: Option<&str>| {
-        if let Some(name) = found
-            && let Some(clip) = assets.clips.get(name)
-        {
-            info!(
-                role,
-                clip_id = ?clip.clip_id,
-                clip_name = %name,
-                duration_sec = clip.duration,
-                frames_60hz = clip.duration_frames_60hz(),
-                rig_bones = clip.rig_bone_count,
-                "resolved c0001 Morpheme animation clip"
-            );
-        } else {
-            warn!(role, "[warn] no matching c0001 clip");
-        }
-        found.map(str::to_owned)
+    assets.bind_gear();
+    use ds2_core::physics::{JOG_SPEED, SPRINT_SPEED, WALK_SPEED};
+    let graph = &assets.graph;
+    let key = |clip: u32| -> Option<String> {
+        let name = assets.clips_by_id.get(&i32::try_from(clip).ok()?)?;
+        graph
+            .network
+            .clips
+            .get(&clip)?
+            .strip_suffix(".nsa")?
+            .eq_ignore_ascii_case(name)
+            .then(|| name.clone())
     };
-    let resolve_and_log = |role: &str, id: i32, prefixes: &[&str]| {
-        log_clip(role, assets.find_clip_by_id_or_prefixes(id, prefixes))
+    let movement = |root: Option<u16>, speed| key(graph.movement(root?, speed, 0.)?.clip);
+    let named = |role, speed| movement(graph.locomotion_root(role), speed);
+    let dodge = |step, tier| {
+        key(graph
+            .resolve_dodge(DodgeRequest {
+                step,
+                tier,
+                direction_deg: 0.,
+                locked: false,
+            })?
+            .selection
+            .clip)
     };
-    let named = |role, prefix, id| log_clip(role, resolve_role(&assets.clips, prefix, id, false));
+    let gait = assets.gait_trees[0];
     assets.resolved_clips = ResolvedPlayerClips {
-        idle: resolve_and_log("Idle", CLIP_ID_IDLE, &["a00_00_0000"]),
-        walk: resolve_and_log("Walk", CLIP_ID_WALK, &["a00_03_0010", "a00_03_5010"]),
-        jog: resolve_and_log("Jog", CLIP_ID_JOG, &["a00_04_0010", "a00_04_5010"]),
-        sprint: resolve_and_log("Sprint", CLIP_ID_SPRINT, &["a00_05_0010", "a00_05_5010"]),
-        fast_roll: resolve_and_log("FastRoll", CLIP_ID_FAST_ROLL, &["a00_12_0021"]),
-        fat_roll: resolve_and_log("FatRoll", CLIP_ID_FAT_ROLL, &["a00_12_0030"]),
-        backstep: resolve_and_log("Backstep", CLIP_ID_BACKSTEP, &["a00_11_0031"]),
-        fat_backstep: resolve_and_log("FatBackstep", 766, &["a00_11_0051"]),
-        failed_roll: resolve_and_log("FailedRoll", 590, &["a00_12_0040"]),
-        failed_backstep: resolve_and_log("FailedBackstep", 764, &["a00_11_0081"]),
-        attacks: Default::default(),
-        left: Default::default(),
-        dual: Default::default(),
-        jump: named("JumpTakeoff", "a00_13_0020_", 947),
-        fall: named("FallLoop", "a00_14_0010_", 637),
-        landing: named("RollLanding", "a00_14_0020_", 620),
-        walk_turn: named("WalkTurn180", "a00_03_0071_", 40),
-        jog_turn: named("JogTurn180", "a00_04_0071_", 39),
+        idle: named("SM_Idle", 0.),
+        walk: movement(gait, WALK_SPEED),
+        jog: movement(gait, JOG_SPEED),
+        sprint: movement(gait, SPRINT_SPEED),
+        fast_roll: dodge(false, RollTier::Fast),
+        fat_roll: dodge(false, RollTier::Fat),
+        failed_roll: dodge(false, RollTier::Overburdened),
+        backstep: dodge(true, RollTier::Fast),
+        fat_backstep: dodge(true, RollTier::Fat),
+        failed_backstep: dodge(true, RollTier::Overburdened),
+        jump: named("BT_JumpTakeoff", 0.),
+        fall: named("fall", 0.),
+        landing: named("BT_RollLanding", 0.),
+        walk_turn: named("turn", WALK_SPEED),
+        jog_turn: named("turn", JOG_SPEED),
+        ..std::mem::take(&mut assets.resolved_clips)
     };
 
-    // Scripted combat requests identify TimeAct motions. Bind their graph
-    // states once so archive ordering cannot change the selected animation.
-    for (&id, track) in assets.timelines.iter() {
-        if matches!(
-            track.id,
-            161_010 | 161_210 | 170_010 | 20_010_280 | 21_010_300 | 21_010_310 | 21_010_320
-        ) && let Some(key) = assets.clips_by_id.get(&id)
-            && assets
-                .graph
-                .network
-                .clips
-                .get(&(id as u32))
-                .and_then(|s| s.strip_suffix(".nsa"))
-                .is_some_and(|s| s.eq_ignore_ascii_case(key))
-            && let Some(route) = assets.graph.motion_route(id as u32)
-        {
-            assets.motions.insert(id, route);
-            assets
-                .scripted
-                .entry(track.id)
-                .and_modify(|current| *current = (*current).min(id))
-                .or_insert(id);
-        }
-    }
-    assets.bind_gear();
     Ok(assets)
 }
 
@@ -1434,26 +1396,6 @@ mod tests {
             output,
             b"clip_id=42 clip_name=DashJump duration_sec=1.250000\n"
         );
-    }
-
-    #[test]
-    fn synthetic_roles_prefer_prefix_and_reject_stance_fallbacks() {
-        let mut clips = HashMap::new();
-        for (prefix, id) in [("synthetic_light", 83121), ("synthetic_heavy", 89111)] {
-            let clip = |duration| {
-                NsaAnimationClip::from_synthetic_tracks("test", duration, 30., 0, vec![], vec![])
-                    .with_clip_id(id)
-            };
-            clips.clear();
-            for (name, duration) in [("test_41_pose", 2.), ("test_43_pose", 2.), ("short", 0.033)] {
-                clips.insert(name.to_owned(), clip(duration));
-            }
-            assert_eq!(resolve_role(&clips, prefix, id, true), None);
-            clips.insert("fallback".into(), clip(2.));
-            assert_eq!(resolve_role(&clips, prefix, id, true), Some("fallback"));
-            clips.insert(prefix.into(), clip(1.5).with_clip_id(-1));
-            assert_eq!(resolve_role(&clips, prefix, id, true), Some(prefix));
-        }
     }
 
     #[test]

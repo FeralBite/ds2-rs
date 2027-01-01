@@ -3,9 +3,8 @@
 //! Marked `#[ignore]` so GitHub Actions CI passes without copyrighted retail assets.
 
 use ds2_app::{
-    CLIP_ID_FAST_ROLL, CLIP_ID_IDLE, CLIP_ID_JOG, CLIP_ID_SPRINT, CLIP_ID_WALK, DEFAULT_MAP_ID,
-    load_map_scene, load_player_assets, mount_vfs_with_mods, render_headless_validation,
-    resolve_game_dir,
+    DEFAULT_MAP_ID, load_map_scene, load_player_assets, mount_vfs_with_mods,
+    render_headless_validation, resolve_game_dir,
 };
 use ds2_formats::DUMMY_RIGHT_HAND_WEAPON;
 use ds2_vfs::DS2_GAME_DIR_ENV;
@@ -99,11 +98,11 @@ fn loads_majula_collision_and_unarmed_player_from_retail() {
         );
     }
     for (role, id) in [
-        ("Idle", CLIP_ID_IDLE),
-        ("Walk", CLIP_ID_WALK),
-        ("Jog", CLIP_ID_JOG),
-        ("Sprint", CLIP_ID_SPRINT),
-        ("FastRoll", CLIP_ID_FAST_ROLL),
+        ("Idle", 5),
+        ("Walk", 47),
+        ("Jog", 46),
+        ("Sprint", 43),
+        ("FastRoll", 593),
     ] {
         assert!(
             player.clips_by_id.contains_key(&id),

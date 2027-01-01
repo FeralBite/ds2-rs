@@ -24,13 +24,13 @@ pub const ANALOG_DEADZONE_RADIAL: f32 = 0.15;
 /// Half-angle for soft 8-directional stick snapping (`±7.5°`).
 pub const DIR8_SNAP_HALF_ANGLE_RAD: f32 = 7.5 * std::f32::consts::PI / 180.0;
 
-/// Measured SotFS walk speed (`a00_03_5010_Walk_Female`, `m/s`).
+/// Measured SotFS walk speed (`m/s`).
 pub const WALK_SPEED: f32 = 1.71;
 /// Baseline strafe speed (`m/s`).
 pub const STRAFE_SPEED: f32 = 3.20;
-/// Measured SotFS jog speed (`a00_04_5010_Jog_Female`, `m/s`).
+/// Measured SotFS jog speed (`m/s`).
 pub const JOG_SPEED: f32 = 4.30;
-/// Measured SotFS sprint speed (`a00_05_5010_Dash_Female`, `m/s`).
+/// Measured SotFS sprint speed (`m/s`).
 pub const SPRINT_SPEED: f32 = 6.00;
 
 /// Sprint stamina drain per second.
@@ -51,13 +51,13 @@ pub const STAMINA_REGEN_DELAY_FRAMES: u32 = 42;
 /// Exhausted stamina regen delay (`1.60 s` @ 60 Hz).
 pub const STAMINA_EXHAUSTED_DELAY_FRAMES: u32 = 96;
 
-/// Fast roll total duration (60 Hz frames, matches `a00_12_0021` `1.5333 s`).
+/// Fast roll total duration in simulation ticks.
 pub const FAST_ROLL_TOTAL_FRAMES: u32 = 92;
-/// c0001 CancelControl_Avoid ends at 0.521739 of clip 593.
+/// Fast recovery in simulation ticks.
 pub const FAST_ROLL_CANCEL_FRAME: u32 = 48;
 /// Fat roll total duration (60 Hz frames).
 pub const FAT_ROLL_TOTAL_FRAMES: u32 = 108;
-/// CancelControl_Avoid ends at 0.555556 of clip 592.
+/// Heavy recovery in simulation ticks.
 pub const FAT_ROLL_CANCEL_FRAME: u32 = 60;
 /// Backstep total duration (60 Hz frames).
 pub const BACKSTEP_TOTAL_FRAMES: u32 = 70;
@@ -66,7 +66,6 @@ pub const BACKSTEP_CANCEL_FRAME: u32 = 30;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BackstepSpec {
-    pub clip: i32,
     pub frames: u32,
     pub distance: f32,
     pub cost: f32,
@@ -75,9 +74,8 @@ pub struct BackstepSpec {
 }
 impl RollTier {
     pub fn backstep(self) -> Option<BackstepSpec> {
-        let (clip, frames, distance, cost, attack, dodge) = match self {
+        let (frames, distance, cost, attack, dodge) = match self {
             Self::Fast => (
-                767,
                 BACKSTEP_TOTAL_FRAMES,
                 2.304276,
                 BACKSTEP_STAMINA_COST,
@@ -86,11 +84,10 @@ impl RollTier {
             ),
             // ShortTired trajectory and CancelControl. Cost is a tuning
             // fallback, using the roll budget for a heavy dodge.
-            Self::Fat => (766, 90, 0.499885, ROLL_STAMINA_COST, 40, 34),
-            _ => (764, 100, 0.5, ROLL_STAMINA_COST, 100, 100),
+            Self::Fat => (90, 0.499885, ROLL_STAMINA_COST, 40, 34),
+            _ => (100, 0.5, ROLL_STAMINA_COST, 100, 100),
         };
         Some(BackstepSpec {
-            clip,
             frames,
             distance,
             cost,
@@ -715,6 +712,12 @@ pub struct LocomotionInput {
 /// Deterministic 60 Hz player capsule controller integrated with [`CharacterStateMachine`].
 #[derive(Debug, Clone)]
 pub struct PlayerCharacterController {
+    pub death_ticks: Option<u32>,
+    pub action_graph: Option<crate::morpheme_runtime::MorphemeRuntime>,
+    pub action_clips: std::sync::Arc<std::collections::HashMap<i32, String>>,
+    pub action_binding: Option<crate::morpheme_runtime::PlayerActionBinding>,
+    pub dodge_load: crate::stats::EquipLoadState,
+    pub locked_on: bool,
     /// Center position of the physics capsule in `FLVER` world space.
     pub position: Vec3,
     /// Smoothed model heading in radians, independent of travel direction.
@@ -778,6 +781,12 @@ impl PlayerCharacterController {
         Self {
             tuning: LocomotionTuning::default(),
             attack_instance_id: 0,
+            death_ticks: None,
+            action_graph: None,
+            action_clips: Default::default(),
+            action_binding: None,
+            dodge_load: equip_load,
+            locked_on: false,
             timelines: Default::default(),
             unmapped_attack: None,
             shield_clip: -1,
@@ -910,8 +919,126 @@ impl PlayerCharacterController {
         });
     }
 
+    fn dodge_binding(
+        &self,
+        step: bool,
+        direction_deg: f32,
+    ) -> Option<crate::morpheme_runtime::PlayerActionBinding> {
+        use crate::morpheme_runtime::*;
+        #[cfg(test)]
+        if self.action_graph.is_none() {
+            return Some(PlayerActionBinding {
+                selection: Selection {
+                    clip: if step { 81002 } else { 81001 },
+                    seconds: 1.,
+                    looping: false,
+                    path: vec![],
+                },
+                mirrored: false,
+                distance: None,
+                transition_seconds: 0.,
+            });
+        }
+        let graph = self.action_graph.as_ref()?;
+        let b = graph.resolve_dodge(DodgeRequest {
+            step,
+            direction_deg,
+            tier: self.equip_load.roll_tier,
+            locked: self.locked_on,
+        })?;
+        self.validate_binding(b)
+    }
+    fn validate_binding(
+        &self,
+        b: crate::morpheme_runtime::PlayerActionBinding,
+    ) -> Option<crate::morpheme_runtime::PlayerActionBinding> {
+        let graph = self.action_graph.as_ref()?;
+        let id = i32::try_from(b.selection.clip).ok()?;
+        let key = self.action_clips.get(&id)?;
+        let track = self.timelines.get(&id)?;
+        if !track.duration.is_finite()
+            || track.duration <= 0.
+            || !graph
+                .network
+                .clips
+                .get(&b.selection.clip)?
+                .strip_suffix(".nsa")?
+                .eq_ignore_ascii_case(key)
+        {
+            return None;
+        }
+        Some(b)
+    }
+    /// A missing route still enters the dead state and starts the recovery clock.
+    pub fn enter_death(
+        &mut self,
+        request: crate::morpheme_runtime::DeathRequest,
+        items: &mut crate::item_use::ItemUseController,
+        effects: &mut crate::sp_effect_runtime::SpEffectRuntime,
+    ) -> bool {
+        if self.death_ticks.is_some() {
+            return false;
+        }
+        self.death_ticks = Some(0);
+        self.reset_buttons();
+        self.locked_on = false;
+        self.buffered_parry = None;
+        self.state_machine = CharacterStateMachine::for_playback(ActionState::Dead);
+        self.playback_state = ActionState::Dead;
+        items.cancel();
+        effects.clear_temporary();
+        self.action_binding = self
+            .action_graph
+            .as_ref()
+            .and_then(|g| g.resolve_death(request))
+            .and_then(|b| self.validate_binding(b));
+        true
+    }
+    pub fn respawn_due(&self) -> bool {
+        self.death_ticks.is_some_and(|t| t >= 150)
+    }
+    pub fn advance_death(&mut self) {
+        if let Some(t) = &mut self.death_ticks {
+            *t = t.saturating_add(1)
+        }
+    }
+    pub fn respawn_at(&self, spawn: Vec3) -> Self {
+        let mut fresh = Self::new(spawn, self.max_stamina, self.equip_load);
+        fresh.clip_frames = self.clip_frames;
+        fresh.action_graph = self.action_graph.clone();
+        if let Some(g) = &mut fresh.action_graph {
+            g.reset_player_playback()
+        }
+        fresh.action_clips = self.action_clips.clone();
+        fresh.timelines = self.timelines.clone();
+        fresh
+    }
+
+    fn commit_dodge(
+        &mut self,
+        next: ActionState,
+        cost: f32,
+        binding: crate::morpheme_runtime::PlayerActionBinding,
+    ) -> Result<(), StateTransitionError> {
+        if self.exhausted || self.stamina <= 0. {
+            return Err(StateTransitionError::InsufficientStamina);
+        }
+        self.state_machine.transition(next)?;
+        self.action_binding = Some(binding);
+        self.dodge_load = self.equip_load;
+        self.spend_stamina(cost)
+    }
     /// Requests a roll honoring equip-load [`RollTier`], stamina, and cancel windows.
     pub fn try_roll(&mut self, world_dir: Vec3) -> Result<(), StateTransitionError> {
+        let angle = if world_dir.length_squared() > 1e-4 {
+            let a = world_dir.x.atan2(world_dir.z) - self.facing_yaw;
+            a.sin().atan2(a.cos()).to_degrees()
+        } else {
+            0.
+        };
+        let binding = self
+            .dodge_binding(false, angle)
+            .ok_or(StateTransitionError::ActionLocked)?;
         let (total_frames, cancel_frame) = match self.equip_load.roll_tier {
             RollTier::Fast => (
                 self.clip_frames.fast_roll.unwrap_or(FAST_ROLL_TOTAL_FRAMES),
@@ -922,6 +1049,11 @@ impl PlayerCharacterController {
                 FAT_ROLL_CANCEL_FRAME,
             ),
             RollTier::Overburdened | RollTier::Encumbered => (90, 90),
+        };
+        let total_frames = if self.action_graph.is_some() {
+            (binding.selection.seconds * 60.).round().max(1.) as u32
+        } else {
+            total_frames
         };
         let next = ActionState::Roll {
             frame: 0,
@@ -935,8 +1067,7 @@ impl PlayerCharacterController {
         if !self.state_machine.can_enter(next) {
             return Err(StateTransitionError::ActionLocked);
         }
-        self.spend_stamina(ROLL_STAMINA_COST)?;
-        self.state_machine.transition(next)?;
+        self.commit_dodge(next, ROLL_STAMINA_COST, binding)?;
         // No Move event on these tracks. Only a matching command can hand off early.
         self.state_machine.set_windows(CancelFrames {
             combo: if self.equip_load.roll_tier.overloaded() {
@@ -949,7 +1080,9 @@ impl PlayerCharacterController {
             dodge: cancel_frame,
             movement: total_frames,
         });
-        self.bind_controls();
+        if !self.dodge_load.roll_tier.overloaded() {
+            self.bind_controls();
+        }
         self.action_direction = if world_dir.length_squared() > 1e-4 {
             world_dir.normalize()
         } else {
@@ -967,6 +1100,9 @@ impl PlayerCharacterController {
             .roll_tier
             .backstep()
             .ok_or(StateTransitionError::EquipLoadBlocked)?;
+        let binding = self
+            .dodge_binding(true, 180.)
+            .ok_or(StateTransitionError::ActionLocked)?;
         let next = ActionState::Backstep {
             frame: 0,
             startup_frames: BACKSTEP_STARTUP_FRAMES_60FPS,
@@ -975,7 +1111,9 @@ impl PlayerCharacterController {
             } else {
                 self.backstep_iframes_60fps
             },
-            total_frames: if self.equip_load.roll_tier.overloaded() {
+            total_frames: if self.action_graph.is_some() {
+                (binding.selection.seconds * 60.).round().max(1.) as u32
+            } else if self.equip_load.roll_tier.overloaded() {
                 spec.frames
             } else if self.equip_load.roll_tier == RollTier::Fast {
                 self.clip_frames.backstep.unwrap_or(spec.frames)
@@ -986,14 +1124,15 @@ impl PlayerCharacterController {
         if !self.state_machine.can_enter(next) {
             return Err(StateTransitionError::ActionLocked);
         }
-        self.spend_stamina(spec.cost)?;
-        self.state_machine.transition(next)?;
+        self.commit_dodge(next, spec.cost, binding)?;
         self.state_machine.set_windows(CancelFrames {
             combo: spec.attack,
             dodge: spec.dodge,
             movement: spec.frames,
         });
-        self.bind_controls();
+        if !self.dodge_load.roll_tier.overloaded() {
+            self.bind_controls();
+        }
         let (sy, cy) = self.facing_yaw.sin_cos();
         self.action_direction = Vec3::new(-sy, 0.0, -cy);
         Ok(())
@@ -1099,7 +1238,7 @@ impl PlayerCharacterController {
             && heavy
             && let ActionState::Roll { frame, .. } = self.state_machine.state()
             && frame
-                < if self.equip_load.roll_tier == RollTier::Fast {
+                < if self.dodge_load.roll_tier == RollTier::Fast {
                     54
                 } else {
                     68
@@ -1245,6 +1384,10 @@ impl PlayerCharacterController {
         input: &LocomotionInput,
         sample: impl FnOnce(&Self) -> Option<Vec3>,
     ) {
+        if self.death_ticks.is_some() {
+            return;
+        }
+        self.locked_on = input.strafe;
         let tune = self.tuning;
         let landing_ticks = tune
             .landing_recovery_frames
@@ -1453,13 +1596,13 @@ impl PlayerCharacterController {
                     let active_frames = ((total_frames as f32) * (64.0 / 92.0)).round().max(1.0);
                     if (frame as f32) < active_frames {
                         let u = (frame as f32) / active_frames;
-                        let base_dist = if self.equip_load.roll_tier.overloaded() {
+                        let base_dist = if self.dodge_load.roll_tier.overloaded() {
                             0.503
-                        } else if self.equip_load.roll_tier == RollTier::Fat {
+                        } else if self.dodge_load.roll_tier == RollTier::Fat {
                             tune.fat_roll_distance
                         } else {
                             tune.fast_roll_distance
-                                * self.equip_load.roll_distance_multiplier.max(0.4)
+                                * self.dodge_load.roll_distance_multiplier.max(0.4)
                         };
                         let active_dur = active_frames * FIXED_DT_60HZ;
                         let speed = (base_dist / active_dur) * 1.5 * (1.0 - u * u);
@@ -1488,7 +1631,7 @@ impl PlayerCharacterController {
                 ..
             } => {
                 self.gait = LocomotionGait::Backstep;
-                let spec = self.equip_load.roll_tier.backstep();
+                let spec = self.dodge_load.roll_tier.backstep();
                 let travel = total_frames.clamp(1, 24);
                 let distance = spec.map_or(0., |s| s.distance);
                 if frame < travel {
@@ -1571,7 +1714,7 @@ impl PlayerCharacterController {
                 } => false,
                 ActionState::Roll { frame, .. } => {
                     frame
-                        >= if self.equip_load.roll_tier == RollTier::Fast {
+                        >= if self.dodge_load.roll_tier == RollTier::Fast {
                             FAST_ROLL_CANCEL_FRAME
                         } else {
                             FAT_ROLL_CANCEL_FRAME
@@ -1673,6 +1816,12 @@ impl PlayerCharacterController {
             self.jump_phase = phase;
         }
         self.playback_state = self.state_machine.state();
+        if !matches!(
+            self.playback_state,
+            ActionState::Roll { .. } | ActionState::Backstep { .. }
+        ) {
+            self.action_binding = None;
+        }
         self.state_machine.tick_frame();
     }
 }
@@ -2112,16 +2261,11 @@ mod tests {
 
     #[test]
     fn retail_commitment_and_load_tiers() {
-        for (weight, clip) in [
-            (33.24, Some(767)),
-            (33.25, Some(766)),
-            (47.5, Some(766)),
-            (47.51, Some(764)),
-        ] {
+        for (weight, frames) in [(33.24, 70), (33.25, 90), (47.5, 90), (47.51, 100)] {
             let (world, mut p) = grounded_player();
             p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
             let spec = p.equip_load.roll_tier.backstep();
-            assert_eq!(spec.map(|s| s.clip), clip);
+            assert_eq!(spec.map(|s| s.frames), Some(frames));
             let spec = spec.unwrap();
             p.try_backstep().unwrap();
             for frame in 0..=spec.attack {
@@ -2139,7 +2283,7 @@ mod tests {
             }
             assert_eq!(
                 p.attack_kind,
-                if spec.clip == 764 {
+                if p.equip_load.roll_tier.overloaded() {
                     AttackKind::Light(0)
                 } else {
                     AttackKind::BackstepAttack
@@ -3025,7 +3169,7 @@ mod tests {
     fn timeact_handoff_and_fallback() {
         use crate::timeact::*;
         let (world, player) = flat_jump_world();
-        let clip = player.equip_load.roll_tier.clip_id().unwrap();
+        let clip = 81001;
         for live in [false, true] {
             let mut p = player.clone();
             if live {
@@ -3074,10 +3218,10 @@ mod tests {
 
     #[test]
     fn buffered_dodges_chain_on_first_recovery_tick() {
-        for (weight, clip, cancel, total) in [(33.24, 593, 48, 92), (33.25, 592, 60, 108)] {
+        for (weight, cancel, total) in [(33.24, 48, 92), (33.25, 60, 108)] {
             let (world, mut player) = flat_jump_world();
             player.equip_load = compute_equip_load_state(6, weight, &[], 0.);
-            assert_eq!(player.equip_load.roll_tier.clip_id(), Some(clip));
+
             player.try_roll(Vec3::Z).unwrap();
             for frame in 0..=cancel {
                 player.step_frame(
@@ -3159,7 +3303,7 @@ mod tests {
             assert_eq!(load(weight).roll_tier, RollTier::Fat);
         }
         p.equip_load = load(47.51);
-        assert_eq!(p.equip_load.roll_tier.clip_id(), Some(590));
+        assert_eq!(p.equip_load.roll_tier, RollTier::Overburdened);
         p.step_frame(
             &world,
             &LocomotionInput {

@@ -1,7 +1,7 @@
 use super::*;
 use ds2_formats::morpheme::LocalPose;
 
-fn segment(k: &[f32], count: usize, mut x: f32) -> Option<(usize, usize, f32)> {
+pub(super) fn segment(k: &[f32], count: usize, mut x: f32) -> Option<(usize, usize, f32)> {
     if count < 2 || !x.is_finite() || !(count..=count + 1).contains(&k.len()) {
         return None;
     }

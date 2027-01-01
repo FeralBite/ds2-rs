@@ -17,9 +17,8 @@ use tracing::{debug, info};
 
 pub use camera::{CameraInputState, CameraMode, FreeCamera, ThirdPersonCamera};
 pub use map_loader::{
-    CLIP_ID_BACKSTEP, CLIP_ID_FAST_ROLL, CLIP_ID_FAT_ROLL, CLIP_ID_IDLE, CLIP_ID_JOG,
-    CLIP_ID_SPRINT, CLIP_ID_WALK, LoadedMapModel, LoadedMapScene, LoadedPlayerAssets,
-    ResolvedPlayerClips, load_map_scene, load_player_assets, mount_vfs_with_mods,
+    LoadedMapModel, LoadedMapScene, LoadedPlayerAssets, ResolvedPlayerClips, load_map_scene,
+    load_player_assets, mount_vfs_with_mods,
 };
 pub use viewer::{run_windowed_viewer, run_windowed_viewer_with_options};
 
