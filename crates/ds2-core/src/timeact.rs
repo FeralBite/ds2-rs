@@ -302,8 +302,9 @@ impl crate::PlayerCharacterController {
         use crate::ActionState::*;
         match state {
             Attack { .. } => self.attack_step.clip,
-            Roll { .. } => self.equip_load.roll_tier.clip_id(),
-            Backstep { .. } => Some(self.equip_load.roll_tier.backstep()?.clip),
+            Roll { .. } | Backstep { .. } => {
+                i32::try_from(self.action_binding.as_ref()?.selection.clip).ok()
+            }
             Parry { weapon_clip, .. } => Some(weapon_clip.unwrap_or(self.shield_clip)),
             StanceSwitch { clip, .. } => Some(clip),
             _ => None,
@@ -347,9 +348,7 @@ impl crate::PlayerCharacterController {
         let mut snapshot = crate::CharacterStateMachine::for_playback(state);
         if let Some(s) = self.timeact_sample(state) {
             match state {
-                Roll { frame, iframes, .. } | Backstep { frame, iframes, .. }
-                    if !s.timeline.iframes.is_empty() =>
-                {
+                Roll { frame, iframes, .. } | Backstep { frame, iframes, .. } => {
                     // Agility caps the duration from the opening of each authored window.
                     snapshot.sampled_invulnerable = Some(s.timeline.iframes.iter().any(|w| {
                         w.contains(s.now) && frame < tick(w.start).saturating_add(iframes)

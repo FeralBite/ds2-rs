@@ -809,7 +809,7 @@ impl LoadedPlayerAssets {
         {
             ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply(r, l);
             // Find speed axes by topology. The strafe axis nests two
-            // speed banks over a circular direction axis (CP 5).
+            // speed banks over a circular direction axis.
             use ds2_formats::morpheme_network::Kind;
             let nodes = &r.network.nodes;
             for n in nodes.iter().filter(|n| {
@@ -1128,7 +1128,8 @@ fn retail_kit() {
     let mut a = load_player_assets(&vfs).unwrap();
     a.equip_retail_combat_fixture(&vfs);
     for (kind, _, prefix, id) in DAGGER_CLIPS {
-        let key = resolve_role(&a.clips, prefix, id, true).unwrap();
+        let key = &a.clips_by_id[&id];
+        assert!(key.starts_with(prefix));
         assert_eq!(a.clips[key].clip_id, Some(id), "{kind:?}");
     }
     let kit = &a.kit;

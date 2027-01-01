@@ -1,4 +1,6 @@
 //! Morpheme graph selection, pose evaluation and action playback.
+mod player_actions;
+pub use player_actions::*;
 mod dispatch;
 pub use dispatch::*;
 mod layers;
@@ -42,6 +44,7 @@ pub struct Playback {
 #[derive(Clone, Debug)]
 pub struct MorphemeRuntime {
     pub network: Arc<MorphemeNetwork>,
+    destinations: Arc<BTreeMap<u16, BTreeMap<u16, u16>>>,
     controls: BTreeMap<u16, Value>,
     messages: BTreeSet<u32>,
     states: BTreeMap<u16, u16>,
@@ -106,6 +109,7 @@ impl MorphemeRuntime {
             .collect();
         Self {
             attack_entry: None,
+            destinations: Default::default(),
             startup_root: None,
             talk: None,
             pins: Arc::new(pins),

@@ -152,22 +152,6 @@ pub enum GearChange {
     Toggle { hold: bool },
 }
 
-/// Forward, back, left and right SideWalk / SideWalkJog clips.
-pub fn strafe_clip(stick: glam::Vec2) -> i32 {
-    let index = if stick.x.abs() > stick.y.abs() {
-        if stick.x > 0. { 3 } else { 2 }
-    } else if stick.y > 0. {
-        0
-    } else {
-        1
-    };
-    if crate::apply_sotfs_analog_deadzone(stick).length() >= 0.5 {
-        [55, 58, 57, 54][index]
-    } else {
-        [70, 72, 71, 69][index]
-    }
-}
-
 impl PlayerLoadout {
     pub fn new(attrs: Attributes, unarmed: EquippedWeapon) -> Self {
         Self {

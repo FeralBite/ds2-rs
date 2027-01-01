@@ -482,7 +482,7 @@ pub(super) fn log_load(p: &PlayerCharacterController, guard: bool) {
         l.equipped_weight,
         l.max_equip_load,
         l.load_percent,
-        l.roll_tier.clip_id(),
+        p.action_clip(p.playback_state),
         p.recovery_rate(guard),
         p.stamina_delay_frames,
         p.stamina,
@@ -540,7 +540,7 @@ impl Encounter {
         });
         player.left_moveset = assets.left_moveset();
         player.dual_moveset = (stance == WeaponStance::Powerstance).then(|| assets.moveset(stance));
-        player.timelines = assets.timelines.clone();
+        assets.bind_player_actions(player);
         player.parry_spec = None;
         player.parry_clock = None;
         if let Some(id) = assets.graph_parry {

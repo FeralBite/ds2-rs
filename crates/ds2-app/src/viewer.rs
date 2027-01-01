@@ -73,25 +73,14 @@ fn unmapped(role: &str, clip: Option<i32>) {
 /// Pose and trajectory share one clock. Cancel windows never rescale authored time.
 fn action_sample<'a>(
     clips: &'a crate::map_loader::ResolvedPlayerClips,
-    player: &PlayerCharacterController,
+    player: &'a PlayerCharacterController,
     state: ActionState,
 ) -> Option<(&'a str, f32, f32)> {
     let tick = FIXED_DT_60HZ;
     let name = match state {
-        ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fat => {
-            clips.fat_roll.as_ref()
+        ActionState::Roll { .. } | ActionState::Backstep { .. } => {
+            player.action_clips.get(&player.action_clip(state)?)
         }
-        ActionState::Roll { .. } if player.equip_load.roll_tier == RollTier::Fast => {
-            clips.fast_roll.as_ref()
-        }
-        ActionState::Roll { .. } => clips.failed_roll.as_ref(),
-        ActionState::Backstep { .. } if player.equip_load.roll_tier.overloaded() => {
-            clips.failed_backstep.as_ref()
-        }
-        ActionState::Backstep { .. } if player.equip_load.roll_tier == RollTier::Fat => {
-            clips.fat_backstep.as_ref()
-        }
-        ActionState::Backstep { .. } => clips.backstep.as_ref(),
         ActionState::Attack { .. } if player.left_attack => clips.left.get(&player.attack_kind),
         ActionState::Attack { .. } if player.dual_attack => clips.dual.get(&player.attack_kind),
         ActionState::Attack { .. } => clips.attacks.get(&player.attack_kind),
@@ -108,17 +97,25 @@ fn action_sample<'a>(
     Some((name, time(frame), time(frame + 1)))
 }
 
-/// Verified SideWalk and SideWalkJog clips in forward, back, left, right order.
-fn battle_clip(locked: bool, gait: LocomotionGait, stick: Vec2) -> Option<i32> {
+fn battle_clip(
+    assets: &LoadedPlayerAssets,
+    locked: bool,
+    gait: LocomotionGait,
+    stick: Vec2,
+) -> Option<i32> {
     if !locked {
         return None;
     }
-    match gait {
-        LocomotionGait::Idle => return Some(73),
-        LocomotionGait::Strafe => {}
+    let r = &assets.graph;
+    let selection = match gait {
+        LocomotionGait::Idle => r.movement(r.locomotion_root("battle")?, 0., 0.)?,
+        LocomotionGait::Strafe => assets.battle_selection(
+            ds2_core::apply_sotfs_analog_deadzone(stick).length() >= 0.5,
+            stick.x.atan2(stick.y).to_degrees(),
+        )?,
         _ => return None,
-    }
-    Some(ds2_core::equipment::strafe_clip(stick))
+    };
+    i32::try_from(selection.clip).ok()
 }
 
 fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController) -> Option<Vec3> {
@@ -126,14 +123,19 @@ fn action_motion(assets: &LoadedPlayerAssets, player: &PlayerCharacterController
     let (key, start, end) = action_sample(&assets.resolved_clips, player, state)?;
     let clip = assets.clips.get(key)?;
     let scale = if matches!(state, ActionState::Roll { .. })
-        && player.equip_load.roll_tier == RollTier::Fast
+        && player.dodge_load.roll_tier == RollTier::Fast
     {
-        player.equip_load.roll_distance_multiplier.max(0.4)
+        player.dodge_load.roll_distance_multiplier.max(0.4)
     } else {
         1.
     };
     let mut delta = trajectory_delta(clip, start, end)?;
-    if player.left_attack && matches!(state, ActionState::Attack { .. }) {
+    if (player.left_attack && matches!(state, ActionState::Attack { .. }))
+        || (matches!(
+            state,
+            ActionState::Roll { .. } | ActionState::Backstep { .. }
+        ) && player.action_binding.as_ref().is_some_and(|b| b.mirrored))
+    {
         delta.x = -delta.x;
     }
     Some(delta * scale)
@@ -1129,18 +1131,21 @@ impl ViewerApp<'_> {
                     }
                     _ => {
                         let loop_clip = {
-                            battle_clip(self.encounter.locked().is_some(), self.player.gait, stick)
-                                .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
-                                .or(match self.player.gait {
-                                    LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
-                                    LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
-                                    LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
-                                    LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
-                                    LocomotionGait::Sprint => {
-                                        assets.resolved_clips.sprint.as_deref()
-                                    }
-                                    _ => assets.resolved_clips.idle.as_deref(),
-                                })
+                            battle_clip(
+                                assets,
+                                self.encounter.locked().is_some(),
+                                self.player.gait,
+                                stick,
+                            )
+                            .and_then(|id| assets.clips_by_id.get(&id).map(String::as_str))
+                            .or(match self.player.gait {
+                                LocomotionGait::Idle => assets.resolved_clips.idle.as_deref(),
+                                LocomotionGait::Strafe => assets.resolved_clips.walk.as_deref(),
+                                LocomotionGait::Walk => assets.resolved_clips.walk.as_deref(),
+                                LocomotionGait::Jog => assets.resolved_clips.jog.as_deref(),
+                                LocomotionGait::Sprint => assets.resolved_clips.sprint.as_deref(),
+                                _ => assets.resolved_clips.idle.as_deref(),
+                            })
                         };
                         if self.active_loop_clip.as_deref() != loop_clip {
                             self.active_loop_clip = loop_clip.map(str::to_owned);
@@ -1201,7 +1206,16 @@ impl ViewerApp<'_> {
                     if !looping {
                         self.gait_phase = 0.;
                     }
-                    {
+                    if matches!(
+                        state,
+                        ActionState::Roll { .. } | ActionState::Backstep { .. }
+                    ) {
+                        let Some(b) = &self.player.action_binding else {
+                            return;
+                        };
+                        transition = Some(b.transition_seconds);
+                        assets.pose_summary = Some((*b.selection.path.last().unwrap(), 1, id));
+                    } else {
                         let r = &mut assets.graph;
                         if live.is_none() {
                             if let std::collections::hash_map::Entry::Vacant(e) =
@@ -1230,16 +1244,24 @@ impl ViewerApp<'_> {
                     }
                     target = assets.sample_pose(clip_name, sample_time_sec, looping);
                 }
-                if (matches!(state, ActionState::GuardRecoil { .. })
-                    && assets
-                        .guard_route
-                        .as_ref()
-                        .and_then(|g| g.recoil.as_ref())
-                        .is_some_and(|s| {
-                            s.path
-                                .iter()
-                                .any(|&i| assets.graph.network.nodes[i as usize].type_id == 135)
-                        }))
+                if (matches!(
+                    state,
+                    ActionState::Roll { .. } | ActionState::Backstep { .. }
+                ) && self
+                    .player
+                    .action_binding
+                    .as_ref()
+                    .is_some_and(|b| b.mirrored))
+                    || (matches!(state, ActionState::GuardRecoil { .. })
+                        && assets
+                            .guard_route
+                            .as_ref()
+                            .and_then(|g| g.recoil.as_ref())
+                            .is_some_and(|s| {
+                                s.path
+                                    .iter()
+                                    .any(|&i| assets.graph.network.nodes[i as usize].type_id == 135)
+                            }))
                     || (matches!(state, ActionState::Parry { .. })
                         && self.player.parry_left
                         && !assets.kit.loadout.two_handed())
@@ -1722,21 +1744,19 @@ impl ViewerApp<'_> {
             self.player.playback_state,
             ActionState::Roll { frame: 0, .. }
         ) {
-            if self.player.equip_load.roll_tier.overloaded() {
-                println!("[Overloaded Roll] clip=590 frames=90");
-            }
             encounter::log_load(&self.player, false);
         }
-        if let ActionState::Backstep { frame: 0, .. } = self.player.playback_state {
-            let tier = self.player.equip_load.roll_tier;
-            if let Some(spec) = tier.backstep() {
-                println!(
-                    "[Backstep] tier={tier:?} overloaded={} clip={} frames={}",
-                    tier.overloaded(),
-                    spec.clip,
-                    spec.frames
-                );
-            }
+        if let ActionState::Backstep {
+            frame: 0,
+            total_frames,
+            ..
+        } = self.player.playback_state
+        {
+            println!(
+                "[Backstep] tier={:?} clip={:?} frames={total_frames}",
+                self.player.dodge_load.roll_tier,
+                self.player.action_clip(self.player.playback_state)
+            );
         }
         let delta = (self.player.position - before_motion).with_y(0.);
         let local = glam::Quat::from_rotation_y(-self.player.facing_yaw) * delta;
@@ -2494,45 +2514,33 @@ fn dagger_combos_use_distinct_roles_and_sample_authored_seconds() {
 }
 
 #[test]
-fn lock_selects_battle_stance_and_direction() {
-    use LocomotionGait::*;
-    assert_eq!(battle_clip(false, Idle, Vec2::ZERO), None);
-    assert_eq!(battle_clip(true, Idle, Vec2::ZERO), Some(73));
-    assert_eq!(battle_clip(true, Sprint, Vec2::Y), None);
-    for (stick, walk, jog) in [
-        (Vec2::Y, 70, 55),
-        (-Vec2::Y, 72, 58),
-        (-Vec2::X, 71, 57),
-        (Vec2::X, 69, 54),
-    ] {
-        assert_eq!(battle_clip(true, Strafe, stick * 0.4), Some(walk));
-        assert_eq!(battle_clip(true, Strafe, stick), Some(jog));
-    }
-}
-
-#[test]
-fn roll_sampling_switches_both_ways_and_plays_overload() {
-    let clips = crate::map_loader::ResolvedPlayerClips {
-        fast_roll: Some("long".into()),
-        fat_roll: Some("short_tired".into()),
-        failed_roll: Some("failed".into()),
-        ..Default::default()
-    };
+fn roll_sampling_keeps_committed_clip() {
+    use ds2_core::morpheme_runtime::*;
     let mut p =
         PlayerCharacterController::new(Vec3::ZERO, 100., compute_equip_load_state(6, 0., &[], 0.));
-    let roll = ActionState::Roll {
-        frame: 3,
-        total_frames: 92,
-        iframes: 20,
-    };
-    for (weight, expected) in [
-        (33.24, Some("long")),
-        (33.25, Some("short_tired")),
-        (48., Some("failed")),
-        (20., Some("long")),
-    ] {
+    p.action_binding = Some(PlayerActionBinding {
+        selection: Selection {
+            clip: 81007,
+            path: vec![],
+            seconds: 2.,
+            looping: false,
+        },
+        mirrored: false,
+        transition_seconds: 0.,
+        distance: None,
+    });
+    p.action_clips = std::sync::Arc::new([(81007, "custom".into())].into());
+    for weight in [20., 34., 50.] {
         p.equip_load = compute_equip_load_state(6, weight, &[], 0.);
-        assert_eq!(action_sample(&clips, &p, roll).map(|v| v.0), expected);
+        let roll = ActionState::Roll {
+            frame: 3,
+            total_frames: 120,
+            iframes: 20,
+        };
+        assert_eq!(
+            action_sample(&Default::default(), &p, roll).unwrap().0,
+            "custom"
+        );
     }
 }
 
