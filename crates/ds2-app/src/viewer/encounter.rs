@@ -393,7 +393,7 @@ pub(super) struct Encounter {
     pub guard_item: Option<Mat4>,
     pub guard_riposte: bool,
     paired: Option<usize>,
-    pub death_ticks: u32,
+    pub death_direction: f32,
     pub enemies: Vec<Enemy>,
     pub lock: LockOn,
     hits: [SwingHits; 2],
@@ -421,7 +421,7 @@ impl Default for Encounter {
             guard_item: None,
             guard_riposte: false,
             paired: None,
-            death_ticks: 0,
+            death_direction: 0.,
             enemies: vec![],
             lock: Default::default(),
             hits: Default::default(),
@@ -647,7 +647,7 @@ impl Encounter {
         self.riposte_requested = false;
         self.guard_item = None;
         self.guard_riposte = false;
-        self.death_ticks = 0;
+        self.death_direction = 0.;
         self.lock = Default::default();
         self.hits = Default::default();
         self.active = None;
@@ -1000,6 +1000,11 @@ impl Encounter {
                         player.state_machine = self.player.fsm;
                         info!(?result, stamina = player.stamina, "shield contact");
                     }
+                }
+                if self.player.hp == 0 {
+                    let direction =
+                        Quat::from_rotation_y(-player.facing_yaw) * horizontal(e.foot - foot);
+                    self.death_direction = direction.x.atan2(direction.z).to_degrees();
                 }
                 e.last_hit = Some(e.ai.swing);
                 self.hitstop = 3;
@@ -1485,7 +1490,7 @@ fn roll_window_stagger_and_death_reset() {
         app.tick(Vec2::Y);
         assert_eq!(app.player.position, Vec3::ZERO);
     }
-    assert_eq!(app.encounter.death_ticks, 150);
+    assert_eq!(app.player.death_ticks, Some(150));
     app.tick(Vec2::Y);
     assert_eq!(app.encounter.player, player_fighter());
     assert_eq!(app.player.position, MAJULA_PLAYER_SPAWN);
@@ -2144,4 +2149,44 @@ fn level_up_refresh_preserves_deficits_and_updates_combat() {
     assert!(enc.player.defense.max_poise > old.4);
     assert!(enc.player.defense.physical_def > old.5);
     assert!(enc.packets[0].physical > old.6);
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation credentials"]
+fn retail_viewer_death_recovers_after_hitstop() {
+    let v = VirtualFileSystem::from_env(None).unwrap();
+    let assets = crate::load_player_assets(&v).unwrap();
+    let expected = assets.kit.loadout.defense_and_load().1;
+    let scene = LoadedMapScene {
+        player_assets: Some(assets),
+        ..Default::default()
+    };
+    let mut app = ViewerApp::with_gamepad(scene, false, None);
+    let hp = app.encounter.max_hp;
+    let stamina = app.player.max_stamina;
+    app.encounter.player.hp = 0;
+    app.player.stamina = 0.;
+    app.encounter.hitstop = 3;
+    app.encounter.lock.0 = Some(1);
+    app.use_requested = true;
+    app.passive_hp = 0.5;
+    let start = app.player.position;
+    for tick in 0..153u32 {
+        app.queued.attack_pressed = true;
+        app.tick(Vec2::X);
+        assert_eq!(app.player.position, start);
+        assert_eq!(app.encounter.player.hp, 0);
+        assert_eq!(app.player.death_ticks, Some((tick + 1).saturating_sub(3)));
+        assert_eq!(app.player.action_clip(ActionState::Dead), Some(705));
+        assert!(!app.use_requested && !app.queued.attack_pressed && app.encounter.lock.0.is_none());
+        assert_eq!(app.passive_hp, 0.);
+    }
+    app.tick(Vec2::ZERO);
+    assert_eq!(app.encounter.player.hp, hp);
+    assert_eq!(app.player.stamina, stamina);
+    assert_eq!(app.player.equip_load, expected);
+    assert_eq!(app.player.playback_state, ActionState::Idle);
+    assert!(app.player.death_ticks.is_none() && app.player.action_binding.is_none());
+    let a = app.scene.player_assets.as_ref().unwrap();
+    assert_eq!(a.graph.playback.as_ref().unwrap().selection.clip, 5);
 }

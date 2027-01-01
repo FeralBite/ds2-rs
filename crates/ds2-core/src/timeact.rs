@@ -302,7 +302,7 @@ impl crate::PlayerCharacterController {
         use crate::ActionState::*;
         match state {
             Attack { .. } => self.attack_step.clip,
-            Roll { .. } | Backstep { .. } => {
+            Roll { .. } | Backstep { .. } | Dead => {
                 i32::try_from(self.action_binding.as_ref()?.selection.clip).ok()
             }
             Parry { weapon_clip, .. } => Some(weapon_clip.unwrap_or(self.shield_clip)),
@@ -332,7 +332,11 @@ impl crate::PlayerCharacterController {
             }
             _ => f as f32 / 60.,
         };
-        let f = state.current_frame();
+        let f = if state == Dead {
+            self.death_ticks?
+        } else {
+            state.current_frame()
+        };
         let mut sample =
             TimeActRunner(a).sample(if f == 0 { -1. } else { seconds(f - 1) }, seconds(f));
         sample.speed = match state {

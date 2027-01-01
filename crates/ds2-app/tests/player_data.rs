@@ -978,6 +978,9 @@ fn retail_roll_timing_and_stamina() {
 
 use ds2_formats::morpheme_network::*;
 fn fixture(step: bool, shift: u16, broken: bool) -> PlayerCharacterController {
+    action_fixture(step, shift, broken, false)
+}
+fn action_fixture(step: bool, shift: u16, broken: bool, death: bool) -> PlayerCharacterController {
     let base = usize::from(shift);
     let node = |id, kind| NodeDef {
         id,
@@ -1108,6 +1111,29 @@ fn fixture(step: bool, shift: u16, broken: bool) -> PlayerCharacterController {
         nodes[base + 16].kind = Kind::Opaque(vec![]);
         nodes[base + 16].type_id = 135;
         nodes[base + 16].children.push(shift + 17)
+    }
+    if death {
+        let category = shift - 1;
+        for (id, name, value) in [
+            (category, "DieCategory", Value::Int(-1)),
+            (shift + 8, "DieHitCategory", Value::Float(8.75)),
+            (shift + 9, "DieDirection", Value::Float(0.)),
+        ] {
+            nodes[id as usize].name = format!("ControlParameters|{name}");
+            nodes[id as usize].kind = Kind::Control(value);
+        }
+        nodes[base + 5].name = "SM_Die|ordinary".into();
+        let Kind::Machine(m) = &mut nodes[base].kind else {
+            unreachable!()
+        };
+        m.global.exits.truncate(1);
+        m.states[1].requires.push(m.conditions.len() as u16);
+        m.conditions.push(Condition {
+            type_id: 0,
+            invert: false,
+            test: Test::Control(category, Compare::Eq, Value::Int(85723)),
+        });
+        *messages.get_mut(&(87002 + u32::from(shift))).unwrap() = "Die".into();
     }
     let g = MorphemeNetwork {
         nodes,
@@ -1252,4 +1278,299 @@ fn relocated_strafe_axis_wraps_and_selects_direction() {
     ] {
         assert_eq!(r.movement(18, 1., angle).unwrap().clip, key);
     }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation credentials"]
+fn retail_player_reaction_routes() {
+    use PlayerReaction::*;
+    let a = retail_player();
+    for (role, clip, motion) in [
+        (GuardBreak, 658, 161010),
+        (Stagger, 695, 161210),
+        (BackstabAttempt, 365, 20010280),
+        (Backstab, 459, 21010300),
+        (Riposte, 513, 21010310),
+        (GuardRiposte, 468, 21010320),
+    ] {
+        let mut graph = a.player_graph().clone();
+        let route = graph
+            .reaction(role, motion / 1_000_000)
+            .unwrap_or_else(|| panic!("missing {role:?}"));
+        assert_eq!(route.selection.clip, clip);
+        assert_eq!(a.timelines[&(clip as i32)].id, motion);
+        assert_eq!(
+            graph.play_motion(&route, 0.15).unwrap().selection.clip,
+            clip
+        );
+        assert!(
+            !a.sample_pose(Some(&a.clips_by_id[&(clip as i32)]), 0.15, false)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation credentials"]
+fn retail_death_graph_dispatch() {
+    let a = retail_player();
+    let g = a.player_graph();
+    for (angle, clip) in [(0., 705), (180., 704)] {
+        let b = g
+            .resolve_death(DeathRequest {
+                direction_deg: angle,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(b.selection.clip, clip);
+        let id = clip as i32;
+        let t = &a.timelines[&id];
+        if angle == 0. {
+            assert_eq!(t.id, 170010);
+        }
+        assert!(t.mapped() + t.unknown > 0);
+        let pose = a.sample_pose(Some(&a.clips_by_id[&id]), 0.3, false);
+        assert!(
+            !pose.is_empty()
+                && pose
+                    .iter()
+                    .all(|p| p.translation.is_finite() && p.rotation.is_finite())
+        );
+        assert!(b.selection.path.iter().any(|&id| {
+            let n = &g.network.nodes[id as usize];
+            n.name.ends_with("SM_Die")
+                && n.children.iter().any(|&i| {
+                    matches!(
+                        g.network.nodes[i as usize].kind,
+                        Kind::Leaf { looping: true, .. }
+                    )
+                })
+        }));
+    }
+}
+
+use ds2_core::{
+    item_use::{ItemContext, ItemUseController, StartItemOutcome},
+    sp_effect_runtime::{ApplyOutcome, SpEffectRuntime},
+};
+
+#[test]
+fn custom_death_categories_resolve_through_graph() {
+    let p = action_fixture(false, 19, false, true);
+    let graph = p.action_graph.unwrap();
+    let req = DeathRequest {
+        category: Some(85723),
+        hit_category: Some(8.75),
+        direction_deg: 90.,
+    };
+    assert_eq!(graph.resolve_death(req).unwrap().selection.clip, 88036);
+    assert_eq!(
+        graph
+            .resolve_death(Default::default())
+            .unwrap()
+            .selection
+            .clip,
+        88035
+    );
+    assert!(
+        graph
+            .resolve_death(DeathRequest {
+                category: Some(-77),
+                ..req
+            })
+            .is_none()
+    );
+    assert!(graph.playback.is_none());
+}
+#[test]
+fn death_dispatches_once_and_clears_temporary_effects() {
+    let mut p = action_fixture(false, 19, false, true);
+    let mut items = ItemUseController::default();
+    let mut effects = SpEffectRuntime::default();
+    effects.pending_status_clears.push(3);
+    p.locked_on = true;
+    assert!(p.enter_death(Default::default(), &mut items, &mut effects));
+    assert!(effects.pending_status_clears.is_empty() && !p.locked_on);
+    p.advance_death();
+    assert!(!p.enter_death(
+        DeathRequest {
+            direction_deg: 90.,
+            ..Default::default()
+        },
+        &mut items,
+        &mut effects
+    ));
+    assert_eq!(p.action_clip(ActionState::Dead), Some(88035));
+    assert_eq!(p.death_ticks, Some(1));
+}
+#[test]
+fn respawn_recovers_from_death_graph() {
+    for broken in [false, true] {
+        let mut p = action_fixture(false, 19, broken, true);
+        p.enter_death(
+            Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        assert_eq!(p.action_binding.is_none(), broken);
+        for _ in 0..150 {
+            assert!(!p.respawn_due());
+            assert!(p.try_attack().is_err());
+            p.advance_death();
+        }
+        assert!(p.respawn_due());
+        let fresh = p.respawn_at(Vec3::X);
+        assert_eq!(fresh.position, Vec3::X);
+        assert_eq!(fresh.state_machine.state(), ActionState::Idle);
+        assert!(
+            fresh.action_binding.is_none()
+                && fresh.death_ticks.is_none()
+                && fresh.action_graph.unwrap().playback.is_none()
+        );
+    }
+}
+#[test]
+fn player_runtime_resolves_without_retail_identifiers() {
+    let kit = load(&base()).unwrap();
+    let mut p = fixture(false, 23, false);
+    p.equip_load = kit.loadout.defense_and_load().1;
+    WeaponGraphControlBridge::apply(p.action_graph.as_mut().unwrap(), &kit.loadout);
+    p.try_roll(Vec3::Z).unwrap();
+    let state = p.state_machine.state();
+    let clip = p.action_clip(state).unwrap();
+    assert_eq!(
+        p.bound_sample(state).unwrap().timeline.id,
+        clip as u32 + 80000
+    );
+    assert!(p.action_clips[&clip].starts_with("flower"));
+}
+#[test]
+fn player_animation_selectors_stay_data_driven() {
+    for src in [
+        include_str!("../src/lib.rs"),
+        include_str!("../src/map_loader.rs"),
+        include_str!("../src/map_loader/gear.rs"),
+        include_str!("../src/viewer.rs"),
+        include_str!("../src/viewer/encounter.rs"),
+        include_str!("../../ds2-core/src/stats.rs"),
+        include_str!("../../ds2-core/src/equipment/loadout.rs"),
+        include_str!("../../ds2-core/src/physics.rs"),
+        include_str!("../../ds2-core/src/timeact.rs"),
+        include_str!("../../ds2-core/src/morpheme_runtime/player_actions.rs"),
+    ] {
+        let src = src.split("#[test]").next().unwrap();
+        let src = src.split("#[ignore").next().unwrap();
+        let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        for forbidden in [
+            "CLIP_ID_",
+            "roll_tier.clip_id(",
+            "fnclip_id(self)",
+            "scripted:HashMap",
+            "constUNARMED",
+            "IMPORTED_SET_PARTS",
+            "fnstrafe_clip(",
+            "find_clip_by_id_or_prefixes",
+            "fnresolve_role",
+            "constDAGGER_CLIPS",
+        ] {
+            assert!(!compact.contains(forbidden), "{forbidden}")
+        }
+        for call in [
+            "scripted(",
+            ".motion_route(",
+            ".clips_by_id.get(&",
+            "battle_clip(",
+            ".set_unarmed(",
+        ] {
+            for rest in compact.split(call).skip(1) {
+                assert!(!rest.starts_with(|c: char| c.is_ascii_digit()), "{call}");
+            }
+        }
+        for rest in compact.split("\"a").skip(1) {
+            let bytes = rest.as_bytes();
+            assert!(!matches!(
+                bytes,
+                [
+                    b'0'..=b'9',
+                    b'0'..=b'9',
+                    b'_',
+                    b'0'..=b'9',
+                    b'0'..=b'9',
+                    b'_',
+                    ..
+                ]
+            ));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation credentials"]
+fn retail_death_lockout_and_respawn() {
+    let a = retail_player();
+    let kit = a.player_kit();
+    let data = &kit.consumables;
+    let mut loadout = kit.loadout.clone();
+    let id = 60010000;
+    let Gear::Belt(slot) = kit.catalog.1[&id].gear else {
+        panic!("missing belt entry")
+    };
+    loadout.belt = [None; 10];
+    loadout.belt[0] = Some(slot);
+    let mut bag = ItemBag::new(vec![1]);
+    bag.add(id, 1, &data.items);
+    let mut effects = SpEffectRuntime::default();
+    let mut items = ItemUseController::default();
+    let mut p = actor(0.);
+    a.bind_player_actions(&mut p);
+    let ctx = ItemContext {
+        data,
+        loadout: &mut loadout,
+        bag: &mut bag,
+        effects: &mut effects,
+        max_hp: 1500,
+        timelines: &a.timelines,
+    };
+    assert_eq!(
+        items.try_start(&ctx, a.player_graph(), false, None),
+        StartItemOutcome::Started
+    );
+    let item = &data.items[&id];
+    let key = item
+        .reinforced_effect_id(0, data.limits, &data.active_item_effects)
+        .unwrap();
+    assert_eq!(
+        effects.apply_active_item(key, item, &data.active_item_effects[&key], 1500),
+        ApplyOutcome::Applied
+    );
+    assert!(items.active() && !effects.active.is_empty());
+    p.locked_on = true;
+    assert!(p.enter_death(Default::default(), &mut items, &mut effects));
+    assert!(!items.active() && effects.active.is_empty() && !p.locked_on);
+    let world = ds2_core::CollisionWorld::new();
+    for frame in 0..150 {
+        assert_eq!(p.death_ticks, Some(frame));
+        assert!(!p.respawn_due());
+        assert!(!p.enter_death(Default::default(), &mut items, &mut effects));
+        assert_eq!(p.action_clip(ActionState::Dead), Some(705));
+        p.step_frame(
+            &world,
+            &ds2_core::LocomotionInput {
+                move_stick: glam::Vec2::X,
+                attack_pressed: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.position, Vec3::ZERO);
+        assert_eq!(p.state_machine.state(), ActionState::Dead);
+        p.advance_death();
+    }
+    assert!(p.respawn_due());
+    let mut fresh = p.respawn_at(Vec3::Z);
+    a.bind_player_actions(&mut fresh);
+    assert_eq!(fresh.stamina, fresh.max_stamina);
+    assert_eq!(fresh.equip_load, p.equip_load);
+    assert!(fresh.action_binding.is_none());
+    fresh.try_roll(Vec3::X).unwrap();
+    assert_eq!(fresh.action_clip(fresh.state_machine.state()), Some(593));
 }

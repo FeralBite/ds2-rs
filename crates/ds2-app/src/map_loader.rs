@@ -181,7 +181,8 @@ pub(crate) struct GraphPose {
 pub struct LoadedPlayerAssets {
     common_textures: Arc<HashMap<String, DdsImage>>,
     pub(crate) graph: ds2_core::morpheme_runtime::MorphemeRuntime,
-    pub(crate) scripted: HashMap<u32, i32>,
+    pub(crate) reactions:
+        std::collections::BTreeMap<ds2_core::morpheme_runtime::PlayerReaction, i32>,
     pub(crate) motions: HashMap<i32, ds2_core::morpheme_runtime::MotionRoute>,
     pub(crate) swap: Option<ds2_core::morpheme_runtime::SwapRoute>,
     pub(crate) previous_stance: [Option<GraphPose>; 3],
@@ -439,6 +440,9 @@ pub fn dump_rig_debug(vfs: &VirtualFileSystem) -> anyhow::Result<()> {
 }
 
 impl LoadedPlayerAssets {
+    pub fn player_kit(&self) -> &PlayerKit {
+        &self.kit
+    }
     pub fn bind_player_actions(&self, p: &mut ds2_core::PlayerCharacterController) {
         p.action_graph = Some(self.graph.clone());
         p.action_clips = self.clips_by_id.clone();
@@ -906,7 +910,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let mut assets = LoadedPlayerAssets {
         common_textures,
         graph: graph.context("missing c0001 NetworkDef")?,
-        scripted: HashMap::new(),
+        reactions: Default::default(),
         motions: HashMap::new(),
         swap: None,
         previous_stance: [None; 3],
@@ -989,30 +993,6 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         ..std::mem::take(&mut assets.resolved_clips)
     };
 
-    // Scripted combat requests identify TimeAct motions. Bind their graph
-    // states once so archive ordering cannot change the selected animation.
-    for (&id, track) in assets.timelines.iter() {
-        if matches!(
-            track.id,
-            161_010 | 161_210 | 170_010 | 20_010_280 | 21_010_300 | 21_010_310 | 21_010_320
-        ) && let Some(key) = assets.clips_by_id.get(&id)
-            && assets
-                .graph
-                .network
-                .clips
-                .get(&(id as u32))
-                .and_then(|s| s.strip_suffix(".nsa"))
-                .is_some_and(|s| s.eq_ignore_ascii_case(key))
-            && let Some(route) = assets.graph.motion_route(id as u32)
-        {
-            assets.motions.insert(id, route);
-            assets
-                .scripted
-                .entry(track.id)
-                .and_modify(|current| *current = (*current).min(id))
-                .or_insert(id);
-        }
-    }
     Ok(assets)
 }
 

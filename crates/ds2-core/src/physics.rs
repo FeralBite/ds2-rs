@@ -712,6 +712,7 @@ pub struct LocomotionInput {
 /// Deterministic 60 Hz player capsule controller integrated with [`CharacterStateMachine`].
 #[derive(Debug, Clone)]
 pub struct PlayerCharacterController {
+    pub death_ticks: Option<u32>,
     pub action_graph: Option<crate::morpheme_runtime::MorphemeRuntime>,
     pub action_clips: std::sync::Arc<std::collections::HashMap<i32, String>>,
     pub action_binding: Option<crate::morpheme_runtime::PlayerActionBinding>,
@@ -780,6 +781,7 @@ impl PlayerCharacterController {
         Self {
             tuning: LocomotionTuning::default(),
             attack_instance_id: 0,
+            death_ticks: None,
             action_graph: None,
             action_clips: Default::default(),
             action_binding: None,
@@ -944,6 +946,13 @@ impl PlayerCharacterController {
             tier: self.equip_load.roll_tier,
             locked: self.locked_on,
         })?;
+        self.validate_binding(b)
+    }
+    fn validate_binding(
+        &self,
+        b: crate::morpheme_runtime::PlayerActionBinding,
+    ) -> Option<crate::morpheme_runtime::PlayerActionBinding> {
+        let graph = self.action_graph.as_ref()?;
         let id = i32::try_from(b.selection.clip).ok()?;
         let key = self.action_clips.get(&id)?;
         let track = self.timelines.get(&id)?;
@@ -960,6 +969,51 @@ impl PlayerCharacterController {
         }
         Some(b)
     }
+    /// A missing route still enters the dead state and starts the recovery clock.
+    pub fn enter_death(
+        &mut self,
+        request: crate::morpheme_runtime::DeathRequest,
+        items: &mut crate::item_use::ItemUseController,
+        effects: &mut crate::sp_effect_runtime::SpEffectRuntime,
+    ) -> bool {
+        if self.death_ticks.is_some() {
+            return false;
+        }
+        self.death_ticks = Some(0);
+        self.reset_buttons();
+        self.locked_on = false;
+        self.buffered_parry = None;
+        self.state_machine = CharacterStateMachine::for_playback(ActionState::Dead);
+        self.playback_state = ActionState::Dead;
+        items.cancel();
+        effects.clear_temporary();
+        self.action_binding = self
+            .action_graph
+            .as_ref()
+            .and_then(|g| g.resolve_death(request))
+            .and_then(|b| self.validate_binding(b));
+        true
+    }
+    pub fn respawn_due(&self) -> bool {
+        self.death_ticks.is_some_and(|t| t >= 150)
+    }
+    pub fn advance_death(&mut self) {
+        if let Some(t) = &mut self.death_ticks {
+            *t = t.saturating_add(1)
+        }
+    }
+    pub fn respawn_at(&self, spawn: Vec3) -> Self {
+        let mut fresh = Self::new(spawn, self.max_stamina, self.equip_load);
+        fresh.clip_frames = self.clip_frames;
+        fresh.action_graph = self.action_graph.clone();
+        if let Some(g) = &mut fresh.action_graph {
+            g.reset_player_playback()
+        }
+        fresh.action_clips = self.action_clips.clone();
+        fresh.timelines = self.timelines.clone();
+        fresh
+    }
+
     fn commit_dodge(
         &mut self,
         next: ActionState,
@@ -1330,6 +1384,9 @@ impl PlayerCharacterController {
         input: &LocomotionInput,
         sample: impl FnOnce(&Self) -> Option<Vec3>,
     ) {
+        if self.death_ticks.is_some() {
+            return;
+        }
         self.locked_on = input.strafe;
         let tune = self.tuning;
         let landing_ticks = tune

@@ -112,7 +112,15 @@ fn destinations(attr: &[u8], g: &MorphemeNetwork, target: u16) -> Option<Destina
             pending.extend(node.children.iter().map(|&c| (c, false)))
         }
     }
-    (result.contains_key(&target) && result.keys().all(|id| visited.contains(id))).then_some(result)
+    if matches!(g.nodes.get(target as usize)?.kind, Kind::Machine(_))
+        && !result.contains_key(&target)
+    {
+        return None;
+    }
+    result
+        .keys()
+        .all(|id| visited.contains(id))
+        .then_some(result)
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +154,7 @@ impl MorphemeRuntime {
             .collect();
         let mut r = Self::new(network);
         r.destinations = Arc::new(assignments);
+        r.reaction_labels = Arc::new(reaction_labels(bundle, raw).unwrap_or_default());
         r
     }
 
@@ -178,8 +187,10 @@ impl MorphemeRuntime {
                 let Some(dest) = destinations.get(&edge.node) else {
                     continue;
                 };
-                let requested=edge.requires.iter().any(|&j| {
-                    matches!(m.conditions.get(j as usize),Some(Condition{test:Test::Message(x),invert:false,..}) if *x==msg)
+                let requested = edge.requires.iter().any(|&j| {
+                    m.conditions
+                        .get(j as usize)
+                        .is_some_and(|c| !c.invert && matches!(c.test,Test::Message(x) if x==msg))
                 });
                 if !requested
                     || !edge.requires.iter().all(|&j| {
@@ -201,8 +212,9 @@ impl MorphemeRuntime {
                 {
                     return None;
                 }
-                self.states.extend(dest);
-                let mut binding = self.player_branch(root, axis)?;
+                let mut snapshot = self.clone();
+                snapshot.states.extend(dest);
+                let mut binding = snapshot.player_branch(root, axis)?;
                 if !binding
                     .selection
                     .path
@@ -260,7 +272,9 @@ impl MorphemeRuntime {
                         .get(*self.states.get(&id).unwrap_or(&m.initial) as usize)?
                         .node
                 }
-                Kind::Blend(b) if !b.masks.is_empty() => *n.children.first()?,
+                // Feather blends apply the second input to masked joints.
+                // The base motion owns the trajectory and the TimeAct clock.
+                Kind::Blend(b) if n.type_id == 114 && !b.masks.is_empty() => *n.children.first()?,
                 Kind::Blend(b) => {
                     let pin = n.inputs.first()?.0;
                     if let Some((_, long)) = axis.filter(|a| a.0 == pin) {
@@ -391,6 +405,213 @@ impl MorphemeRuntime {
             }
             _ => named(role)?.id,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlayerReaction {
+    GuardBreak,
+    Stagger,
+    BackstabAttempt,
+    Backstab,
+    Riposte,
+    GuardRiposte,
+}
+
+// The third string table in the animation lookup retains full source
+// labels. The compressed NSA names may truncate the distinguishing suffix.
+fn reaction_labels(bundle: &MorphemeBundle, raw: &[u8]) -> Option<BTreeMap<u32, PlayerReaction>> {
+    use PlayerReaction::*;
+    let chunk = bundle.chunks.iter().find(|c| c.asset_type == 13)?;
+    let bytes = raw.get(chunk.payload_offset..)?.get(..chunk.payload_size)?;
+    let table = bytes.get(ptr(bytes, 16)?..)?;
+    let len = u32::from_le_bytes(read(table, 0)?) as usize;
+    if len > 65536 {
+        return None;
+    }
+    let ids = table.get(ptr(table, 8)?..)?.get(..len * 4)?;
+    let offsets = table.get(ptr(table, 16)?..)?.get(..len * 4)?;
+    let data = table
+        .get(ptr(table, 24)?..)?
+        .get(..u32::from_le_bytes(read(table, 4)?) as usize)?;
+    let mut result = BTreeMap::new();
+    for i in 0..len {
+        let clip = u32::from_le_bytes(read(ids, i * 4)?);
+        let s = data.get(u32::from_le_bytes(read(offsets, i * 4)?) as usize..)?;
+        let end = s.iter().take(4096).position(|&x| x == 0)?;
+        let label = String::from_utf8_lossy(&s[..end]).to_ascii_lowercase();
+        let Some((_, role)) = [
+            ("dmgparrybreak_start.xmd", GuardBreak),
+            ("dmgstagger.xmd", Stagger),
+            ("attack1handcatch_r_hit.xmd", BackstabAttempt),
+            ("attack1handbackstab.xmd", Backstab),
+            ("attack1handparrybreakstab.xmd", Riposte),
+            ("attack1handguardbreakstab.xmd", GuardRiposte),
+        ]
+        .into_iter()
+        .find(|(suffix, _)| label.ends_with(suffix)) else {
+            continue;
+        };
+        if result.insert(clip, role).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeathRequest {
+    pub category: Option<i32>,
+    pub hit_category: Option<f32>,
+    pub direction_deg: f32,
+}
+
+impl MorphemeRuntime {
+    fn categories(&self, message: &str, pin: u16) -> BTreeSet<i32> {
+        let mut result = BTreeSet::new();
+        for node in &self.network.nodes {
+            let Kind::Machine(m) = &node.kind else {
+                continue;
+            };
+            for edge in &m.states {
+                if !self.destinations.contains_key(&edge.node) {
+                    continue;
+                }
+                let conditions = || {
+                    edge.requires
+                        .iter()
+                        .filter_map(|&i| m.conditions.get(i as usize))
+                        .filter(|c| !c.invert)
+                };
+                let requested = conditions().any(|c| {
+                    let Test::Message(id) = c.test else {
+                        return false;
+                    };
+                    self.network.messages.get(&id).is_some_and(|s| s == message)
+                });
+                if requested {
+                    for c in conditions() {
+                        if let Test::Control(p, Compare::Eq, Value::Int(value)) = c.test
+                            && p == pin
+                        {
+                            result.insert(value);
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+    pub fn resolve_death(&self, req: DeathRequest) -> Option<PlayerActionBinding> {
+        let cat = self.pin("DieCategory")?;
+        let hit = self.pin("DieHitCategory")?;
+        let dir = self.pin("DieDirection")?;
+        let hit_value = req
+            .hit_category
+            .unwrap_or(number(self.control(hit)?)? as f32);
+        if !req.direction_deg.is_finite() || !hit_value.is_finite() {
+            return None;
+        }
+        let categories = req
+            .category
+            .map_or_else(|| self.categories("Die", cat), |id| BTreeSet::from([id]));
+        let mut selected: Option<PlayerActionBinding> = None;
+        for category in categories {
+            let mut r = self.clone();
+            r.set(cat, Value::Int(category));
+            r.set(hit, Value::Float(hit_value));
+            r.set(dir, Value::Float(req.direction_deg));
+            let Some(b) = r.dispatch_player("Die", "SM_Die", None) else {
+                continue;
+            };
+            if req.category.is_none() {
+                // Ordinary deaths use the default hit category and then a directional axis.
+                let mut matched = false;
+                let mut directional = false;
+                for &id in &b.selection.path {
+                    let n = self.node(id)?;
+                    let Some(&(pin, _)) = n.inputs.first() else {
+                        continue;
+                    };
+                    match &n.kind {
+                        Kind::Switch(k) | Kind::Blend(BlendDef { knots: k, .. }) if pin == hit => {
+                            matched = k.contains(&hit_value)
+                        }
+                        Kind::Switch(_) | Kind::Blend(_) if pin == dir && matched => {
+                            directional = true
+                        }
+                        _ => {}
+                    }
+                }
+                if !directional {
+                    continue;
+                }
+            }
+            if selected
+                .as_ref()
+                .is_some_and(|s| s.selection.path[2..] != b.selection.path[2..])
+            {
+                return None;
+            }
+            selected = Some(b);
+        }
+        selected
+    }
+
+    pub fn reaction(&self, role: PlayerReaction, category: u32) -> Option<MotionRoute> {
+        let mut found = None;
+        for (&clip, &kind) in self.reaction_labels.iter() {
+            if role != kind {
+                continue;
+            }
+            let Some(route) = self.motion_route(clip) else {
+                continue;
+            };
+            if matches!(role, PlayerReaction::GuardBreak | PlayerReaction::Stagger) {
+                let pin = self.pin("DmgCategory")?;
+                if !self
+                    .categories("DamageFullBody", pin)
+                    .into_iter()
+                    .any(|value| {
+                        let mut r = self.clone();
+                        r.set(pin, Value::Int(value));
+                        r.dispatch_player("DamageFullBody", "BT_Damage", None)
+                            .is_some_and(|b| b.selection.clip == clip)
+                    })
+                {
+                    continue;
+                }
+            } else {
+                let pin = self.pin("AttackID_Category")?;
+                let exact = route.selection.path.windows(2).any(|pair| {
+                    let Some(n) = self.node(pair[0]) else {
+                        return false;
+                    };
+                    let Kind::Switch(knots) = &n.kind else {
+                        return false;
+                    };
+                    n.inputs.first().map(|x| x.0) == Some(pin)
+                        && n.children
+                            .iter()
+                            .zip(knots)
+                            .any(|(&child, &k)| child == pair[1] && k == category as f32)
+                });
+                if !exact {
+                    continue;
+                }
+            }
+            if self.clone().play_motion(&route, 0.)?.selection.clip != clip || found.is_some() {
+                return None;
+            }
+            found = Some(route);
+        }
+        found
+    }
+    pub fn reset_player_playback(&mut self) {
+        let mut clean = Self::from_shared(self.network.clone());
+        clean.destinations = self.destinations.clone();
+        clean.reaction_labels = self.reaction_labels.clone();
+        *self = clean;
     }
 }
 

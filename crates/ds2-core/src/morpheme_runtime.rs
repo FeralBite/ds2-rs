@@ -44,6 +44,7 @@ pub struct Playback {
 #[derive(Clone, Debug)]
 pub struct MorphemeRuntime {
     pub network: Arc<MorphemeNetwork>,
+    reaction_labels: Arc<BTreeMap<u32, PlayerReaction>>,
     destinations: Arc<BTreeMap<u16, BTreeMap<u16, u16>>>,
     controls: BTreeMap<u16, Value>,
     messages: BTreeSet<u32>,
@@ -109,6 +110,7 @@ impl MorphemeRuntime {
             .collect();
         Self {
             attack_entry: None,
+            reaction_labels: Default::default(),
             destinations: Default::default(),
             startup_root: None,
             talk: None,
@@ -1006,8 +1008,15 @@ mod tests {
             m.conditions[1].test = Test::Message(7);
             m.conditions[2].test = Test::Message(8);
             net.messages = [(7, "Attack_R".into()), (8, "Attack_L".into())].into();
-            net.clips
-                .insert(1, format!("a01_01_{:04}_test.nsa", code % 10000));
+            net.clips.insert(
+                1,
+                format!(
+                    "a{:02}_{:02}_{:04}_test.nsa",
+                    code / 1_000_000,
+                    code / 10000 % 100,
+                    code % 10000
+                ),
+            );
             let mut r = MorphemeRuntime::new(net);
             WeaponGraphControlBridge::apply(&mut r, &l);
             let route = r.attack(code).unwrap();

@@ -1044,10 +1044,11 @@ impl ViewerApp<'_> {
                         false,
                     )
                 };
-                let scripted = |motion, frame: u32| {
+                use ds2_core::morpheme_runtime::PlayerReaction;
+                let reaction = |role, frame: u32| {
                     let key = assets
-                        .scripted
-                        .get(&motion)
+                        .reactions
+                        .get(&role)
                         .and_then(|id| assets.clips_by_id.get(id));
                     (key.map(String::as_str), frame as f32 * dt, false)
                 };
@@ -1073,22 +1074,36 @@ impl ViewerApp<'_> {
                         };
                         action(id, frame as f32 * dt)
                     }
-                    ActionState::GuardBroken { frame } => scripted(161_010, frame),
-                    ActionState::BackstabAttempt { frame, .. } => scripted(20_010_280, frame),
+                    ActionState::GuardBroken { frame } => {
+                        reaction(PlayerReaction::GuardBreak, frame)
+                    }
+                    ActionState::BackstabAttempt { frame, .. } => {
+                        reaction(PlayerReaction::BackstabAttempt, frame)
+                    }
                     ActionState::Critical { frame, kind, .. } => {
                         use ds2_core::defense::CriticalKind;
                         let motion = match kind {
-                            CriticalKind::Backstab => 21_010_300,
-                            CriticalKind::Riposte if self.encounter.guard_riposte => 21_010_320,
-                            CriticalKind::Riposte => 21_010_310,
+                            CriticalKind::Backstab => PlayerReaction::Backstab,
+                            CriticalKind::Riposte if self.encounter.guard_riposte => {
+                                PlayerReaction::GuardRiposte
+                            }
+                            CriticalKind::Riposte => PlayerReaction::Riposte,
                         };
-                        scripted(motion, frame)
+                        reaction(motion, frame)
                     }
                     ActionState::Stagger { remaining_frames } => {
                         self.active_loop_clip = None;
-                        scripted(161_210, 24u32.saturating_sub(remaining_frames))
+                        reaction(
+                            PlayerReaction::Stagger,
+                            24u32.saturating_sub(remaining_frames),
+                        )
                     }
-                    ActionState::Dead => scripted(170_010, self.encounter.death_ticks),
+                    ActionState::Dead => {
+                        let Some(id) = self.player.action_clip(state) else {
+                            return;
+                        };
+                        action(id, self.player.death_ticks.unwrap_or_default() as f32 * dt)
+                    }
                     state @ (ActionState::Roll { .. } | ActionState::Backstep { .. }) => {
                         self.active_loop_clip = None;
                         let Some(sample) = self.player.bound_sample(state) else {
@@ -1208,13 +1223,13 @@ impl ViewerApp<'_> {
                     }
                     if matches!(
                         state,
-                        ActionState::Roll { .. } | ActionState::Backstep { .. }
+                        ActionState::Roll { .. } | ActionState::Backstep { .. } | ActionState::Dead
                     ) {
                         let Some(b) = &self.player.action_binding else {
                             return;
                         };
                         transition = Some(b.transition_seconds);
-                        assets.pose_summary = Some((*b.selection.path.last().unwrap(), 1, id));
+                        assets.pose_summary = b.selection.path.last().map(|&node| (node, 1, id));
                     } else {
                         let r = &mut assets.graph;
                         if live.is_none() {
@@ -1246,7 +1261,7 @@ impl ViewerApp<'_> {
                 }
                 if (matches!(
                     state,
-                    ActionState::Roll { .. } | ActionState::Backstep { .. }
+                    ActionState::Roll { .. } | ActionState::Backstep { .. } | ActionState::Dead
                 ) && self
                     .player
                     .action_binding
@@ -1467,18 +1482,20 @@ impl ViewerApp<'_> {
         } else {
             self.encounter = Default::default();
         }
-        let mut fresh = PlayerCharacterController::new(
-            MAJULA_PLAYER_SPAWN,
-            self.player.max_stamina,
-            self.player.equip_load,
-        );
+        let mut fresh = self.player.respawn_at(MAJULA_PLAYER_SPAWN);
         if let Some(pos) = self.ez.as_ref().and_then(EzStateRuntime::active_spawn) {
             fresh.position += pos - fresh.foot_position();
         }
-        fresh.clip_frames = self.player.clip_frames;
-        if let Some(a) = &self.scene.player_assets {
+        if let Some(a) = &mut self.scene.player_assets {
+            a.graph.reset_player_playback();
+            a.swap = None;
+            a.bind_gear();
             self.encounter.equip(a, &mut fresh);
         }
+        self.encounter.player.hp = self.encounter.max_hp;
+        fresh.stamina = fresh.max_stamina;
+        self.gait_phase = 0.;
+        self.loop_anim_time_sec = 0.;
         self.player = fresh;
         self.blender = Default::default();
         self.active_loop_clip = None;
@@ -1503,7 +1520,22 @@ impl ViewerApp<'_> {
                 (self.encounter.player.hp + delta).clamp(1, self.encounter.max_hp);
         }
         if self.encounter.player.hp == 0 {
-            self.clear_items();
+            self.use_requested = false;
+            self.passive_hp = 0.;
+            self.queued = Default::default();
+            self.encounter.lock = Default::default();
+            self.encounter.blocking = false;
+            if self.player.enter_death(
+                ds2_core::morpheme_runtime::DeathRequest {
+                    direction_deg: self.encounter.death_direction,
+                    ..Default::default()
+                },
+                &mut self.encounter.item_use,
+                &mut self.encounter.sp_effects,
+            ) && self.player.action_binding.is_none()
+            {
+                unmapped("death", None);
+            }
         } else if !ds2_core::defense::free(self.player.state_machine.state()) {
             self.encounter.item_use.cancel();
         }
@@ -1512,14 +1544,11 @@ impl ViewerApp<'_> {
             return;
         }
         if self.encounter.player.hp == 0 {
-            self.queued = Default::default();
-            self.encounter.lock = Default::default();
-            self.player.playback_state = ActionState::Dead;
-            if self.encounter.death_ticks >= 150 {
+            if self.player.respawn_due() {
                 self.respawn();
             } else {
                 self.update_player_pose(Vec2::ZERO);
-                self.encounter.death_ticks += 1;
+                self.player.advance_death();
             }
             return;
         }

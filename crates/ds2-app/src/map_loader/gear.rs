@@ -1064,6 +1064,38 @@ impl LoadedPlayerAssets {
         self.resolved_clips.left = left;
         self.resolved_clips.attacks = attacks;
         self.resolved_clips.dual = dual;
+        use ds2_core::morpheme_runtime::PlayerReaction::*;
+        self.reactions.clear();
+        let r = &self.graph;
+        // Critical attacks share the weapon's authored one-hand motion
+        // category. The catch and unsupported weapon variants use bare hands.
+        let hand = l.combat_primary().motions[0][0] / 1_000_000;
+        let bare = l.unarmed().motions[0][0] / 1_000_000;
+        for role in [
+            GuardBreak,
+            Stagger,
+            BackstabAttempt,
+            Backstab,
+            Riposte,
+            GuardRiposte,
+        ] {
+            let category = if role == BackstabAttempt { bare } else { hand };
+            if let Some(route) = r
+                .reaction(role, category)
+                .or_else(|| (category != bare).then(|| r.reaction(role, bare)).flatten())
+                && let Ok(id) = i32::try_from(route.selection.clip)
+                && self.timelines.contains_key(&id)
+                && let Some(name) = self.clips_by_id.get(&id)
+                && r.network
+                    .clips
+                    .get(&route.selection.clip)
+                    .and_then(|s| s.strip_suffix(".nsa"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+            {
+                self.reactions.insert(role, id);
+                self.motions.insert(id, route);
+            }
+        }
     }
 }
 
@@ -1845,10 +1877,26 @@ fn retail_graph_routes() {
     let v = VirtualFileSystem::from_env(None).unwrap();
     let mut a = load_player_assets(&v).unwrap();
     a.equip_retail_combat_fixture(&v);
-    for id in [658, 695, 705, 365, 459, 468, 513] {
-        assert_eq!(a.scripted.get(&a.timelines[&id].id), Some(&id));
+    use ds2_core::morpheme_runtime::PlayerReaction::*;
+    for (role, id) in [
+        (GuardBreak, 658),
+        (Stagger, 695),
+        (BackstabAttempt, 365),
+        (Backstab, 459),
+        (GuardRiposte, 468),
+        (Riposte, 513),
+    ] {
+        assert_eq!(a.reactions.get(&role), Some(&id));
         assert!(a.motions.contains_key(&id));
     }
+    assert_eq!(
+        a.graph
+            .resolve_death(Default::default())
+            .unwrap()
+            .selection
+            .clip,
+        705
+    );
     let mut chains = std::collections::HashSet::new();
     let mut codes = std::collections::BTreeSet::new();
     for item in a.kit.catalog.items(0) {
