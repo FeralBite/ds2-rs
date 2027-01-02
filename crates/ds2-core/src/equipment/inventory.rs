@@ -298,8 +298,9 @@ impl PlayerLoadout {
                     .belt
                     .iter()
                     .position(|s| s.is_some_and(|other| other.id == b.id))
+                    && k != index
                 {
-                    l.belt[k] = l.belt[index];
+                    return l;
                 }
                 l.belt[index] = Some(b)
             } else {
@@ -640,7 +641,11 @@ impl InventoryCatalog {
             let Gear::Ring(ring) = entry.gear else {
                 continue;
             };
-            if l.rings.iter().flatten().any(|r| r.0.id == ring.0.id) {
+            if l.rings
+                .iter()
+                .flatten()
+                .any(|r| r.0.item_id == ring.0.item_id)
+            {
                 continue;
             }
             test.rings[0] = Some(ring);

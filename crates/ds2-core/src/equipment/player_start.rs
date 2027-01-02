@@ -353,7 +353,14 @@ impl PlayerStartRecord {
                 bag.add(s.item_id, s.quantity, items);
             }
         }
-        Ok(CharacterState::from_start(l, bag))
+        let c = CharacterState::from_start(l, bag);
+        c.validate_equipment().map_err(|e| {
+            invalid(format!(
+                "PlayerStatusParam {} invalid equipment: {e}",
+                self.status.id
+            ))
+        })?;
+        Ok(c)
     }
 }
 impl ItemParamRecord {

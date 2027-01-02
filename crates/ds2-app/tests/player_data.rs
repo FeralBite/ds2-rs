@@ -203,21 +203,21 @@ fn vfs_override_replaces_starting_attributes_and_gear() {
     let b = load(&v).unwrap();
     assert_eq!(
         (
-            a.character.loadout.attrs.vitality,
-            b.character.loadout.attrs.vitality
+            a.character.loadout().attrs.vitality,
+            b.character.loadout().attrs.vitality
         ),
         (13, 41)
     );
     assert_eq!(
-        [&a, &b].map(|k| k.character.loadout.equipped(6).unwrap().id()),
+        [&a, &b].map(|k| k.character.loadout().equipped(6).unwrap().id()),
         [72, 79]
     );
     assert!(
-        b.character.loadout.defense_and_load().1.max_equip_load
-            > a.character.loadout.defense_and_load().1.max_equip_load
+        b.character.loadout().defense_and_load().1.max_equip_load
+            > a.character.loadout().defense_and_load().1.max_equip_load
     );
     assert_eq!(
-        b.character.loadout.defense_and_load().1.equipped_weight,
+        b.character.loadout().defense_and_load().1.equipped_weight,
         8.5
     );
     assert!(!b.catalog.1.contains_key(&72));
@@ -233,8 +233,8 @@ fn vfs_override_relocates_unarmed_references() {
         v.mount(priority, layer(i, w, 72, 13));
         let k = load(&v).unwrap();
         for hand in [
-            k.character.loadout.combat_primary(),
-            k.character.loadout.combat_left(),
+            k.character.loadout().combat_primary(),
+            k.character.loadout().combat_left(),
         ] {
             assert_eq!((hand.item_id, hand.id), (i, w));
             assert_eq!(hand.graph.category, 77123);
@@ -245,13 +245,13 @@ fn vfs_override_relocates_unarmed_references() {
 #[test]
 fn unarmed_type_alone_does_not_identify_bare_hands() {
     let k = load(&base()).unwrap();
-    let bare = k.character.loadout.combat_left();
-    let visible = k.character.loadout.right[1].unwrap();
+    let bare = k.character.loadout().combat_left();
+    let visible = k.character.loadout().right[1].unwrap();
     assert_eq!(bare.graph.weapon_type, visible.graph.weapon_type);
     assert_eq!(visible.item_id, 71);
     assert!(k.catalog.get(Gear::Hand(visible)).is_some());
     assert!(k.catalog.get(Gear::Hand(bare)).is_none());
-    assert!(k.character.loadout.left.iter().all(Option::is_none));
+    assert!(k.character.loadout().left.iter().all(Option::is_none));
 }
 #[test]
 fn ambiguous_unarmed_candidates_are_rejected() {
@@ -278,16 +278,16 @@ fn ambiguous_unarmed_candidates_are_rejected() {
 #[test]
 fn armor_item_id_is_independent_of_armor_row_id() {
     let k = load(&base()).unwrap();
-    let a = k.character.loadout.armor[0].unwrap().0;
+    let a = k.character.loadout().armor[0].unwrap().0;
     assert_eq!((a.item_id, a.id), (72, 813));
     assert_eq!(
         k.catalog
-            .get(k.character.loadout.equipped(6).unwrap())
+            .get(k.character.loadout().equipped(6).unwrap())
             .unwrap()
             .model,
         849
     );
-    let r = k.character.loadout.rings[2].unwrap().0;
+    let r = k.character.loadout().rings[2].unwrap().0;
     assert_eq!((r.item_id, r.id), (73, 456));
 }
 #[test]
@@ -329,7 +329,7 @@ fn starting_grants_are_applied_once() {
         [0, 1, 1, 1, 7, 4]
     );
 
-    assert_eq!(k.character.loadout.active_belt_slot(), Some(2));
+    assert_eq!(k.character.loadout().active_belt_slot(), Some(2));
     k.character.consume_one(74);
     let scripts = ds2_core::ezstate::MapScripts::default();
     let mut ez = ds2_core::ezstate::EzStateRuntime::new(&scripts);
@@ -349,7 +349,7 @@ fn starting_grants_are_applied_once() {
 fn retail_unarmed_resolution() {
     let (v, a) = retail();
     let k = PlayerKit::from_regulation(&v, &a, None).unwrap();
-    let w = k.character.loadout.unarmed();
+    let w = k.character.loadout().unarmed();
     assert_eq!(w.id, 3400000);
     assert_eq!(k.consumables.items[&w.item_id].weapon_param_id, w.id as i32);
     assert_eq!(k.start.right, [Some(w.item_id); 3]);
@@ -388,7 +388,7 @@ fn retail_authenticated_starting_loadouts() {
     for key in [10, 20, 30, 50, 70, 80, 90, 100, 110] {
         let k = PlayerKit::from_regulation(&v, &a, Some(key)).unwrap();
         let bag = k.character.bag();
-        let l = &k.character.loadout;
+        let l = k.character.loadout();
         assert_eq!(k.start.status.id, key);
         assert_eq!(l.attrs, k.start.status.to_attributes());
         for s in k.start.grants.iter().chain(k.start.belt.iter().flatten()) {
@@ -433,7 +433,7 @@ fn retail_authenticated_starting_loadouts() {
 fn retail_vfs_override_relocates_player_data() {
     let (mut v, a) = retail();
     let original = PlayerKit::from_regulation(&v, &a, None).unwrap();
-    let bare = original.character.loadout.unarmed();
+    let bare = original.character.loadout().unarmed();
     let mut src = MemorySource::new("relocated");
     let (new_item, new_weapon) = (870013, 891753);
     for (name, size) in [("PlayerStatus", 296), ("Item", 84), ("Weapon", 188)] {
@@ -480,16 +480,16 @@ fn retail_vfs_override_relocates_player_data() {
     }
     v.mount(i32::MAX, src);
     let k = PlayerKit::from_regulation(&v, &a, None).unwrap();
-    let w = k.character.loadout.combat_left();
+    let w = k.character.loadout().combat_left();
     assert_eq!((w.item_id, w.id), (new_item, new_weapon));
     assert_eq!(w.motions, bare.motions);
-    assert_eq!(k.character.loadout.attrs.vigor, 17);
-    assert!(k.character.loadout.armor[0].is_none());
+    assert_eq!(k.character.loadout().attrs.vigor, 17);
+    assert!(k.character.loadout().armor[0].is_none());
     assert!(
-        k.character.loadout.defense_and_load().1.equipped_weight
+        k.character.loadout().defense_and_load().1.equipped_weight
             < original
                 .character
-                .loadout
+                .loadout()
                 .defense_and_load()
                 .1
                 .equipped_weight
@@ -499,7 +499,7 @@ fn retail_vfs_override_relocates_player_data() {
 #[test]
 fn developer_armor_is_discovered_and_reversible() {
     let mut k = load(&base()).unwrap();
-    let initial = k.character.loadout.armor;
+    let initial = k.character.loadout().armor;
     let template = k.catalog.0[1][0].clone();
     for (model, weight, n) in [(43, 12., 4), (47, 17., 4), (61, 19., 4), (67, 32., 3)] {
         for (slot, entries) in k.catalog.0.iter_mut().enumerate().take(n + 1).skip(1) {
@@ -515,25 +515,26 @@ fn developer_armor_is_discovered_and_reversible() {
             entries.push(e);
         }
     }
-    let (mut swap, assets) = k
+    let (swap, assets) = k
         .catalog
         .discover_armor(|slot, item| (item.model != 61 || slot != 3).then_some(item.model))
         .unwrap();
     assert_eq!(assets, [47; 4]);
-    swap.toggle(&mut k.character.loadout);
+    assert!(k.toggle_armor(&swap));
     assert_eq!(
-        k.character.loadout.defense_and_load().1.equipped_weight,
+        k.character.loadout().defense_and_load().1.equipped_weight,
         70.5
     );
-    swap.toggle(&mut k.character.loadout);
-    assert_eq!(k.character.loadout.armor, initial);
+    assert!(k.toggle_armor(&swap));
+    assert_eq!(k.character.loadout().armor, initial);
 }
 #[test]
 fn developer_ring_is_discovered_from_effects() {
     use ds2_formats::sp_effect::{SpEffectInstruction, SpEffectScript, TimedStatModifier};
     let mut k = load(&base()).unwrap();
-    k.character.loadout.rings.swap(0, 2);
-    let original = k.character.loadout.rings;
+    k.character.equip(&k.catalog, 12, None).unwrap();
+    k.character.equip(&k.catalog, 10, Some(73)).unwrap();
+    let original = k.character.loadout().rings;
     for (id, rate) in [(88, 0.7), (92, 1.25), (94, 1.05)] {
         let mut e = k.catalog.0[5][0].clone();
         let Gear::Ring((ring, effect)) = &mut e.gear else {
@@ -551,25 +552,27 @@ fn developer_ring_is_discovered_from_effects() {
         *effect = RingEffectModifiers::from_sp_effect_passive(&script, |_| None);
         k.catalog.0[5].push(e);
     }
-    let before = k.character.loadout.defense_and_load().1.max_equip_load;
+    let before = k.character.loadout().defense_and_load().1.max_equip_load;
     assert!(k.toggle_ring());
-    assert_eq!(k.character.loadout.equipped(10).unwrap().id(), 92);
+    assert_eq!(k.character.loadout().equipped(10).unwrap().id(), 92);
     assert_eq!(
-        k.character.loadout.defense_and_load().1.max_equip_load,
+        k.character.loadout().defense_and_load().1.max_equip_load,
         1.25 * before
     );
-    let best = k.character.loadout.rings[0];
+    let best = k.character.loadout().rings[0];
     assert!(k.toggle_ring());
-    assert_eq!(k.character.loadout.rings, original);
-    k.character.loadout.rings[1] = best;
+    assert_eq!(k.character.loadout().rings, original);
+    let id = best.unwrap().0.item_id;
+    k.character.acquire(id, 1, &k.consumables.items);
+    k.character.equip(&k.catalog, 11, Some(id)).unwrap();
     assert!(k.toggle_ring());
-    assert_eq!(k.character.loadout.equipped(10).unwrap().id(), 94);
+    assert_eq!(k.character.loadout().equipped(10).unwrap().id(), 94);
 }
 #[test]
 fn developer_vitality_uses_current_load_bands() {
     use ds2_core::RollTier;
-    let mut k = load(&base()).unwrap();
-    let l = &mut k.character.loadout;
+    let k = load(&base()).unwrap();
+    let l = &mut k.character.loadout().clone();
     let before = l.attrs;
     l.armor[0].as_mut().unwrap().0.weight = 65.;
     l.rings[2].as_mut().unwrap().1.equip_load_bonus_ratio = 0.1;
@@ -590,9 +593,9 @@ fn developer_vitality_uses_current_load_bands() {
 #[test]
 fn missing_developer_equipment_is_safe() {
     let mut k = load(&base()).unwrap();
-    let before = k.character.loadout.rings;
+    let before = k.character.loadout().rings;
     assert!(!k.toggle_ring());
-    assert_eq!(k.character.loadout.rings, before);
+    assert_eq!(k.character.loadout().rings, before);
     assert!(k.catalog.discover_armor(|_, _| Some(())).is_none());
 }
 #[test]
@@ -620,7 +623,7 @@ fn equipment_selectors_stay_data_driven() {
 #[test]
 fn unarmed_resolves_from_status_item_and_weapon_links() {
     let k = load(&base()).unwrap();
-    let w = k.character.loadout.combat_primary();
+    let w = k.character.loadout().combat_primary();
     assert_eq!((w.item_id, w.id, w.graph.weapon_type), (67, 91, 89123));
     assert_eq!(w.motions[0][0], 889111);
     assert_eq!(w.stamina, 12.);
@@ -653,7 +656,7 @@ fn uninfused_weapon_preserves_distinct_elemental_damage() {
     v.mount(1, src);
     let k = load(&v).unwrap();
     assert_eq!(
-        k.character.loadout.combat_primary().spec.base_damage,
+        k.character.loadout().combat_primary().spec.base_damage,
         ElementalSplit {
             physical: 43.,
             magic: 11.,
@@ -1281,8 +1284,8 @@ fn respawn_recovers_from_death_graph() {
 fn player_runtime_resolves_without_retail_identifiers() {
     let kit = load(&base()).unwrap();
     let mut p = fixture(false, 23, false);
-    p.equip_load = kit.character.loadout.defense_and_load().1;
-    WeaponGraphControlBridge::apply(p.action_graph.as_mut().unwrap(), &kit.character.loadout);
+    p.equip_load = kit.character.loadout().defense_and_load().1;
+    WeaponGraphControlBridge::apply(p.action_graph.as_mut().unwrap(), kit.character.loadout());
     p.try_roll(Vec3::Z).unwrap();
     let state = p.state_machine.state();
     let clip = p.action_clip(state).unwrap();
@@ -1358,23 +1361,17 @@ fn retail_death_lockout_and_respawn() {
     let a = retail_player();
     let kit = a.player_kit();
     let data = &kit.consumables;
-    let mut loadout = kit.character.loadout.clone();
+    let mut character = kit.character.clone();
     let id = 60010000;
-    let Gear::Belt(slot) = kit.catalog.1[&id].gear else {
-        panic!("missing belt entry")
-    };
-    loadout.belt = [None; 10];
-    loadout.belt[0] = Some(slot);
-    let mut bag = ItemBag::new(vec![1]);
-    bag.add(id, 1, &data.items);
+    character.acquire(id, 1, &data.items);
+    character.equip(&kit.catalog, 14, Some(id)).unwrap();
     let mut effects = SpEffectRuntime::default();
     let mut items = ItemUseController::default();
     let mut p = actor(0.);
     a.bind_player_actions(&mut p);
     let ctx = ItemContext {
         data,
-        loadout: &mut loadout,
-        bag: &mut bag,
+        character: &mut character,
         effects: &mut effects,
         max_hp: 1500,
         timelines: &a.timelines,

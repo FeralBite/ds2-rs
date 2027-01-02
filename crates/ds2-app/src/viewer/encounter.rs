@@ -528,7 +528,7 @@ impl Encounter {
         player: &mut PlayerCharacterController,
     ) {
         use ds2_core::equipment::WeaponStance;
-        let l = &assets.kit.character.loadout;
+        let l = assets.kit.character.loadout();
         self.refresh_stats(l, player);
         let w = l.combat_primary();
         let def = &self.player.defense;
@@ -1116,7 +1116,10 @@ fn retail_majula_melee() -> anyhow::Result<()> {
         .player_assets
         .as_mut()
         .unwrap()
-        .equip_retail_combat_fixture(&vfs);
+        .equip_retail_combat_fixture(
+            &vfs,
+            [1000000, 1220000, 1820000, 11230000, 1000000, 11010000],
+        );
     let enemy = scene.enemy_assets.as_ref().unwrap();
     let spec = ds2_core::ai::AiBehaviorSpec::default();
     for (clip, speed) in [(&enemy.walk, spec.walk_speed), (&enemy.run, spec.run_speed)] {
@@ -1380,7 +1383,7 @@ fn retail_majula_melee() -> anyhow::Result<()> {
                 .unwrap()
                 .kit
                 .character
-                .loadout
+                .loadout()
                 .stance(),
             ds2_core::equipment::WeaponStance::OneHanded
         );
@@ -1594,7 +1597,10 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
         .player_assets
         .as_mut()
         .unwrap()
-        .equip_retail_combat_fixture(&vfs);
+        .equip_retail_combat_fixture(
+            &vfs,
+            [1000000, 1220000, 1820000, 11230000, 1000000, 11010000],
+        );
     let assets = scene.player_assets.as_ref().unwrap();
     let (name, shield) = assets.shield.as_ref().unwrap();
     assert!(name.to_lowercase().ends_with("sd_1230_m.flv"));
@@ -1795,8 +1801,10 @@ fn retail_defense_and_criticals() -> anyhow::Result<()> {
     // Exercise the viewer's raw L2/R2 edges, including the displayed and
     // collision hand on ticks when the FSM refuses the new request.
     let a = app.scene.player_assets.as_mut().unwrap();
-    a.kit.character.loadout.toggle(false);
-    a.kit.character.loadout.right[0] = a.kit.character.loadout.left[0];
+    a.kit
+        .character
+        .apply_change(ds2_core::equipment::GearChange::Toggle { hold: false });
+    a.seed_slot(0, a.kit.character.loadout().left[0].map(|w| w.item_id));
     a.bind_gear();
     let d = a.dispatch[3].as_ref().unwrap();
     let t = &a.timelines[&d.clip];
@@ -1982,10 +1990,14 @@ fn retail_unarmed_majula() -> anyhow::Result<()> {
         .player_assets
         .as_mut()
         .unwrap()
-        .equip_retail_combat_fixture(&vfs);
+        .equip_retail_combat_fixture(
+            &vfs,
+            [1000000, 1220000, 1820000, 11230000, 1000000, 11010000],
+        );
     let assets = scene.player_assets.as_mut().unwrap();
-    assets.kit.character.loadout.right[1..].fill(None);
-    assets.kit.character.loadout.left[1..].fill(None);
+    for slot in [1, 2, 4, 5] {
+        assets.seed_slot(slot, None)
+    }
     let mut app = ViewerApp::with_gamepad(scene, false, None);
     app.camera_mode = CameraMode::ThirdPerson;
     for e in &mut app.encounter.enemies {
@@ -2176,7 +2188,7 @@ fn level_up_refresh_preserves_deficits_and_updates_combat() {
 fn retail_viewer_death_recovers_after_hitstop() {
     let v = VirtualFileSystem::from_env(None).unwrap();
     let assets = crate::load_player_assets(&v).unwrap();
-    let expected = assets.kit.character.loadout.defense_and_load().1;
+    let expected = assets.kit.character.loadout().defense_and_load().1;
     let scene = LoadedMapScene {
         player_assets: Some(assets),
         ..Default::default()

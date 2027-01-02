@@ -20,8 +20,7 @@ pub struct Consumables {
 
 pub struct ItemContext<'a> {
     pub data: &'a Consumables,
-    pub loadout: &'a mut PlayerLoadout,
-    pub bag: &'a mut ItemBag,
+    pub character: &'a mut CharacterState,
     pub effects: &'a mut SpEffectRuntime,
     pub max_hp: i32,
     pub timelines: &'a Timelines,
@@ -74,7 +73,7 @@ impl ItemUseController {
         if self.active() {
             return Rejected;
         }
-        let Some(slot) = ctx.loadout.active_belt_item() else {
+        let Some(slot) = ctx.character.loadout().active_belt_item() else {
             return Empty;
         };
         let id = slot.id;
@@ -88,11 +87,11 @@ impl ItemUseController {
         if item.enchant_type() != 0 {
             return Unsupported;
         }
-        let empty = ctx.bag.display_count(id) == 0;
+        let empty = ctx.character.bag().display_count(id) == 0;
         // Keep the refillable's category. Its machine branches on IsDrinkUp;
         // item_id_when_failure may point to a completely different consumable.
         let effect = if empty {
-            if !item.special_reset || ctx.bag.count(id) == 0 {
+            if !item.special_reset || ctx.character.bag().count(id) == 0 {
                 return Empty;
             }
             None
@@ -100,7 +99,7 @@ impl ItemUseController {
             let Some(usage) = item.item_usage else {
                 return Unsupported;
             };
-            let level = ctx.bag.entries[&id].reinforce_level;
+            let level = ctx.character.bag().entries[&id].reinforce_level;
             let Some(key) =
                 item.reinforced_effect_id(level, data.limits, &data.active_item_effects)
             else {
@@ -123,7 +122,10 @@ impl ItemUseController {
             }
             Some(key)
         };
-        let a = ctx.loadout.effective_attrs_with(Some(ctx.effects));
+        let a = ctx
+            .character
+            .loadout()
+            .effective_attrs_with(Some(ctx.effects));
         let speed = item.motion_speed_rate
             * data
                 .agility_speeds
@@ -165,7 +167,7 @@ impl ItemUseController {
                 .item_usage
                 .is_some_and(|u| u.allow_multiple_use)
             && (ctx.data.items[&a.id].special_reset
-                || ctx.bag.display_count(a.id) > u32::from(!a.committed))
+                || ctx.character.bag().display_count(a.id) > u32::from(!a.committed))
             && let Some(p) = &a.route.graph.playback
             && ctx
                 .timelines
@@ -250,19 +252,19 @@ impl ItemUseController {
             let item = &ctx.data.items[&a.id];
             let script = &ctx.data.active_item_effects[&key];
             if ctx.effects.can_apply(key, item, script, ctx.max_hp) != ApplyOutcome::Applied
-                || !ctx.bag.consume_one(a.id)
+                || !ctx.character.consume_one(a.id)
             {
                 self.cancel();
                 return;
             }
             ctx.effects.apply_active_item(key, item, script, ctx.max_hp);
-            ctx.loadout.sync_belt_with_bag(ctx.bag);
+
             a.committed = true;
             a.spent = true;
         }
         if done {
             if a.committed && a.repeat {
-                let empty = ctx.bag.display_count(a.id) == 0;
+                let empty = ctx.character.bag().display_count(a.id) == 0;
                 if empty {
                     a.effect = None;
                 }
@@ -480,8 +482,7 @@ mod tests {
             &mut ItemUseController::default(),
             &mut ItemContext {
                 data: &data,
-                loadout: &mut loadout,
-                bag: &mut bag,
+                character: &mut CharacterState::from_start(loadout, bag),
                 effects: &mut SpEffectRuntime::default(),
                 max_hp: 500,
                 timelines: &timelines,
@@ -512,7 +513,7 @@ mod tests {
                 x.effects.tick_60hz(&mut hp, 500);
                 assert_eq!(hp, 1);
                 assert!(!c.active());
-                assert_eq!(x.bag.display_count(11), 1);
+                assert_eq!(x.character.bag().display_count(11), 1);
             });
         }
     }
@@ -521,11 +522,11 @@ mod tests {
         fixture(true, |c, x| {
             assert_eq!(c.try_start(x, &graph(), false, None), Started);
             advance(c, x, 29);
-            assert_eq!(x.bag.display_count(11), 1);
+            assert_eq!(x.character.bag().display_count(11), 1);
             advance(c, x, 1);
-            assert_eq!(x.bag.display_count(11), 0);
-            assert_eq!(x.bag.count(11), 1);
-            assert_eq!(x.loadout.active_belt_item().unwrap().id, 11);
+            assert_eq!(x.character.bag().display_count(11), 0);
+            assert_eq!(x.character.bag().count(11), 1);
+            assert_eq!(x.character.loadout().active_belt_item().unwrap().id, 11);
             assert!(!c.cancellable(x.timelines));
             advance(c, x, 38);
             assert!(c.cancellable(x.timelines));
@@ -550,11 +551,14 @@ mod tests {
             assert_eq!(clip(c), 15);
             advance(c, x, 90);
             assert!(!c.active());
-            assert_eq!(x.bag.count(11), 1);
+            assert_eq!(x.character.bag().count(11), 1);
             assert_eq!(x.effects.active.len(), 1);
-            assert_eq!(x.bag.display_count(11), 0);
-            x.bag.recharge_on_rest();
-            assert_eq!(x.bag.display_count(11), x.bag.flask_max_charges());
+            assert_eq!(x.character.bag().display_count(11), 0);
+            x.character.rest();
+            assert_eq!(
+                x.character.bag().display_count(11),
+                x.character.bag().flask_max_charges()
+            );
         });
     }
     #[test]
@@ -567,8 +571,7 @@ mod tests {
             ty.speed_return_sec = 0.5;
             let mut ctx = ItemContext {
                 data: &data,
-                loadout: x.loadout,
-                bag: x.bag,
+                character: x.character,
                 effects: x.effects,
                 ..*x
             };
@@ -589,8 +592,8 @@ mod tests {
         fixture(false, |c, x| {
             assert_eq!(c.try_start(x, &graph(), false, None), Started);
             advance(c, x, 30);
-            assert!(!x.bag.entries.contains_key(&11));
-            assert!(x.loadout.active_belt_item().is_none());
+            assert!(!x.character.bag().entries.contains_key(&11));
+            assert!(x.character.loadout().active_belt_item().is_none());
             let mut hp = 1;
             x.effects.tick_60hz(&mut hp, 500);
             assert_eq!(hp, 3);
@@ -603,15 +606,14 @@ mod tests {
             let mut reject = |data: &Consumables| {
                 let ctx = ItemContext {
                     data,
-                    loadout: x.loadout,
-                    bag: x.bag,
+                    character: x.character,
                     effects: x.effects,
                     max_hp: x.max_hp,
                     timelines: x.timelines,
                 };
                 assert_eq!(c.try_start(&ctx, &graph(), false, None), Unsupported);
                 assert!(!c.active());
-                assert_eq!(ctx.bag.count(11), 1);
+                assert_eq!(ctx.character.bag().count(11), 1);
             };
             for tag in [
                 SpEffectUnsupportedMask::PROJECTILE,

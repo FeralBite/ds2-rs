@@ -661,7 +661,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     let mut kit = gear::Kit::load(vfs)?;
     // The palm dummy sits closest to the hand joint. Other dummies on the
     // same bone can be offset along a weapon or an effect attachment.
-    kit.character.loadout.palm_sockets = ["R_Hand", "L_Hand"].map(|name| {
+    kit.character.bind_palms(["R_Hand", "L_Hand"].map(|name| {
         skeleton
             .dummies
             .iter()
@@ -679,10 +679,10 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
                     .total_cmp(&b.position.length_squared())
             })
             .map(|d| d.reference_id)
-    });
+    }));
     let mut paths = Vec::new();
     for i in 0..4 {
-        if let Some(g) = kit.character.loadout.equipped(i + 6) {
+        if let Some(g) = kit.character.loadout().equipped(i + 6) {
             let path = kit
                 .armor_path(vfs, i)
                 .context("missing starting armor model")?;
@@ -906,7 +906,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
         })
         .collect();
     anyhow::ensure!(!timelines.is_empty(), "missing c0001 graph or TimeAct bank");
-    kit.character.loadout.bind_strike_motions(&timelines);
+    kit.character.bind_strike_motions(&timelines);
     let mut assets = LoadedPlayerAssets {
         common_textures,
         graph: graph.context("missing c0001 NetworkDef")?,

@@ -347,7 +347,7 @@ impl Canvas<'_> {
             "Up/Down  Select     Left/Right  Adjust     Enter/A  Confirm     Esc/B  Cancel",
             GOLD,
         );
-        let before = &assets.kit.character.loadout;
+        let before = assets.kit.character.loadout();
         let mut after = before.clone();
         after.attrs = ui.staged_attrs;
         let active = Some(&enc.sp_effects);
@@ -849,7 +849,7 @@ pub(super) fn draw(
         renderer,
         vfs,
     };
-    let l = &assets.kit.character.loadout;
+    let l = assets.kit.character.loadout();
     let catalog = &assets.kit.catalog;
     if let Some(shop) = shop {
         ui.shop(shop, catalog, souls);
@@ -1122,17 +1122,19 @@ fn retail_hud_and_picker_render_offscreen() {
         .find(|i| matches!(i.gear,Gear::Belt(b) if b.special_reset))
         .unwrap()
         .gear;
-    let mut bag = ItemBag::default();
-    bag.entries.insert(
-        gear.id(),
-        ds2_core::equipment::BagEntry {
-            count: 1,
-            charges: Some(0),
-        },
-    );
-    assets.kit.character.loadout = assets.kit.character.loadout.preview(23, Some(gear));
-    assets.kit.character.loadout.sync_belt_with_bag(&bag);
-    assert_eq!(assets.kit.character.loadout.active_belt_slot(), Some(9));
+    let id = gear.id();
+    assets
+        .kit
+        .character
+        .acquire(id, 1, &assets.kit.consumables.items);
+    assets
+        .kit
+        .character
+        .equip(&assets.kit.catalog, 23, Some(id))
+        .unwrap();
+    while assets.kit.character.consume_one(id) {}
+    let bag = assets.kit.character.bag();
+    assert_eq!(assets.kit.character.loadout().active_belt_slot(), Some(9));
     let renderer = Renderer::new_headless(true).unwrap();
     let mut gpu = GpuScene::upload(
         &renderer,
@@ -1144,7 +1146,7 @@ fn retail_hud_and_picker_render_offscreen() {
     let p = PlayerCharacterController::new(
         Vec3::ZERO,
         100.,
-        assets.kit.character.loadout.defense_and_load().1,
+        assets.kit.character.loadout().defense_and_load().1,
     );
     let enc = Encounter::default();
     for id in [1, 2, 3, 4, 1000000, 21100100, 40030000] {
@@ -1175,7 +1177,7 @@ fn retail_hud_and_picker_render_offscreen() {
                 category: 4,
                 ..Default::default()
             },
-            &bag,
+            bag,
             0,
             None,
             None,

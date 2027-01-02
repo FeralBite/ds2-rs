@@ -346,7 +346,7 @@ impl ViewerApp<'_> {
         let equip_load = scene
             .player_assets
             .as_ref()
-            .map(|a| a.kit.character.loadout.defense_and_load().1)
+            .map(|a| a.kit.character.loadout().defense_and_load().1)
             .unwrap_or_else(|| compute_equip_load_state(12, 0., &[], 0.));
         let mut player = PlayerCharacterController::new(MAJULA_PLAYER_SPAWN, 100.0, equip_load);
         if let Some(assets) = &scene.player_assets {
@@ -444,7 +444,7 @@ impl ViewerApp<'_> {
             return;
         };
         if !ds2_core::defense::free(self.player.state_machine.state()) {
-            let l = &a.kit.character.loadout;
+            let l = a.kit.character.loadout();
             println!(
                 "Gear locked during action | Powerstance eligible={} STR/DEX shortfall {:?}",
                 l.eligible(),
@@ -455,7 +455,7 @@ impl ViewerApp<'_> {
         match key {
             KeyCode::F6 => a.swap_armor(),
             KeyCode::F9 => a.toggle_ring(),
-            KeyCode::F8 => a.kit.character.loadout.cycle_test_vitality(),
+            KeyCode::F8 => a.kit.character.cycle_test_vitality(),
             _ => {
                 let change = match key {
                     KeyCode::Digit1 | KeyCode::Digit2 => GearChange::Cycle {
@@ -464,7 +464,7 @@ impl ViewerApp<'_> {
                     _ => GearChange::Toggle { hold },
                 };
                 if let GearChange::Cycle { left } = change
-                    && !a.kit.character.loadout.can_cycle(left)
+                    && !a.kit.character.loadout().can_cycle(left)
                 {
                     return;
                 }
@@ -472,9 +472,9 @@ impl ViewerApp<'_> {
                 let (left, style) = match change {
                     GearChange::Cycle { left } => (left, if left { 20 } else { 30 }),
                     GearChange::Toggle { .. } => {
-                        let mut next = a.kit.character.loadout.clone();
+                        let mut next = a.kit.character.loadout().clone();
                         next.apply_change(change);
-                        let left = [next.stance(), a.kit.character.loadout.stance()]
+                        let left = [next.stance(), a.kit.character.loadout().stance()]
                             .contains(&WeaponStance::TwoHandedLeft);
                         (left, if left { 20 } else { 10 })
                     }
@@ -491,7 +491,7 @@ impl ViewerApp<'_> {
                 // Keep the 20-tick return-to-one-hand commitment while
                 // retiming the hand-specific layer over that interval.
                 let duration = if matches!(change, GearChange::Toggle { .. })
-                    && a.kit.character.loadout.stance() != WeaponStance::OneHanded
+                    && a.kit.character.loadout().stance() != WeaponStance::OneHanded
                 {
                     20
                 } else {
@@ -556,14 +556,18 @@ impl ViewerApp<'_> {
             input,
             &a.kit.catalog,
             Some(a.kit.character.bag()),
-            &a.kit.character.loadout,
+            a.kit.character.loadout(),
         );
         if let Some(next) = next {
             if !ds2_core::defense::free(self.player.state_machine.state()) {
                 println!("Gear locked during action");
                 return;
             }
-            if let Err(e) = a.change_slot(&self.vfs, self.menu.slot, next) {
+            if let Err(e) = a.change_slot(
+                &self.vfs,
+                self.menu.slot,
+                next.equipped(self.menu.slot).map(|g| g.id()),
+            ) {
                 println!("[warn] failed to load model {e:#}");
                 return;
             }
@@ -606,11 +610,10 @@ impl ViewerApp<'_> {
             return;
         };
         let flags = self.ez.as_ref().map(|ez| &ez.world.flags);
-        let (bag, loadout) = a.kit.character.item_parts();
+
         let mut ctx = ds2_core::item_use::ItemContext {
             data: &a.kit.consumables,
-            bag,
-            loadout,
+            character: &mut a.kit.character,
             effects: &mut self.encounter.sp_effects,
             max_hp: self.encounter.max_hp,
             timelines: &a.timelines,
@@ -654,7 +657,7 @@ impl ViewerApp<'_> {
         );
         input.movement_limit = self.encounter.item_use.speed_limit();
         self.encounter
-            .refresh_stats(&a.kit.character.loadout, &mut self.player);
+            .refresh_stats(a.kit.character.loadout(), &mut self.player);
     }
     fn cycle_belt(&mut self) {
         if !self.menu.captures()
@@ -662,7 +665,7 @@ impl ViewerApp<'_> {
             && self.cancel_item_recovery()
             && let Some(a) = &mut self.scene.player_assets
         {
-            a.kit.character.loadout.cycle_belt();
+            a.kit.character.cycle_belt();
         }
     }
     fn service_key(&mut self, key: KeyCode) {
@@ -987,7 +990,7 @@ impl ViewerApp<'_> {
                         .and_then(|id| assets.graph_routes.get(&id))
                 {
                     let parry = matches!(state, ActionState::Parry { .. });
-                    let left = assets.kit.character.loadout.stance()
+                    let left = assets.kit.character.loadout().stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
                         || if parry {
                             self.player.parry_left
@@ -1259,15 +1262,15 @@ impl ViewerApp<'_> {
                             }))
                     || (matches!(state, ActionState::Parry { .. })
                         && self.player.parry_left
-                        && !assets.kit.character.loadout.two_handed())
+                        && !assets.kit.character.loadout().two_handed())
                     || (matches!(self.player.playback_state, ActionState::Attack { .. })
                         && self.player.left_attack)
                     || (matches!(
                         state,
                         ActionState::Attack { .. } | ActionState::Parry { .. }
-                    ) && assets.kit.character.loadout.stance()
+                    ) && assets.kit.character.loadout().stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
-                        && (assets.kit.character.loadout.primary().is_none()
+                        && (assets.kit.character.loadout().primary().is_none()
                             || assets.primary_socket() == ds2_formats::DUMMY_LEFT_HAND_WEAPON))
                 {
                     assets.mirror_parry(&mut target);
@@ -1438,7 +1441,7 @@ impl ViewerApp<'_> {
                 .encounter
                 .attachments
                 .iter_mut()
-                .zip(assets.kit.character.loadout.fist_sockets())
+                .zip(assets.kit.character.loadout().fist_sockets())
             {
                 if let Some(id) = dummy {
                     *item = assets
@@ -1487,7 +1490,7 @@ impl ViewerApp<'_> {
             self.encounter
                 .sp_effects
                 .tick_60hz(&mut self.encounter.player.hp, self.encounter.max_hp);
-            let rate = a.kit.character.loadout.effects().hp_per_second;
+            let rate = a.kit.character.loadout().effects().hp_per_second;
             if rate == 0. || rate.signum() != self.passive_hp.signum() {
                 self.passive_hp = 0.;
             }
@@ -1579,13 +1582,13 @@ impl ViewerApp<'_> {
                         self.level_up_ui = None;
                     } else if input.confirm && a.kit.character.level_up(ui, &a.kit.level_up_costs) {
                         self.encounter
-                            .refresh_stats(&a.kit.character.loadout, &mut self.player);
+                            .refresh_stats(a.kit.character.loadout(), &mut self.player);
                         ez.complete_service(true);
                         self.level_up_ui = None;
                     }
                 } else {
                     self.service_stick = None;
-                    self.level_up_ui = Some(LevelUpSession::new(a.kit.character.loadout.attrs));
+                    self.level_up_ui = Some(LevelUpSession::new(a.kit.character.loadout().attrs));
                 }
             } else {
                 ez.complete_service(false);
@@ -1595,13 +1598,21 @@ impl ViewerApp<'_> {
                 self.clear_items();
                 if let Some(a) = &self.scene.player_assets {
                     self.encounter
-                        .refresh_stats(&a.kit.character.loadout, &mut self.player);
+                        .refresh_stats(a.kit.character.loadout(), &mut self.player);
                 }
                 self.encounter.player.hp = self.encounter.max_hp;
                 self.player.stamina = self.player.max_stamina;
                 self.player.exhausted = false;
                 self.player.stamina_delay_frames = 0;
             }
+        }
+        if let Some(a) = &mut self.scene.player_assets
+            && a.kit.character.take_equipment_removal()
+        {
+            a.refresh_removed_gear();
+            self.encounter.equip(a, &mut self.player);
+            self.update_player_pose(Vec2::ZERO);
+            self.refresh_player_mesh();
         }
         self.sync_and_step_npcs(FIXED_DT_60HZ);
         let ez_menu = ez_menu_before || self.ez_captures_menu();
@@ -1620,7 +1631,7 @@ impl ViewerApp<'_> {
                 .map_or(frame == duration / 2, |s| s.swap)
             && let Some(a) = &mut self.scene.player_assets
         {
-            a.kit.character.loadout.apply_change(change);
+            a.kit.character.apply_change(change);
             a.bind_gear();
             self.encounter.equip(a, &mut self.player);
             self.refresh_player_mesh();
@@ -1663,7 +1674,7 @@ impl ViewerApp<'_> {
         self.last_block = input.block;
         if let Some(a) = &mut self.scene.player_assets {
             use ds2_core::morpheme_runtime::{ActionKind, HandButton};
-            let l = &a.kit.character.loadout;
+            let l = a.kit.character.loadout();
             let edges = [
                 input.attack_pressed,
                 input.heavy_attack_pressed,
@@ -1775,7 +1786,7 @@ impl ViewerApp<'_> {
             || matches!(self.player.playback_state, ActionState::Parry { .. })
         {
             if self.scene.player_assets.as_ref().is_some_and(|a| {
-                a.kit.character.loadout.two_handed()
+                a.kit.character.loadout().two_handed()
                     || if matches!(self.player.playback_state, ActionState::Parry { .. }) {
                         !self.player.parry_left
                     } else {
@@ -2257,12 +2268,10 @@ impl ApplicationHandler for ViewerApp<'_> {
                     match code {
                         KeyCode::F7 if pressed && !event.repeat && !self.ez_captures_menu() => {
                             if let Some(a) = &mut self.scene.player_assets {
-                                let (bag, loadout) = a.kit.character.item_parts();
                                 let status = consumables::grant(
                                     &a.kit.catalog,
                                     &a.kit.consumables,
-                                    bag,
-                                    loadout,
+                                    &mut a.kit.character,
                                 );
                                 a.kit.character.grant_souls(50_000);
                                 let status =

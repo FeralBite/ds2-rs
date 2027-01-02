@@ -640,7 +640,8 @@ mod tests {
 
     #[test]
     fn all_slots_have_stable_indices_and_empty_hands_are_safe() {
-        let mut l = PlayerLoadout::default();
+        let mut c = CharacterState::from_start(Default::default(), Default::default());
+        let mut catalog = InventoryCatalog::default();
         for slot in 0..24 {
             let id = slot as u32 + 1;
             let g = match slot {
@@ -690,31 +691,38 @@ mod tests {
                     Default::default(),
                 )),
             };
-            l = l.preview(slot, Some(g));
-            assert_eq!(l.equipped(slot).unwrap().id(), g.id());
+            catalog.0[g.group()].push(InventoryItem {
+                gear: g,
+                name: String::new(),
+                description: String::new(),
+                model: 0,
+            });
+            c.acquire(id, 1, &Default::default());
+            c.equip(&catalog, slot, Some(id)).unwrap();
+            assert_eq!(c.loadout().equipped(slot).unwrap().id(), g.id());
         }
         for left in [false, true] {
             let i = if left { 3 } else { 0 };
-            l = l.preview(i + 1, None);
-            l.cycle(left);
-            assert_eq!(l.active_slot(left), 1);
-            l.cycle(left);
-            assert_eq!(l.active_slot(left), 2);
-            assert_eq!(l.equipped(i).unwrap().id(), i as u32 + 1);
-            l.cycle(left);
-            assert_eq!(l.active_slot(left), 0);
+            c.equip(&catalog, i + 1, None).unwrap();
+            c.apply_change(GearChange::Cycle { left });
+            assert_eq!(c.loadout().active_slot(left), 1);
+            c.apply_change(GearChange::Cycle { left });
+            assert_eq!(c.loadout().active_slot(left), 2);
+            assert_eq!(c.loadout().equipped(i).unwrap().id(), i as u32 + 1);
+            c.apply_change(GearChange::Cycle { left });
+            assert_eq!(c.loadout().active_slot(left), 0);
         }
         for i in 0..24 {
-            l = l.preview(i, None);
-            assert!(l.equipped(i).is_none());
+            c.equip(&catalog, i, None).unwrap();
+            assert!(c.loadout().equipped(i).is_none());
         }
-        l.cycle(false);
-        l.cycle(true);
-        assert!(l.primary().is_none() && l.left[0].is_none());
-        assert_eq!(l.defense_and_load().1.equipped_weight, 0.);
+        c.apply_change(GearChange::Cycle { left: false });
+        c.apply_change(GearChange::Cycle { left: true });
+        assert!(c.loadout().primary().is_none() && c.loadout().left[0].is_none());
+        assert_eq!(c.loadout().defense_and_load().1.equipped_weight, 0.);
     }
     #[test]
-    fn belt_picker_swap_cycle_and_remove() {
+    fn belt_picker_rejects_duplicate_cycle_and_remove() {
         let mut c = InventoryCatalog::default();
         let mut bag = ItemBag::default();
         for id in [77, 88, 99] {
@@ -746,7 +754,15 @@ mod tests {
             .unwrap();
         assert_eq!(l.active_belt_item().unwrap().id, 88);
         let l = l.preview(14, Some(c.0[6][2].gear));
-        let mut l = l.preview(14, l.equipped(23));
+        let mut owner = CharacterState::from_start(l, bag.clone());
+        assert_eq!(
+            owner.equip(&c, 14, Some(88)),
+            Err(EquipError::DuplicateBeltItem)
+        );
+        owner.equip(&c, 14, None).unwrap();
+        owner.equip(&c, 23, Some(99)).unwrap();
+        owner.equip(&c, 14, Some(88)).unwrap();
+        let mut l = owner.loadout().clone();
         assert_eq!(l.equipped(23).unwrap().id(), 99);
         assert!(l.cycle_belt());
         assert_eq!(l.active_belt_slot(), Some(0));
