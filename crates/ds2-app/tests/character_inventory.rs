@@ -69,14 +69,13 @@ fn open(data: &MapScripts) -> EzStateRuntime<'_> {
     rt
 }
 fn staged(k: &PlayerKit) -> (LevelUpSession, LevelUpCostTable) {
-    let a = k.character.loadout().attrs;
+    let mut session = k.character.level_up_session();
     let mut row = [0; 12];
     word(&mut row, 8, 11);
     let costs = LevelUpCostTable::parse(&table(
         "CHR_LEVEL_UP_SOULS_PARAM",
-        &[(a.soul_level(), &row)],
+        &[(session.base_level, &row)],
     ));
-    let mut session = LevelUpSession::new(a);
     assert!(session.step_attr(1, &costs, k.character.wallet().souls));
     (session, costs)
 }
@@ -639,6 +638,7 @@ fn retail_all_starting_characters_satisfy_ownership() {
         let k = PlayerKit::from_regulation(&v, &a, Some(key)).unwrap();
         let c = &k.character;
         assert_eq!(c.loadout().attrs, r.status.to_attributes());
+        assert_eq!(c.loadout().level, u32::from(r.status.soul_level));
         c.validate_equipment().unwrap();
         for (slot, id) in r
             .right
@@ -726,11 +726,11 @@ fn retail_ring_layout_and_duplicate_exclusion() {
     equip(&mut k, 12, Some(ids[0])).unwrap();
 }
 
-fn merchant<'a>(
+fn npc_service<'a>(
     map: &'a MapScripts,
     k: &mut PlayerKit,
     owner: u32,
-    buy: i32,
+    choice: i32,
 ) -> EzStateRuntime<'a> {
     let c = &mut k.character;
     let before = format!("{c:?}");
@@ -739,16 +739,13 @@ fn merchant<'a>(
     let pos = map.generators[&owner];
     c.grant_souls(500_000);
     for _ in 0..900 {
-        if matches!(
-            rt.world.service.map(|s| s.kind),
-            Some(ServiceMenuKind::Shop { .. })
-        ) {
+        if rt.world.service.is_some() {
             return rt;
         }
         let mut input = Input::default();
         if let Some(d) = &rt.world.dialogue {
             input.confirm = true;
-            if let Some(i) = d.choices.iter().position(|x| x.result == buy) {
+            if let Some(i) = d.choices.iter().position(|x| x.result == choice) {
                 input.movement = i as i32 - d.selected as i32;
             }
         } else {
@@ -756,7 +753,7 @@ fn merchant<'a>(
         }
         rt.step_with_character(1. / 60., pos, input, Some(c));
     }
-    panic!("shop not reached")
+    panic!("NPC service not reached")
 }
 fn scripts(v: &ds2_vfs::VirtualFileSystem, map: &str) -> MapScripts {
     MapScripts::load(map, "english", |p| {
@@ -780,7 +777,7 @@ fn retail_majula_purchase_unlocks_equipment_copies() {
         .id();
     assert_eq!(equip(&mut k, 0, Some(weapon)), Err(EquipError::NotOwned));
     assert!(k.catalog.picker(0, &k.character).is_empty());
-    let mut rt = merchant(&map, &mut k, 105, 2);
+    let mut rt = npc_service(&map, &mut k, 105, 2);
     let ServiceMenuKind::Shop { npc_event_id } = rt.world.service.unwrap().kind else {
         panic!()
     };
@@ -854,7 +851,7 @@ fn retail_shalquoir_purchase_unlocks_owned_ring() {
     let (v, a) = retail();
     let mut k = PlayerKit::from_regulation(&v, &a, None).unwrap();
     let map = scripts(&v, "m10_04_00_00");
-    let mut rt = merchant(&map, &mut k, 415, 2);
+    let mut rt = npc_service(&map, &mut k, 415, 2);
     let (entry, effect) = rt
         .visible_shop_entries(&k.character)
         .into_iter()
@@ -1248,4 +1245,176 @@ fn retail_developer_tools_are_opt_in_and_isolated() {
     let fresh = PlayerKit::from_regulation(&v, &a, None).unwrap();
     assert_eq!(fresh.character.wallet().souls, 0);
     assert_eq!(*fresh.character.bag().entries, *original.bag().entries);
+}
+
+use ds2_app::viewer::{level_key, menu_button, resolve_level_up};
+use gilrs::Button;
+use winit::keyboard::KeyCode;
+
+fn leveling_kit(stat: u16) -> PlayerKit {
+    let mut v = base();
+    let mut layer = ds2_vfs::MemorySource::new("leveling");
+    let mut row = status(67);
+    row[4..6].copy_from_slice(&1u16.to_le_bytes());
+    for at in [6, 12, 14, 16, 18, 20, 22, 24, 26] {
+        row[at..at + 2].copy_from_slice(&stat.to_le_bytes());
+    }
+    put(
+        &mut layer,
+        "PlayerStatus",
+        "PLAYER_STATUS_PARAM",
+        &[(93751, &row)],
+    );
+    let prices = [11, 17, 23, 29].map(|price| {
+        let mut row = [0; 12];
+        word(&mut row, 8, price);
+        row
+    });
+    put(
+        &mut layer,
+        "PlayerLevelUpSouls",
+        "CHR_LEVEL_UP_SOULS_PARAM",
+        &[
+            (1, &prices[0]),
+            (2, &prices[1]),
+            (3, &prices[2]),
+            (4, &prices[3]),
+        ],
+    );
+    v.mount(10, layer);
+    let mut k = load(&v).unwrap();
+    k.character.grant_souls(100);
+    k
+}
+
+#[test]
+fn keyboard_and_pad_level_up_across_sessions() {
+    use KeyCode::*;
+    let pad = |b| menu_button(b).unwrap();
+    let map = MapScripts::default();
+    let service = Some(ActiveServiceMenu {
+        event_id: 9,
+        speaker: 8,
+        kind: ServiceMenuKind::LevelUp,
+        max_distance: None,
+    });
+    for stat in [1, 6] {
+        let mut k = leveling_kit(stat);
+        let mut rt = EzStateRuntime::new(&map);
+        let initial = k.character.loadout().attrs;
+        assert_eq!(initial.as_array(), [stat.into(); 9]);
+        for cancel in [Escape, Backspace, pad(Button::East)] {
+            rt.world.service = service;
+            let mut ui = k.character.level_up_session();
+            let mut input = Input::default();
+            for key in [KeyD, cancel] {
+                level_key(&mut ui, &k, key, &mut input);
+            }
+            assert_eq!(ui.target_level(), 2);
+            assert_eq!(resolve_level_up(&ui, &mut k, input, &mut rt), Some(false));
+            assert!(rt.world.service.is_none());
+            assert_eq!(
+                (
+                    k.character.loadout().attrs,
+                    k.character.loadout().level,
+                    k.character.wallet().souls
+                ),
+                (initial, 1, 100)
+            );
+        }
+        rt.world.service = service;
+        let mut ui = k.character.level_up_session();
+        let mut input = Input::default();
+        for key in [KeyD, KeyA, ArrowRight] {
+            level_key(&mut ui, &k, key, &mut input);
+        }
+        assert_eq!(
+            (ui.target_level(), ui.total_cost(&k.level_up_costs)),
+            (2, Some(11))
+        );
+        for key in [
+            KeyS,
+            KeyW,
+            pad(Button::DPadDown),
+            pad(Button::DPadRight),
+            pad(Button::DPadLeft),
+            KeyD,
+            ArrowDown,
+            KeyD,
+            Enter,
+        ] {
+            level_key(&mut ui, &k, key, &mut input);
+        }
+        assert_eq!(
+            (ui.target_level(), ui.total_cost(&k.level_up_costs)),
+            (4, Some(51))
+        );
+        let before = DerivedStats::from_attributes(&initial);
+        let preview = DerivedStats::from_attributes(&ui.staged_attrs);
+        assert!(
+            preview.base_hp > before.base_hp
+                && preview.base_stamina > before.base_stamina
+                && preview.max_equip_load > before.max_equip_load
+        );
+        assert_eq!(resolve_level_up(&ui, &mut k, input, &mut rt), Some(true));
+        assert!(rt.world.service.is_none());
+        assert_eq!(k.character.wallet().souls, 49);
+        rt.world.service = service;
+        let mut next = k.character.level_up_session();
+        assert_eq!((next.base_level, next.base_attrs), (4, ui.staged_attrs));
+        let mut input = Input::default();
+        for key in [pad(Button::DPadRight), pad(Button::South)] {
+            level_key(&mut next, &k, key, &mut input);
+        }
+        assert_eq!(
+            (next.target_level(), next.total_cost(&k.level_up_costs)),
+            (5, Some(29))
+        );
+        assert_eq!(resolve_level_up(&next, &mut k, input, &mut rt), Some(true));
+        assert_eq!(
+            (k.character.loadout().level, k.character.wallet().souls),
+            (5, 20)
+        );
+        assert_eq!(k.character.loadout().attrs, next.staged_attrs);
+    }
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation configuration"]
+fn retail_prologue_levels_up_and_returns_to_herald_menu() {
+    let (v, a) = retail();
+    let mut k = PlayerKit::from_regulation(&v, &a, None).unwrap();
+    let map = scripts(&v, "m10_04_00_00");
+    let mut rt = npc_service(&map, &mut k, 205, 21);
+    assert_eq!(rt.world.service.unwrap().kind, ServiceMenuKind::LevelUp);
+    let mut ui = k.character.level_up_session();
+    assert_eq!((ui.base_level, ui.base_attrs.as_array()), (1, [1; 9]));
+    let before = k.character.loadout().derived_maxima();
+    let balance = k.character.wallet().souls;
+    let mut input = Input::default();
+    for key in [KeyCode::KeyD, KeyCode::KeyS, KeyCode::KeyD, KeyCode::Enter] {
+        level_key(&mut ui, &k, key, &mut input);
+    }
+    let cost = k.level_up_costs.staged_cost(1, 3).unwrap();
+    assert!(cost > 0);
+    let pos = map.generators[&205];
+    rt.step_with_character(1. / 60., pos, input, Some(&mut k.character));
+    assert_eq!(resolve_level_up(&ui, &mut k, input, &mut rt), Some(true));
+    assert_eq!(k.character.wallet().souls, balance - cost);
+    assert_eq!(k.character.loadout().level, 3);
+    let after = k.character.loadout().derived_maxima();
+    assert!(after.0 > before.0 && after.1 > before.1);
+    for _ in 0..400 {
+        rt.step_with_character(1. / 60., pos, Input::default(), Some(&mut k.character));
+        if rt
+            .world
+            .dialogue
+            .as_ref()
+            .is_some_and(|d| d.choices.iter().any(|c| c.result == 21))
+        {
+            assert!(rt.world.service.is_none());
+            return;
+        }
+    }
+    panic!("Herald did not return to OpenNpcMenu");
 }

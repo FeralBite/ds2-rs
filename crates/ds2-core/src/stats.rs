@@ -85,6 +85,7 @@ impl LevelUpCostTable {
 
 #[derive(Debug)]
 pub struct LevelUpSession {
+    pub base_level: u32,
     pub base_attrs: Attributes,
     pub staged_attrs: Attributes,
     pub selected_attr: usize,
@@ -92,12 +93,26 @@ pub struct LevelUpSession {
 }
 impl LevelUpSession {
     pub fn new(base_attrs: Attributes) -> Self {
+        Self::at_level(base_attrs, base_attrs.soul_level())
+    }
+    pub fn at_level(base_attrs: Attributes, base_level: u32) -> Self {
         Self {
+            base_level,
             base_attrs,
             staged_attrs: base_attrs,
             selected_attr: 0,
             focus_confirm: false,
         }
+    }
+    /// Each purchased point advances one level even below the standard stat baseline.
+    pub fn target_level(&self) -> u32 {
+        self.staged_attrs
+            .as_array()
+            .into_iter()
+            .zip(self.base_attrs.as_array())
+            .fold(self.base_level, |level, (new, old)| {
+                level.saturating_add(new.saturating_sub(old))
+            })
     }
     pub fn step_attr(
         &mut self,
@@ -112,16 +127,11 @@ impl LevelUpSession {
         if self.focus_confirm {
             return false;
         }
-        if delta > 0
-            && *value < MAX_ATTRIBUTE_LEVEL
-            && self.staged_attrs.soul_level() < MAX_SOUL_LEVEL
-        {
+        if delta > 0 && *value < MAX_ATTRIBUTE_LEVEL && self.target_level() < MAX_SOUL_LEVEL {
             *value += 1;
-            let next = Attributes::from_array(attrs);
-            if next.soul_level() == self.staged_attrs.soul_level()
-                || costs
-                    .staged_cost(self.base_attrs.soul_level(), next.soul_level())
-                    .is_none_or(|c| c > available_souls)
+            if costs
+                .staged_cost(self.base_level, self.target_level() + 1)
+                .is_none_or(|c| c > available_souls)
             {
                 return false;
             }
@@ -137,7 +147,16 @@ impl LevelUpSession {
         self.base_attrs != self.staged_attrs
     }
     pub fn total_cost(&self, costs: &LevelUpCostTable) -> Option<u64> {
-        costs.staged_cost(self.base_attrs.soul_level(), self.staged_attrs.soul_level())
+        if self
+            .staged_attrs
+            .as_array()
+            .into_iter()
+            .zip(self.base_attrs.as_array())
+            .any(|(new, old)| new < old || new > MAX_ATTRIBUTE_LEVEL)
+        {
+            return None;
+        }
+        costs.staged_cost(self.base_level, self.target_level())
     }
     pub fn commit(&self, costs: &LevelUpCostTable, wallet: &mut SoulWallet) -> Option<Attributes> {
         (self.has_staged_changes() && wallet.try_spend_souls(self.total_cost(costs)?))

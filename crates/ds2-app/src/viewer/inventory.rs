@@ -285,11 +285,11 @@ impl Canvas<'_> {
         self.text(x, y + 30., 3., "LEVEL UP", GOLD);
         let costs = &assets.kit.level_up_costs;
         let total = ui.total_cost(costs).unwrap_or_default();
-        let level = ui.staged_attrs.soul_level();
+        let level = ui.target_level();
         let next = costs.cost_for_next_level(level);
         let remaining = souls.saturating_sub(total);
         for (i, line) in [
-            format!("Level             {} > {level}", ui.base_attrs.soul_level()),
+            format!("Level             {} > {level}", ui.base_level),
             format!("Held Souls        {souls}"),
             format!("Remaining Souls   {remaining}"),
             format!("Required Souls    {total}"),
@@ -330,7 +330,7 @@ impl Canvas<'_> {
                 if new > old { BLUE } else { PAPER },
             );
             if selected {
-                self.text(x + 336., row, 2., "< >", GOLD);
+                self.text(x + 336., row, 2., "- +", GOLD);
             }
         }
         self.text(
@@ -500,7 +500,7 @@ impl Canvas<'_> {
                 x + 520.,
                 y + 28.,
                 2.,
-                &format!("Soul Level {}", l.attrs.soul_level()),
+                &format!("Soul Level {}", l.level),
                 GOLD,
             );
         }
