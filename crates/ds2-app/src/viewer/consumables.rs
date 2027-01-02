@@ -117,10 +117,15 @@ fn retail_consumables_kit() {
     let assets = crate::load_player_assets(&vfs).unwrap();
     let mut kit = assets.kit;
     let mut bag = ItemBag::default();
-    let status = grant(&kit.catalog, &kit.consumables, &mut bag, &mut kit.loadout);
+    let status = grant(
+        &kit.catalog,
+        &kit.consumables,
+        &mut bag,
+        &mut kit.character.loadout,
+    );
     assert!(!status.contains("unavailable"), "{status}");
     use ds2_core::item_use::{ItemContext, ItemUseController, StartItemOutcome};
-    for slot in kit.loadout.belt.iter().flatten() {
+    for slot in kit.character.loadout.belt.iter().flatten() {
         let mut loadout = crate::test_loadout::loadout();
         loadout.belt[0] = Some(*slot);
         let ctx = ItemContext {
@@ -176,6 +181,7 @@ fn kit_matches_decoded_effects_and_preserves_occupied_slots() {
     };
     let rows = [(31, 0), (31, 0), (32, 7), (33, 7), (33, 9), (34, 0)].map(|(effect, region)| {
         let mut row = [0u8; 84];
+        row[20..44].fill(255);
         row[4] = effect;
         row[56..60].copy_from_slice(&1f32.to_le_bytes());
         row[64] = 8;

@@ -1,4 +1,5 @@
 use super::*;
+use ds2_core::equipment::ItemBag;
 use ds2_core::equipment::{Gear, HudLayout, InventoryCatalog, PlayerLoadout};
 use ds2_formats::{Bnd4Archive, DdsImage, TpfPackage};
 use ds2_render::pipeline::Hud;
@@ -346,7 +347,7 @@ impl Canvas<'_> {
             "Up/Down  Select     Left/Right  Adjust     Enter/A  Confirm     Esc/B  Cancel",
             GOLD,
         );
-        let before = &assets.kit.loadout;
+        let before = &assets.kit.character.loadout;
         let mut after = before.clone();
         after.attrs = ui.staged_attrs;
         let active = Some(&enc.sp_effects);
@@ -848,7 +849,7 @@ pub(super) fn draw(
         renderer,
         vfs,
     };
-    let l = &assets.kit.loadout;
+    let l = &assets.kit.character.loadout;
     let catalog = &assets.kit.catalog;
     if let Some(shop) = shop {
         ui.shop(shop, catalog, souls);
@@ -1129,9 +1130,9 @@ fn retail_hud_and_picker_render_offscreen() {
             charges: Some(0),
         },
     );
-    assets.kit.loadout = assets.kit.loadout.preview(23, Some(gear));
-    assets.kit.loadout.sync_belt_with_bag(&bag);
-    assert_eq!(assets.kit.loadout.active_belt_slot(), Some(9));
+    assets.kit.character.loadout = assets.kit.character.loadout.preview(23, Some(gear));
+    assets.kit.character.loadout.sync_belt_with_bag(&bag);
+    assert_eq!(assets.kit.character.loadout.active_belt_slot(), Some(9));
     let renderer = Renderer::new_headless(true).unwrap();
     let mut gpu = GpuScene::upload(
         &renderer,
@@ -1140,8 +1141,11 @@ fn retail_hud_and_picker_render_offscreen() {
         &[],
     )
     .unwrap();
-    let p =
-        PlayerCharacterController::new(Vec3::ZERO, 100., assets.kit.loadout.defense_and_load().1);
+    let p = PlayerCharacterController::new(
+        Vec3::ZERO,
+        100.,
+        assets.kit.character.loadout.defense_and_load().1,
+    );
     let enc = Encounter::default();
     for id in [1, 2, 3, 4, 1000000, 21100100, 40030000] {
         assert!(gpu.cache_hud_image(&renderer, id, || texture(&vfs, id)));

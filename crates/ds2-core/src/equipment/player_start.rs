@@ -255,14 +255,14 @@ impl ItemParamRecord {
 }
 
 impl PlayerStartRecord {
-    /// Build ownership once, alongside the equipment snapshot. Later gameplay moves this bag.
+    /// Build the authored character once, before attaching scripts.
     pub fn instantiate(
         &self,
         unarmed: EquippedWeapon,
         items: &BTreeMap<u32, ItemParamRecord>,
         catalog: &InventoryCatalog,
         levels: Vec<u32>,
-    ) -> Result<(PlayerLoadout, ItemBag)> {
+    ) -> Result<CharacterState> {
         let mut l = PlayerLoadout::new(self.status.to_attributes(), unarmed);
         let mut bag = ItemBag::new(levels);
         let equipment = self
@@ -288,7 +288,9 @@ impl PlayerStartRecord {
             let d = items
                 .get(key)
                 .ok_or_else(|| invalid(format!("{} missing", context())))?;
-            if slot < 6 && *key == unarmed.item_id {
+            if (slot < 6 && (*key == unarmed.item_id || d.internal_weapon()))
+                || ((6..10).contains(&slot) && d.internal_armor())
+            {
                 continue;
             }
             let entry = catalog
@@ -304,11 +306,13 @@ impl PlayerStartRecord {
                         d.ring_param_id
                     ))
                 })?;
-            if (6..10).contains(&slot) && d.internal_armor() {
-                continue;
+            if (slot >= 10 && bag.count(*key) > 0) || bag.add(*key, 1, items) != 1 {
+                return Err(invalid(format!(
+                    "{} duplicate ring or insufficient capacity",
+                    context()
+                )));
             }
             l = l.preview(slot, Some(entry.gear));
-            bag.add(*key, 1, items);
         }
         let definition = |key: &u32| {
             items.get(key).ok_or_else(|| {
@@ -321,8 +325,17 @@ impl PlayerStartRecord {
         for (i, s) in self.belt.iter().enumerate() {
             if let Some(s) = s {
                 let d = definition(&s.item_id)?;
+                if !d.belt_equippable()
+                    || s.quantity == 0
+                    || bag.count(s.item_id) > 0
+                    || bag.add(s.item_id, s.quantity, items) != s.quantity
+                {
+                    return Err(invalid(format!(
+                        "PlayerStatusParam {} belt slot {i} invalid quantity or duplicate ItemParam {}",
+                        self.status.id, s.item_id
+                    )));
+                }
                 l.belt[i] = Some(d.belt_item());
-                bag.add(s.item_id, s.quantity, items);
             }
         }
         for key in self.additional.iter().flatten() {
@@ -340,7 +353,7 @@ impl PlayerStartRecord {
                 bag.add(s.item_id, s.quantity, items);
             }
         }
-        Ok((l, bag))
+        Ok(CharacterState::from_start(l, bag))
     }
 }
 impl ItemParamRecord {

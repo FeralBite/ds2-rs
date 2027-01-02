@@ -1,6 +1,6 @@
 //! Map-local EZState host. Parsed files outlive their machines and are shared
 //! by all event instances, including multiple placements of one talk group.
-use crate::equipment::{ItemBag, ItemLotRecord, ItemParamRecord, join_flask_levels};
+use crate::equipment::{CharacterState, ItemLotRecord, ItemParamRecord, join_flask_levels};
 use crate::esd_vm::*;
 use ds2_formats::esd::EsdFile;
 use glam::Vec3;
@@ -133,12 +133,9 @@ pub struct ActiveServiceMenu {
 
 #[derive(Default, Debug)]
 pub struct EzStateWorld {
-    pub wallet: crate::stats::SoulWallet,
     pub shop_sold: Map<u32, u32>,
     pub service: Option<ActiveServiceMenu>,
     pub own_ezstate_flags: Map<(u32, i32), i32>,
-    pub bag: ItemBag,
-    pub equipped_items: Map<u32, u32>,
     pub unlock_infos: Map<u32, UnlockInfo>,
     pub disabled_guides: BTreeSet<u32>,
     pub object_attachments: Map<u32, (u32, i32)>,
@@ -250,11 +247,6 @@ pub struct EzStateRuntime<'a> {
 
 impl<'a> EzStateRuntime<'a> {
     pub fn new(data: &'a MapScripts) -> Self {
-        Self::with_bag(data, ItemBag::new(data.flask_levels.clone()))
-    }
-
-    /// Move the live inventory into the script world without replaying initial grants.
-    pub fn with_bag(data: &'a MapScripts, bag: ItemBag) -> Self {
         let mut debug = EzStateDebugSummary {
             scripts: usize::from(data.event.is_some()) + usize::from(data.talk.is_some()),
             ..Default::default()
@@ -272,10 +264,7 @@ impl<'a> EzStateRuntime<'a> {
         }
         Self {
             registry: EsdBindingRegistry::retail(),
-            world: EzStateWorld {
-                bag,
-                ..Default::default()
-            },
+            world: Default::default(),
             debug,
             data,
             instances,
@@ -291,8 +280,17 @@ impl<'a> EzStateRuntime<'a> {
     }
 
     pub fn step(&mut self, dt: f32, player: Vec3, input: Input) {
-        self.process_input(player, input);
-        self.run_scripts(dt);
+        self.step_with_character(dt, player, input, None)
+    }
+    pub fn step_with_character(
+        &mut self,
+        dt: f32,
+        player: Vec3,
+        input: Input,
+        mut character: Option<&mut CharacterState>,
+    ) {
+        self.process_input(player, input, character.as_deref_mut());
+        self.run_scripts(dt, character);
     }
     pub fn complete_service(&mut self, committed_action: bool) {
         if let Some(service) = self.world.service.take()
@@ -305,7 +303,12 @@ impl<'a> EzStateRuntime<'a> {
             i.local.usage_result = 1;
         }
     }
-    fn process_input(&mut self, player: Vec3, input: Input) {
+    fn process_input(
+        &mut self,
+        player: Vec3,
+        input: Input,
+        character: Option<&mut CharacterState>,
+    ) {
         let w = &mut self.world;
         w.player = player;
         w.interaction = None;
@@ -439,7 +442,9 @@ impl<'a> EzStateRuntime<'a> {
                     f.lit.write(id, 1);
                 } else {
                     f.resting = true;
-                    w.bag.recharge_on_rest();
+                    if let Some(c) = character {
+                        c.rest()
+                    }
                     f.refill_hp_stamina_estus = true;
                     f.menu = Dialogue {
                         speaker: id,
@@ -456,7 +461,7 @@ impl<'a> EzStateRuntime<'a> {
         self.target = candidate.as_ref().map(|(e, _)| e.id);
         w.prompt = candidate.map(|(_, p)| p);
     }
-    fn run_scripts(&mut self, dt: f32) {
+    fn run_scripts(&mut self, dt: f32, mut character: Option<&mut CharacterState>) {
         let w = &mut self.world;
         self.debug.ticks = self.debug.ticks.wrapping_add(1);
         self.debug.active.clear();
@@ -489,6 +494,7 @@ impl<'a> EzStateRuntime<'a> {
                     std::mem::swap(&mut w.dialogue, &mut i.local.background);
                 }
                 let mut host = Host {
+                    character: character.as_deref_mut(),
                     registry: &self.registry,
                     world: w,
                     local: &mut i.local,

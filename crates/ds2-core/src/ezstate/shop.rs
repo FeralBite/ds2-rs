@@ -23,11 +23,10 @@ impl EzStateRuntime<'_> {
             self.world.service = None;
         }
     }
-    fn shop_entry(&self, row: &ShopLineupRecord) -> Option<ShopEntry> {
+    fn shop_entry(&self, c: &CharacterState, row: &ShopLineupRecord) -> Option<ShopEntry> {
         let w = &self.world;
         let flagged = |id: i32| id > 0 && w.flags.read(id as u32) != 0;
-        let owned =
-            |id| w.bag.count(id) > 0 || w.equipped_items.get(&id).copied().unwrap_or_default() > 0;
+        let owned = |id| c.bag().count(id) > 0;
         if (row.sale_start_flag > 0 && !flagged(row.sale_start_flag))
             || flagged(row.sale_end_flag)
             || (row.sale_start_item != 0 && !owned(row.sale_start_item))
@@ -36,7 +35,7 @@ impl EzStateRuntime<'_> {
             return None;
         }
         let item = self.data.items.get(&row.item_id)?;
-        if item.internal_weapon() {
+        if item.internal_weapon() || item.internal_armor() {
             return None;
         }
         let remaining = match row.stock {
@@ -65,7 +64,7 @@ impl EzStateRuntime<'_> {
             remaining,
         })
     }
-    pub fn visible_shop_entries(&self) -> Vec<ShopEntry> {
+    pub fn visible_shop_entries(&self, c: &CharacterState) -> Vec<ShopEntry> {
         let Some(npc) = self.active_shop() else {
             return vec![];
         };
@@ -76,12 +75,17 @@ impl EzStateRuntime<'_> {
             .data
             .shop_lineup
             .range(npc.shop_start..=npc.shop_end)
-            .filter_map(|(_, r)| self.shop_entry(r))
+            .filter_map(|(_, r)| self.shop_entry(c, r))
             .collect();
         entries.sort_by_key(|e| self.data.shop_lineup[&e.lineup_id].sort_id);
         entries
     }
-    pub fn try_purchase_shop_item(&mut self, lineup_id: u32, quantity: u32) -> bool {
+    pub fn try_purchase_shop_item(
+        &mut self,
+        c: &mut CharacterState,
+        lineup_id: u32,
+        quantity: u32,
+    ) -> bool {
         let Some(npc) = self.active_shop() else {
             return false;
         };
@@ -92,7 +96,7 @@ impl EzStateRuntime<'_> {
         let Some(row) = self.data.shop_lineup.get(&lineup_id) else {
             return false;
         };
-        let Some(entry) = self.shop_entry(row) else {
+        let Some(entry) = self.shop_entry(c, row) else {
             return false;
         };
         let Some(cost) = entry.price.checked_mul(quantity.into()) else {
@@ -110,12 +114,10 @@ impl EzStateRuntime<'_> {
             return false;
         };
         if entry.remaining.is_some_and(|n| quantity > n)
-            || !w.bag.can_add(row.item_id, quantity, &self.data.items)
-            || !w.wallet.try_spend_at_merchant(merchant, cost)
+            || !c.purchase(merchant, row.item_id, quantity, cost, &self.data.items)
         {
             return false;
         }
-        w.bag.add(row.item_id, quantity, &self.data.items);
         let sold = w.shop_sold.entry(lineup_id).or_default();
         *sold = sold.saturating_add(quantity);
         if entry.remaining == Some(quantity) && row.sale_end_flag > 0 {

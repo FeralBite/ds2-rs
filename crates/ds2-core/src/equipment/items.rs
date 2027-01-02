@@ -312,6 +312,12 @@ impl ItemBag {
             .map_or(0, |e| e.charges.unwrap_or(e.count))
     }
     fn remaining(&self, id: u32, defs: &Map<u32, ItemParamRecord>) -> u32 {
+        if defs
+            .get(&id)
+            .is_some_and(|d| d.internal_weapon() || d.internal_armor())
+        {
+            return 0;
+        }
         defs.get(&id)
             .map_or(u32::from(u16::MAX), ItemParamRecord::ownership_limit)
             .saturating_sub(self.count(id))
@@ -533,6 +539,7 @@ mod tests {
         let defs = Map::from([(
             45,
             ItemParamRecord {
+                weapon_param_id: -1,
                 special_reset: true,
                 max_num: 8,
                 ..Default::default()

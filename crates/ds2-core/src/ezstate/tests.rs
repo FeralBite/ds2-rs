@@ -27,10 +27,14 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
     .unwrap();
     assert!(!map.items.is_empty() && !map.item_lots.is_empty());
     let mut rt = EzStateRuntime::new(&map);
+    let mut c = CharacterState::from_start(
+        Default::default(),
+        crate::equipment::ItemBag::new(map.flask_levels.clone()),
+    );
     assert_eq!(rt.debug.scripts, 2);
     let (&id, &pos) = map.bonfires.first_key_value().unwrap();
     for _ in 0..4 {
-        rt.step(DT, pos, IDLE);
+        rt.step_with_character(DT, pos, IDLE, Some(&mut c));
     }
     println!(
         "{} machines, {} generators, {} fires, faults {:?}",
@@ -43,15 +47,15 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
     let light = rt.world.prompt.clone().unwrap();
     assert_eq!(light.entity, id);
     assert!(!light.label.text.is_empty());
-    rt.step(DT, pos, YES);
+    rt.step_with_character(DT, pos, YES, Some(&mut c));
     assert_eq!(rt.world.bonfire.lit.read(id), 1);
-    rt.step(DT, pos, IDLE);
+    rt.step_with_character(DT, pos, IDLE, Some(&mut c));
     assert_ne!(rt.world.prompt.as_ref().unwrap().label.id, light.label.id);
-    rt.step(DT, pos, YES);
+    rt.step_with_character(DT, pos, YES, Some(&mut c));
     assert!(rt.world.bonfire.resting && rt.world.bonfire.refill_hp_stamina_estus);
     assert!(!rt.world.bonfire.menu.choices.is_empty());
     assert!(rt.debug.hits.contains_key(&(1, 130131)));
-    rt.step(DT, pos, BACK);
+    rt.step_with_character(DT, pos, BACK, Some(&mut c));
     assert!(rt.world.bonfire.exited && !rt.world.bonfire.resting);
     let object = rt
         .instances
@@ -60,11 +64,11 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
         .unwrap()
         .0;
     let p = map.objects[&object];
-    rt.step(DT, p, IDLE);
+    rt.step_with_character(DT, p, IDLE, Some(&mut c));
     assert_eq!(rt.world.prompt.as_ref().unwrap().entity, object);
-    rt.step(DT, p, YES);
+    rt.step_with_character(DT, p, YES, Some(&mut c));
     if rt.world.captures() {
-        rt.step(DT, p, YES);
+        rt.step_with_character(DT, p, YES, Some(&mut c));
     }
     assert!(!rt.world.captures());
     let npc = rt
@@ -80,11 +84,11 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
         .event
         .owner;
     let pos = map.generators[&npc];
-    rt.step(DT, pos, IDLE);
+    rt.step_with_character(DT, pos, IDLE, Some(&mut c));
     let talk = rt.world.prompt.as_ref().unwrap();
     assert_eq!(talk.entity, npc);
     assert!(!talk.label.text.is_empty());
-    rt.step(DT, pos, YES);
+    rt.step_with_character(DT, pos, YES, Some(&mut c));
     let line = rt
         .world
         .dialogue
@@ -95,7 +99,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
         .unwrap();
     assert!(!line.text.is_empty());
     let first = line.id;
-    rt.step(DT, pos, YES);
+    rt.step_with_character(DT, pos, YES, Some(&mut c));
     assert_ne!(
         rt.world
             .dialogue
@@ -104,7 +108,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
             .map(|l| l.id),
         Some(first)
     );
-    rt.step(DT, pos, BACK);
+    rt.step_with_character(DT, pos, BACK, Some(&mut c));
     assert!(!rt.world.captures());
     let speakers: Vec<_> = rt
         .instances
@@ -117,7 +121,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
     let p = map.generators[&herald];
     let flask = map.item_lots[&1700000].item_id[0];
     assert!(map.items[&flask].special_reset && map.items[&flask].belt_equippable());
-    assert_eq!(rt.world.bag.count(flask), 0);
+    assert_eq!(c.bag.count(flask), 0);
     let mut award = false;
     let mut event = false;
     for _ in 0..120 {
@@ -128,7 +132,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
         } else {
             IDLE
         };
-        rt.step(DT, p, input);
+        rt.step_with_character(DT, p, input, Some(&mut c));
         if let Some(d) = &rt.world.dialogue {
             assert_eq!(d.speaker, herald);
             award |= d.kind == WindowKind::ItemAward;
@@ -138,19 +142,16 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
         }
     }
     assert!(award && event && rt.focus.is_none() && !rt.world.has_dialogue());
-    assert_eq!(rt.world.bag.count(flask), 1);
-    let entry = rt.world.bag.entries.get_mut(&flask).unwrap();
+    assert_eq!(c.bag.count(flask), 1);
+    let entry = c.bag.entries.get_mut(&flask).unwrap();
     assert_eq!(entry.charges, Some(1));
     entry.charges = Some(0);
     let fire = map.bonfires[&id];
-    rt.step(DT, fire, IDLE);
-    rt.step(DT, fire, YES);
+    rt.step_with_character(DT, fire, IDLE, Some(&mut c));
+    rt.step_with_character(DT, fire, YES, Some(&mut c));
     assert!(rt.world.bonfire.resting);
-    assert_eq!(
-        rt.world.bag.display_count(flask),
-        rt.world.bag.flask_max_charges()
-    );
-    rt.step(DT, fire, BACK);
+    assert_eq!(c.bag.display_count(flask), c.bag.flask_max_charges());
+    rt.step_with_character(DT, fire, BACK, Some(&mut c));
     let mut reached_menu = false;
     for speaker in speakers {
         let p = map.generators[&speaker];
@@ -160,7 +161,7 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
             } else {
                 IDLE
             };
-            rt.step(DT, p, action);
+            rt.step_with_character(DT, p, action, Some(&mut c));
             if rt
                 .world
                 .dialogue
@@ -177,11 +178,11 @@ fn verify_retail_majula_ezstate_bonfire_and_talk() {
                     },
                 );
                 assert_eq!(rt.world.dialogue.as_ref().unwrap().selected, 1);
-                rt.step(DT, p, YES);
+                rt.step_with_character(DT, p, YES, Some(&mut c));
                 break;
             }
         }
-        rt.step(DT, p, BACK);
+        rt.step_with_character(DT, p, BACK, Some(&mut c));
         if reached_menu {
             break;
         }
@@ -360,21 +361,25 @@ fn bonfire_rest_runs_reset_script_once() {
         label: label(31),
     });
     let mut rt = EzStateRuntime::new(&data);
+    let mut c = CharacterState::from_start(
+        Default::default(),
+        crate::equipment::ItemBag::new(data.flask_levels.clone()),
+    );
     rt.world.flags.write(98, 1);
-    rt.step(DT, Vec3::NEG_X, IDLE);
+    rt.step_with_character(DT, Vec3::NEG_X, IDLE, Some(&mut c));
     assert!(rt.world.prompt.is_none());
-    rt.step(DT, Vec3::X, IDLE);
+    rt.step_with_character(DT, Vec3::X, IDLE, Some(&mut c));
     assert_eq!(rt.world.prompt.as_ref().unwrap().label.id, 21);
-    rt.step(DT, Vec3::X, YES);
+    rt.step_with_character(DT, Vec3::X, YES, Some(&mut c));
     assert_eq!(rt.world.bonfire.lit.read(88), 1);
     assert_eq!(rt.world.flags.read(98), 1);
-    rt.step(DT, Vec3::X, IDLE);
+    rt.step_with_character(DT, Vec3::X, IDLE, Some(&mut c));
     assert_eq!(rt.world.prompt.as_ref().unwrap().label.id, 22);
-    rt.step(DT, Vec3::X, YES);
+    rt.step_with_character(DT, Vec3::X, YES, Some(&mut c));
     assert_eq!(rt.world.flags.read(98), 0);
     assert!(rt.world.bonfire.resting && rt.world.bonfire.refill_hp_stamina_estus);
     assert_eq!(rt.world.bonfire.menu.choices.len(), 1);
-    rt.step(DT, Vec3::X, BACK);
+    rt.step_with_character(DT, Vec3::X, BACK, Some(&mut c));
     assert!(!rt.world.bonfire.refill_hp_stamina_estus && !rt.world.captures());
     assert_eq!(rt.active_spawn(), Some(Vec3::X));
 }
@@ -590,6 +595,7 @@ fn lot_collision_and_banner_handshakes() {
     ty[24] = 8;
     ty[27] = 1;
     let mut item = [0; 84];
+    item[20..44].fill(255);
     item[64] = 11;
     item[74] = 1;
     item[79] = 8;
@@ -622,8 +628,12 @@ fn lot_collision_and_banner_handshakes() {
         ),
     );
     let mut rt = EzStateRuntime::new(&data);
+    let mut c = CharacterState::from_start(
+        Default::default(),
+        crate::equipment::ItemBag::new(data.flask_levels.clone()),
+    );
     for input in [IDLE, IDLE, YES] {
-        rt.step(DT, Vec3::ZERO, input);
+        rt.step_with_character(DT, Vec3::ZERO, input, Some(&mut c));
     }
     for (kind, input) in [
         (WindowKind::ItemAward, YES),
@@ -637,10 +647,10 @@ fn lot_collision_and_banner_handshakes() {
             d.message.as_ref().unwrap().id,
             if kind == WindowKind::EventMsg { 13 } else { 66 }
         );
-        rt.step(DT, Vec3::ZERO, input);
+        rt.step_with_character(DT, Vec3::ZERO, input, Some(&mut c));
     }
     assert!(!rt.world.has_dialogue() && rt.world.completed.contains(&83));
-    let bag = &mut rt.world.bag;
+    let bag = &mut c.bag;
     assert_eq!(bag.count(55), 0);
     assert_eq!(bag.count(66), 1);
     assert_eq!(bag.add(55, 9, &data.items), 3);
@@ -903,12 +913,13 @@ fn soul_commands_compare_balance_and_memory_separately() {
             ],
         );
         let mut rt = EzStateRuntime::new(&data);
-        rt.step(DT, Vec3::ZERO, IDLE);
-        assert_eq!(rt.world.flags.read(81), 1, "comparison {op}");
-        assert_eq!(
-            (rt.world.wallet.souls, rt.world.wallet.soul_memory),
-            (10, 30)
+        let mut c = CharacterState::from_start(
+            Default::default(),
+            crate::equipment::ItemBag::new(data.flask_levels.clone()),
         );
+        rt.step_with_character(DT, Vec3::ZERO, IDLE, Some(&mut c));
+        assert_eq!(rt.world.flags.read(81), 1, "comparison {op}");
+        assert_eq!((c.wallet.souls, c.wallet.soul_memory), (10, 30));
     }
 }
 
@@ -926,8 +937,12 @@ fn retail_merchant_shops() {
     assert!(requested && !map.shop_lineup.is_empty());
     for (owner, line) in [(105, 76100000), (415, 77700400)] {
         let mut rt = EzStateRuntime::new(&map);
+        let mut c = CharacterState::from_start(
+            Default::default(),
+            crate::equipment::ItemBag::new(map.flask_levels.clone()),
+        );
         let pos = map.generators[&owner];
-        rt.world.wallet.grant_souls(100000);
+        c.wallet.grant_souls(100000);
         for _ in 0..900 {
             if rt.world.service.is_some() {
                 break;
@@ -946,20 +961,20 @@ fn retail_merchant_shops() {
             } else {
                 IDLE
             };
-            rt.step(DT, pos, input);
+            rt.step_with_character(DT, pos, input, Some(&mut c));
         }
         let service = rt.world.service.unwrap();
         let ServiceMenuKind::Shop { npc_event_id } = service.kind else {
             panic!("expected shop")
         };
-        let entries = rt.visible_shop_entries();
+        let entries = rt.visible_shop_entries(&c);
         let entry = entries.iter().find(|e| e.lineup_id == line).unwrap();
         assert_eq!(entry.price, if owner == 105 { 1200 } else { 13400 });
         assert_eq!(entry.remaining, if owner == 105 { None } else { Some(1) });
-        assert!(rt.try_purchase_shop_item(line, 1));
-        assert_eq!(rt.world.bag.count(entry.item_id), 1);
-        assert_eq!(rt.world.wallet.spent_souls[&npc_event_id], entry.price);
-        rt.step(DT, pos, IDLE);
+        assert!(rt.try_purchase_shop_item(&mut c, line, 1));
+        assert_eq!(c.bag.count(entry.item_id), 1);
+        assert_eq!(c.wallet.spent_souls[&npc_event_id], entry.price);
+        rt.step_with_character(DT, pos, IDLE, Some(&mut c));
         let local = &mut rt
             .instances
             .iter_mut()
@@ -967,6 +982,7 @@ fn retail_merchant_shops() {
             .unwrap()
             .local;
         let mut host = Host {
+            character: Some(&mut c),
             world: &mut rt.world,
             registry: &rt.registry,
             local,
@@ -978,9 +994,9 @@ fn retail_merchant_shops() {
             EsdValue::Int(1)
         );
         if owner == 415 {
-            assert!(!rt.try_purchase_shop_item(line, 1));
+            assert!(!rt.try_purchase_shop_item(&mut c, line, 1));
             assert!(
-                !rt.visible_shop_entries()
+                !rt.visible_shop_entries(&c)
                     .iter()
                     .any(|e| e.lineup_id == line)
             );
@@ -990,8 +1006,8 @@ fn retail_merchant_shops() {
             let item = &map.items[&entry.item_id];
             assert!(item.weapon_param_id > 0 || item.armor_param_id > 0);
             assert_eq!(item.max_num, 1);
-            assert!(rt.try_purchase_shop_item(line, 1));
-            assert_eq!(rt.world.bag.count(entry.item_id), 2);
+            assert!(rt.try_purchase_shop_item(&mut c, line, 1));
+            assert_eq!(c.bag.count(entry.item_id), 2);
             assert_eq!(rt.world.globals.read(227), 2400);
             assert!(!entries.iter().any(|e| e.lineup_id == 76100211));
             // The merchant's tier event evaluates on map entry. Carry the earned
@@ -999,13 +1015,13 @@ fn retail_merchant_shops() {
             let mut reload = EzStateRuntime::new(&map);
             reload.world.globals = rt.world.globals.clone();
             for _ in 0..60 {
-                reload.step(DT, pos, IDLE);
+                reload.step_with_character(DT, pos, IDLE, Some(&mut c));
             }
             assert_eq!(reload.world.flags.read(102611), 1);
             reload.world.service = Some(service);
             assert!(
                 reload
-                    .visible_shop_entries()
+                    .visible_shop_entries(&c)
                     .iter()
                     .any(|e| e.lineup_id == 76100211)
             );
@@ -1121,13 +1137,17 @@ fn unlimited_equipment_and_spells_allow_repeated_purchases() {
         data.items = shop_items(reference);
         data.shop_lineup.get_mut(&82).unwrap().item_id = 61;
         let mut rt = EzStateRuntime::new(&data);
+        let mut c = CharacterState::from_start(
+            Default::default(),
+            crate::equipment::ItemBag::new(data.flask_levels.clone()),
+        );
         for input in [IDLE, IDLE, YES, YES, IDLE] {
-            rt.step(DT, Vec3::ZERO, input);
+            rt.step_with_character(DT, Vec3::ZERO, input, Some(&mut c));
         }
-        rt.world.wallet.grant_souls(100);
+        c.wallet.grant_souls(100);
         for count in 1..=3 {
-            assert!(rt.try_purchase_shop_item(82, 1));
-            assert_eq!(rt.world.bag.count(61), count);
+            assert!(rt.try_purchase_shop_item(&mut c, 82, 1));
+            assert_eq!(c.bag.count(61), count);
         }
     }
 }
@@ -1137,45 +1157,49 @@ fn shop_gates_prices_stock_and_atomic_spend() {
     let mut data = shop_fixture();
     data.items = shop_items(20);
     let mut rt = EzStateRuntime::new(&data);
+    let mut c = CharacterState::from_start(
+        Default::default(),
+        crate::equipment::ItemBag::new(data.flask_levels.clone()),
+    );
     for input in [IDLE, IDLE, YES, YES, IDLE] {
-        rt.step(DT, Vec3::ZERO, input);
+        rt.step_with_character(DT, Vec3::ZERO, input, Some(&mut c));
     }
     assert!(rt.world.captures_menu());
-    assert_eq!(rt.visible_shop_entries().len(), 1);
-    assert!(!rt.try_purchase_shop_item(81, 1));
+    assert_eq!(rt.visible_shop_entries(&c).len(), 1);
+    assert!(!rt.try_purchase_shop_item(&mut c, 81, 1));
     rt.world.flags.write(41, 1);
-    assert_eq!(rt.visible_shop_entries().len(), 1);
-    rt.world.bag.add(47, 1, &data.items);
-    rt.world.bag.add(48, 1, &data.items);
-    assert_eq!(rt.visible_shop_entries().len(), 1);
-    rt.world.bag.remove(48, 1);
-    let entries = rt.visible_shop_entries();
+    assert_eq!(rt.visible_shop_entries(&c).len(), 1);
+    c.bag.add(47, 1, &data.items);
+    c.bag.add(48, 1, &data.items);
+    assert_eq!(rt.visible_shop_entries(&c).len(), 1);
+    c.bag.remove(48, 1);
+    let entries = rt.visible_shop_entries(&c);
     assert_eq!((entries[0].price, entries[1].price), (8, 4));
-    assert!(!rt.try_purchase_shop_item(81, 1));
-    rt.world.wallet.grant_souls(100);
+    assert!(!rt.try_purchase_shop_item(&mut c, 81, 1));
+    c.wallet.grant_souls(100);
     for (id, n) in [(81, 0), (81, 3), (82, 4), (83, 1)] {
-        assert!(!rt.try_purchase_shop_item(id, n));
+        assert!(!rt.try_purchase_shop_item(&mut c, id, n));
     }
-    assert_eq!(rt.world.wallet.souls, 100);
-    assert!(rt.world.shop_sold.is_empty() && rt.world.wallet.spent_souls.is_empty());
+    assert_eq!(c.wallet.souls, 100);
+    assert!(rt.world.shop_sold.is_empty() && c.wallet.spent_souls.is_empty());
     assert_eq!(rt.world.globals.read(53), 0);
-    assert!(rt.try_purchase_shop_item(81, 1));
-    assert_eq!(rt.visible_shop_entries()[0].remaining, Some(1));
+    assert!(rt.try_purchase_shop_item(&mut c, 81, 1));
+    assert_eq!(rt.visible_shop_entries(&c)[0].remaining, Some(1));
     assert_eq!(rt.world.flags.read(43), 0);
-    assert!(rt.try_purchase_shop_item(81, 1));
+    assert!(rt.try_purchase_shop_item(&mut c, 81, 1));
     assert_eq!(rt.world.flags.read(43), 1);
-    assert!(!rt.try_purchase_shop_item(81, 1));
-    assert!(rt.try_purchase_shop_item(82, 3));
-    assert!(!rt.try_purchase_shop_item(82, 1));
-    assert_eq!(rt.visible_shop_entries()[0].remaining, None);
-    assert_eq!(rt.world.bag.count(61), 2);
-    assert_eq!(rt.world.wallet.souls, 72);
-    assert_eq!(rt.world.wallet.spent_souls[&72], 28);
+    assert!(!rt.try_purchase_shop_item(&mut c, 81, 1));
+    assert!(rt.try_purchase_shop_item(&mut c, 82, 3));
+    assert!(!rt.try_purchase_shop_item(&mut c, 82, 1));
+    assert_eq!(rt.visible_shop_entries(&c)[0].remaining, None);
+    assert_eq!(c.bag.count(61), 2);
+    assert_eq!(c.wallet.souls, 72);
+    assert_eq!(c.wallet.spent_souls[&72], 28);
     assert_eq!(rt.world.globals.read(53), 28);
     rt.close_shop_overlay();
-    assert!(!rt.try_purchase_shop_item(82, 1));
+    assert!(!rt.try_purchase_shop_item(&mut c, 82, 1));
     assert!(rt.world.captures_menu());
-    rt.step(DT, Vec3::ZERO, YES);
+    rt.step_with_character(DT, Vec3::ZERO, YES, Some(&mut c));
     assert!(rt.world.service.is_some());
 }
 

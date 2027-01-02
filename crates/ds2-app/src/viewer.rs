@@ -5,10 +5,10 @@ mod encounter;
 mod inventory;
 use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
 use ds2_core::ezstate::{EzStateRuntime, Input as EzInput, MapScripts, ServiceMenuKind, ShopEntry};
-use ds2_core::stats::{LevelUpSession, SoulWallet};
+use ds2_core::stats::LevelUpSession;
 use ds2_vfs::{VfsPath, VirtualFileSystem};
 
-use ds2_core::equipment::{GearChange, ItemBag};
+use ds2_core::equipment::{CharacterState, GearChange};
 use encounter::Encounter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -188,13 +188,7 @@ pub fn run_with_vfs(
     .map_err(|e| warn!(%e,"map EZState unavailable"))
     .ok();
     let mut app = ViewerApp::new(scene, t_pose);
-    app.ez = scripts.as_ref().map(|scripts| {
-        if app.scene.player_assets.is_some() {
-            EzStateRuntime::with_bag(scripts, std::mem::take(&mut app.bag))
-        } else {
-            EzStateRuntime::new(scripts)
-        }
-    });
+    app.ez = scripts.as_ref().map(EzStateRuntime::new);
     app.vfs = vfs;
     event_loop.run_app(&mut app)?;
     if let Some(err) = app.fatal_error {
@@ -234,17 +228,25 @@ impl ShopMenuState {
             (self.selected as i32 + delta).rem_euclid(self.entries.len().max(1) as i32) as usize;
         self.quantity = 1;
     }
-    fn update(&mut self, ez: &mut EzStateRuntime<'_>, confirm: bool) {
+    fn update(
+        &mut self,
+        ez: &mut EzStateRuntime<'_>,
+        mut character: Option<&mut CharacterState>,
+        confirm: bool,
+    ) {
         let selected = self.entries.get(self.selected).map(|e| e.lineup_id);
-        if confirm && let Some(id) = selected {
-            self.notice = if ez.try_purchase_shop_item(id, self.quantity) {
+        if confirm
+            && let Some(id) = selected
+            && let Some(c) = character.as_deref_mut()
+        {
+            self.notice = if ez.try_purchase_shop_item(c, id, self.quantity) {
                 "Purchased"
             } else {
                 "Cannot buy - check souls, stock and bag capacity"
             };
             self.quantity = 1;
         }
-        self.entries = ez.visible_shop_entries();
+        self.entries = character.map_or_else(Vec::new, |c| ez.visible_shop_entries(c));
         if let Some(i) = self
             .entries
             .iter()
@@ -261,8 +263,6 @@ impl ShopMenuState {
 struct ViewerApp<'a> {
     npcs: Vec<NpcActorInstance>,
     ez: Option<EzStateRuntime<'a>>,
-    bag: ItemBag,
-    wallet: SoulWallet,
     shop_ui: Option<ShopMenuState>,
     level_up_ui: Option<LevelUpSession>,
     service_stick: Option<Axis>,
@@ -328,7 +328,7 @@ impl ViewerApp<'_> {
 
         Self::with_gamepad(scene, t_pose_enabled, gilrs)
     }
-    fn with_gamepad(mut scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
+    fn with_gamepad(scene: LoadedMapScene, t_pose_enabled: bool, gilrs: Option<Gilrs>) -> Self {
         let mut collision_world = scene.build_collision_world();
         let npcs = scene
             .friendly_npcs
@@ -346,7 +346,7 @@ impl ViewerApp<'_> {
         let equip_load = scene
             .player_assets
             .as_ref()
-            .map(|a| a.kit.loadout.defense_and_load().1)
+            .map(|a| a.kit.character.loadout.defense_and_load().1)
             .unwrap_or_else(|| compute_equip_load_state(12, 0., &[], 0.));
         let mut player = PlayerCharacterController::new(MAJULA_PLAYER_SPAWN, 100.0, equip_load);
         if let Some(assets) = &scene.player_assets {
@@ -360,12 +360,6 @@ impl ViewerApp<'_> {
         Self {
             npcs,
             ez: None,
-            bag: scene
-                .player_assets
-                .as_mut()
-                .and_then(|a| a.kit.take_initial_bag())
-                .unwrap_or_default(),
-            wallet: Default::default(),
             shop_ui: None,
             level_up_ui: None,
             service_stick: None,
@@ -450,7 +444,7 @@ impl ViewerApp<'_> {
             return;
         };
         if !ds2_core::defense::free(self.player.state_machine.state()) {
-            let l = &a.kit.loadout;
+            let l = &a.kit.character.loadout;
             println!(
                 "Gear locked during action | Powerstance eligible={} STR/DEX shortfall {:?}",
                 l.eligible(),
@@ -461,7 +455,7 @@ impl ViewerApp<'_> {
         match key {
             KeyCode::F6 => a.swap_armor(),
             KeyCode::F9 => a.toggle_ring(),
-            KeyCode::F8 => a.kit.loadout.cycle_test_vitality(),
+            KeyCode::F8 => a.kit.character.loadout.cycle_test_vitality(),
             _ => {
                 let change = match key {
                     KeyCode::Digit1 | KeyCode::Digit2 => GearChange::Cycle {
@@ -470,7 +464,7 @@ impl ViewerApp<'_> {
                     _ => GearChange::Toggle { hold },
                 };
                 if let GearChange::Cycle { left } = change
-                    && !a.kit.loadout.can_cycle(left)
+                    && !a.kit.character.loadout.can_cycle(left)
                 {
                     return;
                 }
@@ -478,9 +472,9 @@ impl ViewerApp<'_> {
                 let (left, style) = match change {
                     GearChange::Cycle { left } => (left, if left { 20 } else { 30 }),
                     GearChange::Toggle { .. } => {
-                        let mut next = a.kit.loadout.clone();
+                        let mut next = a.kit.character.loadout.clone();
                         next.apply_change(change);
-                        let left = [next.stance(), a.kit.loadout.stance()]
+                        let left = [next.stance(), a.kit.character.loadout.stance()]
                             .contains(&WeaponStance::TwoHandedLeft);
                         (left, if left { 20 } else { 10 })
                     }
@@ -497,7 +491,7 @@ impl ViewerApp<'_> {
                 // Keep the 20-tick return-to-one-hand commitment while
                 // retiming the hand-specific layer over that interval.
                 let duration = if matches!(change, GearChange::Toggle { .. })
-                    && a.kit.loadout.stance() != WeaponStance::OneHanded
+                    && a.kit.character.loadout.stance() != WeaponStance::OneHanded
                 {
                     20
                 } else {
@@ -561,8 +555,8 @@ impl ViewerApp<'_> {
         let next = self.menu.input_with_bag(
             input,
             &a.kit.catalog,
-            Some(Self::active_bag(&self.ez, &self.bag)),
-            &a.kit.loadout,
+            Some(a.kit.character.bag()),
+            &a.kit.character.loadout,
         );
         if let Some(next) = next {
             if !ds2_core::defense::free(self.player.state_machine.state()) {
@@ -579,9 +573,6 @@ impl ViewerApp<'_> {
                 self.refresh_player_mesh();
             }
         }
-    }
-    fn active_bag<'b>(ez: &'b Option<EzStateRuntime<'_>>, fallback: &'b ItemBag) -> &'b ItemBag {
-        ez.as_ref().map_or(fallback, |ez| &ez.world.bag)
     }
     fn request_use_belt_item(&mut self) {
         if self.camera_mode == CameraMode::ThirdPerson
@@ -614,14 +605,12 @@ impl ViewerApp<'_> {
         let Some(a) = &mut self.scene.player_assets else {
             return;
         };
-        let (bag, flags) = match &mut self.ez {
-            Some(ez) => (&mut ez.world.bag, Some(&ez.world.flags)),
-            None => (&mut self.bag, None),
-        };
+        let flags = self.ez.as_ref().map(|ez| &ez.world.flags);
+        let (bag, loadout) = a.kit.character.item_parts();
         let mut ctx = ds2_core::item_use::ItemContext {
             data: &a.kit.consumables,
             bag,
-            loadout: &mut a.kit.loadout,
+            loadout,
             effects: &mut self.encounter.sp_effects,
             max_hp: self.encounter.max_hp,
             timelines: &a.timelines,
@@ -665,7 +654,7 @@ impl ViewerApp<'_> {
         );
         input.movement_limit = self.encounter.item_use.speed_limit();
         self.encounter
-            .refresh_stats(&a.kit.loadout, &mut self.player);
+            .refresh_stats(&a.kit.character.loadout, &mut self.player);
     }
     fn cycle_belt(&mut self) {
         if !self.menu.captures()
@@ -673,18 +662,9 @@ impl ViewerApp<'_> {
             && self.cancel_item_recovery()
             && let Some(a) = &mut self.scene.player_assets
         {
-            a.kit.loadout.cycle_belt();
+            a.kit.character.loadout.cycle_belt();
         }
     }
-    fn wallet(&self) -> &SoulWallet {
-        self.ez.as_ref().map_or(&self.wallet, |ez| &ez.world.wallet)
-    }
-    fn wallet_mut(&mut self) -> &mut SoulWallet {
-        self.ez
-            .as_mut()
-            .map_or(&mut self.wallet, |ez| &mut ez.world.wallet)
-    }
-
     fn service_key(&mut self, key: KeyCode) {
         use KeyCode::*;
         if let Some(ui) = &mut self.shop_ui {
@@ -704,7 +684,7 @@ impl ViewerApp<'_> {
     }
     fn level_key(&mut self, key: KeyCode) {
         use KeyCode::*;
-        let (Some(ui), Some(a), Some(ez)) =
+        let (Some(ui), Some(a), Some(_)) =
             (&mut self.level_up_ui, &self.scene.player_assets, &self.ez)
         else {
             return;
@@ -729,7 +709,7 @@ impl ViewerApp<'_> {
                 } else {
                     1
                 };
-                ui.step_attr(delta, &a.kit.level_up_costs, ez.world.wallet.souls);
+                ui.step_attr(delta, &a.kit.level_up_costs, a.kit.character.wallet().souls);
             }
             Enter | NumpadEnter => self.ez_input.confirm = true,
             Escape | Backspace => self.ez_input.cancel = true,
@@ -1007,7 +987,7 @@ impl ViewerApp<'_> {
                         .and_then(|id| assets.graph_routes.get(&id))
                 {
                     let parry = matches!(state, ActionState::Parry { .. });
-                    let left = assets.kit.loadout.stance()
+                    let left = assets.kit.character.loadout.stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
                         || if parry {
                             self.player.parry_left
@@ -1279,15 +1259,15 @@ impl ViewerApp<'_> {
                             }))
                     || (matches!(state, ActionState::Parry { .. })
                         && self.player.parry_left
-                        && !assets.kit.loadout.two_handed())
+                        && !assets.kit.character.loadout.two_handed())
                     || (matches!(self.player.playback_state, ActionState::Attack { .. })
                         && self.player.left_attack)
                     || (matches!(
                         state,
                         ActionState::Attack { .. } | ActionState::Parry { .. }
-                    ) && assets.kit.loadout.stance()
+                    ) && assets.kit.character.loadout.stance()
                         == ds2_core::equipment::WeaponStance::TwoHandedLeft
-                        && (assets.kit.loadout.primary().is_none()
+                        && (assets.kit.character.loadout.primary().is_none()
                             || assets.primary_socket() == ds2_formats::DUMMY_LEFT_HAND_WEAPON))
                 {
                     assets.mirror_parry(&mut target);
@@ -1458,7 +1438,7 @@ impl ViewerApp<'_> {
                 .encounter
                 .attachments
                 .iter_mut()
-                .zip(assets.kit.loadout.fist_sockets())
+                .zip(assets.kit.character.loadout.fist_sockets())
             {
                 if let Some(id) = dummy {
                     *item = assets
@@ -1472,10 +1452,8 @@ impl ViewerApp<'_> {
 
     fn respawn(&mut self) {
         self.clear_items();
-        if let Some(ez) = &mut self.ez {
-            ez.world.bag.recharge_on_rest();
-        } else {
-            self.bag.recharge_on_rest();
+        if let Some(a) = &mut self.scene.player_assets {
+            a.kit.character.respawn()
         }
         if let Some(assets) = &self.scene.enemy_assets {
             self.encounter.reset(&mut self.collision_world, assets);
@@ -1509,7 +1487,7 @@ impl ViewerApp<'_> {
             self.encounter
                 .sp_effects
                 .tick_60hz(&mut self.encounter.player.hp, self.encounter.max_hp);
-            let rate = a.kit.loadout.effects().hp_per_second;
+            let rate = a.kit.character.loadout.effects().hp_per_second;
             if rate == 0. || rate.signum() != self.passive_hp.signum() {
                 self.passive_hp = 0.;
             }
@@ -1554,14 +1532,18 @@ impl ViewerApp<'_> {
         }
         let ez_menu_before = self.ez_captures_menu();
         if let Some(ez) = &mut self.ez {
-            if let Some(a) = &self.scene.player_assets {
-                ez.world.equipped_items.clear();
-                for gear in (0..24).filter_map(|i| a.kit.loadout.equipped(i)) {
-                    *ez.world.equipped_items.entry(gear.id()).or_default() += 1;
-                }
-            }
             let input = std::mem::take(&mut self.ez_input);
-            ez.step(FIXED_DT_60HZ, self.player.foot_position(), input);
+            let mut character = self
+                .scene
+                .player_assets
+                .as_mut()
+                .map(|a| &mut a.kit.character);
+            ez.step_with_character(
+                FIXED_DT_60HZ,
+                self.player.foot_position(),
+                input,
+                character.as_deref_mut(),
+            );
             // Resolve input after the distance check, before refreshing the HUD.
             let shop = matches!(
                 ez.world.service.map(|s| s.kind),
@@ -1577,12 +1559,12 @@ impl ViewerApp<'_> {
                         ez.close_shop_overlay();
                         self.shop_ui = None;
                     } else {
-                        ui.update(ez, input.confirm);
+                        ui.update(ez, character, input.confirm);
                     }
                 } else {
                     self.service_stick = None;
                     self.shop_ui = Some(ShopMenuState {
-                        entries: ez.visible_shop_entries(),
+                        entries: character.map_or_else(Vec::new, |c| ez.visible_shop_entries(c)),
                         selected: 0,
                         quantity: 1,
                         notice: "",
@@ -1595,32 +1577,25 @@ impl ViewerApp<'_> {
                     if input.cancel {
                         ez.complete_service(false);
                         self.level_up_ui = None;
-                    } else if input.confirm
-                        && let Some(attrs) = ui.commit(&a.kit.level_up_costs, &mut ez.world.wallet)
-                    {
-                        a.kit.loadout.attrs = attrs;
+                    } else if input.confirm && a.kit.character.level_up(ui, &a.kit.level_up_costs) {
                         self.encounter
-                            .refresh_stats(&a.kit.loadout, &mut self.player);
+                            .refresh_stats(&a.kit.character.loadout, &mut self.player);
                         ez.complete_service(true);
                         self.level_up_ui = None;
                     }
                 } else {
                     self.service_stick = None;
-                    self.level_up_ui = Some(LevelUpSession::new(a.kit.loadout.attrs));
+                    self.level_up_ui = Some(LevelUpSession::new(a.kit.character.loadout.attrs));
                 }
             } else {
                 ez.complete_service(false);
             }
 
-            if let Some(a) = &mut self.scene.player_assets {
-                a.kit.loadout.sync_belt_with_bag(&ez.world.bag);
-            }
             if ez.world.bonfire.refill_hp_stamina_estus {
-                ez.world.bag.recharge_on_rest();
                 self.clear_items();
                 if let Some(a) = &self.scene.player_assets {
                     self.encounter
-                        .refresh_stats(&a.kit.loadout, &mut self.player);
+                        .refresh_stats(&a.kit.character.loadout, &mut self.player);
                 }
                 self.encounter.player.hp = self.encounter.max_hp;
                 self.player.stamina = self.player.max_stamina;
@@ -1645,7 +1620,7 @@ impl ViewerApp<'_> {
                 .map_or(frame == duration / 2, |s| s.swap)
             && let Some(a) = &mut self.scene.player_assets
         {
-            a.kit.loadout.apply_change(change);
+            a.kit.character.loadout.apply_change(change);
             a.bind_gear();
             self.encounter.equip(a, &mut self.player);
             self.refresh_player_mesh();
@@ -1688,7 +1663,7 @@ impl ViewerApp<'_> {
         self.last_block = input.block;
         if let Some(a) = &mut self.scene.player_assets {
             use ds2_core::morpheme_runtime::{ActionKind, HandButton};
-            let l = &a.kit.loadout;
+            let l = &a.kit.character.loadout;
             let edges = [
                 input.attack_pressed,
                 input.heavy_attack_pressed,
@@ -1800,7 +1775,7 @@ impl ViewerApp<'_> {
             || matches!(self.player.playback_state, ActionState::Parry { .. })
         {
             if self.scene.player_assets.as_ref().is_some_and(|a| {
-                a.kit.loadout.two_handed()
+                a.kit.character.loadout.two_handed()
                     || if matches!(self.player.playback_state, ActionState::Parry { .. }) {
                         !self.player.parry_left
                     } else {
@@ -2057,7 +2032,6 @@ impl ViewerApp<'_> {
         }
         self.input.mouse_delta = (0.0, 0.0);
 
-        let souls = self.wallet().souls;
         let (Some(renderer), Some(gpu_scene)) = (&mut self.renderer, &mut self.gpu_scene) else {
             return;
         };
@@ -2092,8 +2066,8 @@ impl ViewerApp<'_> {
                 &self.vfs,
                 a,
                 &self.menu,
-                Self::active_bag(&self.ez, &self.bag),
-                souls,
+                a.kit.character.bag(),
+                a.kit.character.wallet().souls,
                 self.level_up_ui.as_ref(),
                 self.shop_ui.as_ref(),
                 &self.player,
@@ -2283,18 +2257,16 @@ impl ApplicationHandler for ViewerApp<'_> {
                     match code {
                         KeyCode::F7 if pressed && !event.repeat && !self.ez_captures_menu() => {
                             if let Some(a) = &mut self.scene.player_assets {
-                                let bag = self
-                                    .ez
-                                    .as_mut()
-                                    .map_or(&mut self.bag, |ez| &mut ez.world.bag);
+                                let (bag, loadout) = a.kit.character.item_parts();
                                 let status = consumables::grant(
                                     &a.kit.catalog,
                                     &a.kit.consumables,
                                     bag,
-                                    &mut a.kit.loadout,
+                                    loadout,
                                 );
-                                self.wallet_mut().grant_souls(50_000);
-                                let status = format!("Souls {} | {status}", self.wallet().souls);
+                                a.kit.character.grant_souls(50_000);
+                                let status =
+                                    format!("Souls {} | {status}", a.kit.character.wallet().souls);
                                 println!("{status}");
                                 self.kit_status = Some((Instant::now(), status));
                             }

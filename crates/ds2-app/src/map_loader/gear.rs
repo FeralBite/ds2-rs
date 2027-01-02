@@ -10,11 +10,10 @@ pub(super) const ARMOR_PATHS: [(&str, &str); 4] =
 type Mesh = (String, Flver2);
 #[derive(Clone, Debug)]
 pub struct Kit {
-    pub loadout: PlayerLoadout,
+    pub character: CharacterState,
     pub level_up_costs: ds2_core::stats::LevelUpCostTable,
     face_masks: HashMap<u32, u64>,
     pub start: PlayerStartRecord,
-    initial_bag: Option<ItemBag>,
     armor: Option<ArmorSwap>,
     ring: Option<Option<EquippedRing>>,
     hidden_body: Vec<(u32, Mesh)>,
@@ -109,10 +108,6 @@ impl Kit {
             .context("Set DS2_REGULATION_AES_KEY to load retail equipment")?;
         let archive = unwrap_regulation_ctr(&vfs.read_regulation()?, &cfg)?;
         Self::from_regulation(vfs, &archive, None)
-    }
-
-    pub fn take_initial_bag(&mut self) -> Option<ItemBag> {
-        self.initial_bag.take()
     }
 
     pub fn from_regulation(
@@ -288,7 +283,7 @@ impl Kit {
         for items in &mut catalog.0 {
             items.sort_by_key(|i| i.gear.id());
         }
-        let (loadout, bag) = start.instantiate(unarmed, &definitions, &catalog, levels)?;
+        let character = start.instantiate(unarmed, &definitions, &catalog, levels)?;
         for slot in &mut catalog.0[1..5] {
             slot.retain(|i| !definitions[&i.gear.id()].internal_armor());
         }
@@ -325,9 +320,8 @@ impl Kit {
                 .next()
                 .context("missing reinforcement limits")?,
             },
-            loadout,
+            character,
             start,
-            initial_bag: Some(bag),
             armor: None,
             face_masks,
             ring: None,
@@ -345,10 +339,11 @@ impl Kit {
         mut read: impl FnMut(&[&str]) -> Option<Mesh>,
     ) -> Result<()> {
         for w in self
+            .character
             .loadout
             .right
             .iter()
-            .chain(&self.loadout.left)
+            .chain(&self.character.loadout.left)
             .flatten()
         {
             let shield = w.class.is_shield();
@@ -386,19 +381,21 @@ impl Kit {
         Ok(())
     }
     pub(super) fn armor_path(&self, vfs: &VirtualFileSystem, index: usize) -> Option<String> {
-        let item = self.catalog.get(self.loadout.equipped(index + 6)?)?;
+        let item = self
+            .catalog
+            .get(self.character.loadout.equipped(index + 6)?)?;
         let (dir, prefix) = ARMOR_PATHS[index];
         Some(part_path(vfs, dir, prefix, item.model, true))
     }
     pub fn toggle_ring(&mut self) -> bool {
         if let Some(previous) = self.ring.take() {
-            self.loadout.rings[0] = previous;
+            self.character.loadout.rings[0] = previous;
             return true;
         }
-        let Some(ring) = self.catalog.load_ring(&self.loadout) else {
+        let Some(ring) = self.catalog.load_ring(&self.character.loadout) else {
             return false;
         };
-        self.ring = Some(self.loadout.rings[0].replace(ring));
+        self.ring = Some(self.character.loadout.rings[0].replace(ring));
         true
     }
     pub(super) fn mesh(&self, w: EquippedWeapon) -> Option<Mesh> {
@@ -411,7 +408,7 @@ impl LoadedPlayerAssets {
         &self.kit.level_up_costs
     }
     fn motion_loadout(&self) -> PlayerLoadout {
-        let mut l = self.kit.loadout.clone();
+        let mut l = self.kit.character.loadout.clone();
         ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply_left_variant(
             &mut l,
             &self.kit.catalog,
@@ -492,7 +489,7 @@ impl LoadedPlayerAssets {
         result
     }
     pub(crate) fn player_display_masks(&self) -> Vec<u64> {
-        let mask = self.kit.loadout.armor[0]
+        let mask = self.kit.character.loadout.armor[0]
             .and_then(|(piece, _)| self.kit.face_masks.get(&piece.id).copied())
             .unwrap_or(u64::MAX);
         self.loaded_part_ids
@@ -509,7 +506,7 @@ impl LoadedPlayerAssets {
             .collect()
     }
     pub(super) fn sync_body(&mut self) {
-        let visible = self.kit.loadout.bare_parts();
+        let visible = self.kit.character.loadout.bare_parts();
         for (i, &(_, id, _)) in BASE_PARTS.iter().enumerate() {
             if visible[i] {
                 if let Some(j) = self.kit.hidden_body.iter().position(|(key, _)| *key == id) {
@@ -541,7 +538,7 @@ impl LoadedPlayerAssets {
             println!("F6 armor unavailable");
             return;
         };
-        armor.toggle(&mut kit.loadout);
+        armor.toggle(&mut kit.character.loadout);
         let spare = std::mem::take(&mut kit.spare_parts);
         for i in (0..self.parts.len()).rev() {
             if let PartOwner::Armor(id) = self.loaded_part_ids[i].1 {
@@ -571,7 +568,7 @@ impl LoadedPlayerAssets {
         next: PlayerLoadout,
     ) -> Result<()> {
         if (14..24).contains(&slot) {
-            self.kit.loadout = next;
+            self.kit.character.loadout = next;
             return Ok(());
         }
         let gear = next.equipped(slot);
@@ -658,7 +655,7 @@ impl LoadedPlayerAssets {
             }
         }
         if (6..10).contains(&slot) {
-            if let Some(old) = self.kit.loadout.equipped(slot) {
+            if let Some(old) = self.kit.character.loadout.equipped(slot) {
                 for i in (0..self.parts.len()).rev() {
                     if self.loaded_part_ids[i].1 == PartOwner::Armor(old.id()) {
                         self.loaded_part_ids.remove(i);
@@ -698,7 +695,7 @@ impl LoadedPlayerAssets {
             }
             !owners.is_empty()
         });
-        self.kit.loadout = next;
+        self.kit.character.loadout = next;
         self.sync_body();
         self.bind_gear();
         Ok(())
@@ -758,7 +755,7 @@ impl LoadedPlayerAssets {
     // A left two-hand guard has the plate on L_Weapon even though the
     // renderer stores the single equipped mesh in its primary slot.
     pub(crate) fn primary_socket(&self) -> i16 {
-        let l = &self.kit.loadout;
+        let l = &self.kit.character.loadout;
         if l.stance() == WeaponStance::TwoHandedLeft
             && l.primary().is_some_and(|w| w.class.is_shield())
         {
@@ -1103,7 +1100,7 @@ impl LoadedPlayerAssets {
 impl LoadedPlayerAssets {
     // Shared only by the ignored retail combat and mesh regressions.
     pub(crate) fn equip_retail_combat_fixture(&mut self, vfs: &VirtualFileSystem) {
-        let l = &mut self.kit.loadout;
+        let l = &mut self.kit.character.loadout;
         l.attrs = ds2_core::Attributes::default();
         l.attrs.strength = 20;
         l.attrs.dexterity = 15;
@@ -1120,8 +1117,12 @@ impl LoadedPlayerAssets {
                 .find(|item| item.gear.id() == key)
                 .unwrap()
                 .gear;
-            self.change_slot(vfs, slot, self.kit.loadout.preview(slot, Some(gear)))
-                .unwrap();
+            self.change_slot(
+                vfs,
+                slot,
+                self.kit.character.loadout.preview(slot, Some(gear)),
+            )
+            .unwrap();
         }
     }
 }
@@ -1205,7 +1206,7 @@ fn retail_kit() {
     }
     assert!(audited.contains(&261) && audited.contains(&380));
     for gear in (0..10)
-        .filter_map(|i| kit.loadout.equipped(i))
+        .filter_map(|i| kit.character.loadout.equipped(i))
         .chain(
             kit.armor
                 .as_ref()
@@ -1215,19 +1216,27 @@ fn retail_kit() {
                 .flatten()
                 .map(Gear::Armor),
         )
-        .chain([Gear::Ring(kit.catalog.load_ring(&kit.loadout).unwrap())])
+        .chain([Gear::Ring(
+            kit.catalog.load_ring(&kit.character.loadout).unwrap(),
+        )])
     {
         let item = kit.catalog.get(gear).unwrap();
         assert!(!item.name.starts_with("PARAM ") && !item.description.is_empty());
     }
     assert_eq!(
-        kit.loadout.primary().unwrap().spec.base_damage.physical,
+        kit.character
+            .loadout
+            .primary()
+            .unwrap()
+            .spec
+            .base_damage
+            .physical,
         57.
     );
-    assert_eq!(kit.loadout.combat_left().guard.stability, 55.);
+    assert_eq!(kit.character.loadout.combat_left().guard.stability, 55.);
     assert!(
         (kit.catalog
-            .load_ring(&kit.loadout)
+            .load_ring(&kit.character.loadout)
             .unwrap()
             .1
             .equip_load_bonus_ratio
@@ -1237,7 +1246,7 @@ fn retail_kit() {
     );
     assert_eq!(kit.armor.as_ref().unwrap().0[1].unwrap().0.poise, 36.);
     assert_eq!(
-        a.kit.loadout.defense_and_load().1.roll_tier,
+        a.kit.character.loadout.defense_and_load().1.roll_tier,
         ds2_core::RollTier::Fast
     );
     assert_eq!(a.action_clip_frames().fast_roll, Some(92));
@@ -1266,8 +1275,8 @@ fn retail_kit() {
     }
     for (stance, guard) in [(85, 952), (86, 953)] {
         if stance == 86 {
-            a.kit.loadout.cycle(true);
-            a.kit.loadout.cycle(true);
+            a.kit.character.loadout.cycle(true);
+            a.kit.character.loadout.cycle(true);
         }
         a.bind_gear();
         let one = if stance == 86 { 973 } else { 972 };
@@ -1303,7 +1312,7 @@ fn retail_kit() {
                 assert!((item * a.shield_grip.inverse()).abs_diff_eq(socket, 1e-5));
             }
         }
-        a.kit.loadout.toggle(true);
+        a.kit.character.loadout.toggle(true);
         a.bind_gear();
         assert!(a.shield.is_none());
         assert_eq!(a.graph_pose.map(|p| p.clip), Some(stance));
@@ -1355,11 +1364,11 @@ fn retail_kit() {
                 }
             }
         }
-        a.kit.loadout.toggle(false);
+        a.kit.character.loadout.toggle(false);
         a.bind_gear();
         assert!(a.shield.is_some());
     }
-    a.kit.loadout.cycle(true);
+    a.kit.character.loadout.cycle(true);
     a.bind_gear();
     a.swap_armor();
     // Retain the measured heavy-set regression independently of F6 discovery.
@@ -1372,26 +1381,30 @@ fn retail_kit() {
             .find(|i| i.gear.id() == id)
             .unwrap()
             .gear;
-        a.change_slot(&vfs, slot, a.kit.loadout.preview(slot, Some(gear)))
-            .unwrap();
+        a.change_slot(
+            &vfs,
+            slot,
+            a.kit.character.loadout.preview(slot, Some(gear)),
+        )
+        .unwrap();
     }
-    assert_eq!(a.kit.loadout.armor[1].unwrap().0.poise, 51.);
-    let heavy = a.kit.loadout.defense_and_load().1;
+    assert_eq!(a.kit.character.loadout.armor[1].unwrap().0.poise, 51.);
+    let heavy = a.kit.character.loadout.defense_and_load().1;
     assert_eq!((heavy.equipped_weight, heavy.max_equip_load), (68.5, 71.5));
-    a.kit.loadout.cycle_test_vitality();
-    assert!(a.kit.loadout.defense_and_load().1.load_percent > 100.);
-    a.kit.loadout.cycle_test_vitality();
-    assert!(a.kit.loadout.defense_and_load().1.load_percent >= 70.);
-    a.kit.loadout.attrs.vitality = 40;
+    a.kit.character.loadout.cycle_test_vitality();
+    assert!(a.kit.character.loadout.defense_and_load().1.load_percent > 100.);
+    a.kit.character.loadout.cycle_test_vitality();
+    assert!(a.kit.character.loadout.defense_and_load().1.load_percent >= 70.);
+    a.kit.character.loadout.attrs.vitality = 40;
     a.toggle_ring();
-    println!("ring {:?}", a.kit.loadout.defense_and_load().1);
-    assert!(a.kit.loadout.defense_and_load().1.load_percent < 70.);
+    println!("ring {:?}", a.kit.character.loadout.defense_and_load().1);
+    assert!(a.kit.character.loadout.defense_and_load().1.load_percent < 70.);
     a.toggle_ring();
-    a.kit.loadout.cycle_test_vitality();
-    a.kit.loadout.cycle_test_vitality();
+    a.kit.character.loadout.cycle_test_vitality();
+    a.kit.character.loadout.cycle_test_vitality();
 
     assert_eq!(
-        a.kit.loadout.defense_and_load().1.roll_tier,
+        a.kit.character.loadout.defense_and_load().1.roll_tier,
         ds2_core::RollTier::Fat
     );
     assert!(
@@ -1429,9 +1442,9 @@ fn retail_kit() {
         ],
     ] {
         for ids in banks {
-            a.kit.loadout.toggle(false);
+            a.kit.character.loadout.toggle(false);
             a.bind_gear();
-            assert_eq!(a.shield.is_none(), a.kit.loadout.two_handed());
+            assert_eq!(a.shield.is_none(), a.kit.character.loadout.two_handed());
             assert!(a.weapon_grip.is_finite());
             assert_eq!(a.resolved_clips.attacks.len(), 7);
             assert!(a.guard_clip().is_some());
@@ -1439,8 +1452,8 @@ fn retail_kit() {
                 assert_eq!(a.resolved_clips.attacks[&kind], a.clips_by_id[&id]);
             }
         }
-        let shield = a.kit.loadout.left[0];
-        a.kit.loadout.left[0] = a.kit.loadout.right[0];
+        let shield = a.kit.character.loadout.left[0];
+        a.kit.character.loadout.left[0] = a.kit.character.loadout.right[0];
         a.bind_gear();
         let left = a.left_moveset().unwrap();
         for (kind, id) in roles.into_iter().zip(banks[1]).take(4) {
@@ -1464,7 +1477,7 @@ fn retail_kit() {
                             (at(h.time.start), at(h.time.end))
                         })
                         .collect::<Vec<_>>(),
-                    a.kit.loadout.primary().unwrap().motions[2][..4]
+                    a.kit.character.loadout.primary().unwrap().motions[2][..4]
                         .iter()
                         .map(|&code| a.motion_clip(code).and_then(|key| a.clips[&key].clip_id))
                         .collect::<Vec<_>>()
@@ -1482,13 +1495,13 @@ fn retail_kit() {
                     .duration_frames
             );
         }
-        a.kit.loadout.left[0] = shield;
-        a.kit.loadout.cycle(false);
+        a.kit.character.loadout.left[0] = shield;
+        a.kit.character.loadout.cycle(false);
     }
-    a.kit.loadout.cycle(true);
-    a.kit.loadout.toggle(true);
+    a.kit.character.loadout.cycle(true);
+    a.kit.character.loadout.toggle(true);
     a.bind_gear();
-    assert_eq!(a.kit.loadout.stance(), WeaponStance::Powerstance);
+    assert_eq!(a.kit.character.loadout.stance(), WeaponStance::Powerstance);
     assert_eq!(a.resolved_clips.dual.len(), 4);
     for (kind, id) in roles.into_iter().zip([417, 427, 438, 438]) {
         assert_eq!(a.resolved_clips.dual[&kind], a.clips_by_id[&id]);
@@ -1518,7 +1531,7 @@ fn retail_inventory_swaps() {
             let path = part_path(&vfs, dir, prefix, item.model, true);
             assert!(vfs.resolve_layer(&path).is_ok(), "missing model {path}");
             if path.ends_with("_f.bnd") {
-                let next = a.kit.loadout.preview(slot + 6, Some(item.gear));
+                let next = a.kit.character.loadout.preview(slot + 6, Some(item.gear));
                 a.change_slot(&vfs, slot + 6, next).unwrap();
                 break;
             }
@@ -1572,18 +1585,22 @@ fn retail_inventory_swaps() {
     println!("Motion banks checked {checked}, incomplete {missing}");
     assert!(checked > 0);
     assert_eq!(missing, 0);
-    let before = a.kit.loadout.primary().unwrap();
-    let proposed = a.kit.loadout.preview(0, a.kit.loadout.equipped(1));
+    let before = a.kit.character.loadout.primary().unwrap();
+    let proposed = a
+        .kit
+        .character
+        .loadout
+        .preview(0, a.kit.character.loadout.equipped(1));
     assert!(
         a.change_slot(&VirtualFileSystem::new(), 0, proposed)
             .is_err()
     );
-    assert_eq!(a.kit.loadout.primary().unwrap().id, before.id);
+    assert_eq!(a.kit.character.loadout.primary().unwrap().id, before.id);
     assert!(a.right_weapon.is_some());
     for slot in 0..14 {
-        let next = a.kit.loadout.preview(slot, None);
+        let next = a.kit.character.loadout.preview(slot, None);
         a.change_slot(&vfs, slot, next).unwrap();
-        assert!(a.kit.loadout.equipped(slot).is_none());
+        assert!(a.kit.character.loadout.equipped(slot).is_none());
     }
     assert!(a.right_weapon.is_none() && a.shield.is_none());
     for &(_, id, _) in &BASE_PARTS {
@@ -1628,18 +1645,25 @@ fn retail_inventory_swaps() {
             })
             .unwrap()
             .gear;
-        a.change_slot(&vfs, slot, a.kit.loadout.preview(slot, Some(gear)))
-            .unwrap();
-        assert_eq!(a.kit.loadout.equipped(slot).unwrap().id(), gear.id());
+        a.change_slot(
+            &vfs,
+            slot,
+            a.kit.character.loadout.preview(slot, Some(gear)),
+        )
+        .unwrap();
+        assert_eq!(
+            a.kit.character.loadout.equipped(slot).unwrap().id(),
+            gear.id()
+        );
     }
     assert!(a.right_weapon.is_some() && a.shield.is_some());
     assert_eq!(a.parts.len(), a.evaluate_t_pose().1.len());
-    let before = a.kit.loadout.armor;
+    let before = a.kit.character.loadout.armor;
     let owners = a.loaded_part_ids.clone();
     a.swap_armor();
-    assert_eq!(a.kit.loadout.armor[1].unwrap().0.id, 12510101);
+    assert_eq!(a.kit.character.loadout.armor[1].unwrap().0.id, 12510101);
     a.swap_armor();
-    assert_eq!(a.kit.loadout.armor, before);
+    assert_eq!(a.kit.character.loadout.armor, before);
     assert_eq!(a.loaded_part_ids.len(), owners.len());
     assert!(owners.iter().all(|owner| a.loaded_part_ids.contains(owner)));
 }
@@ -1680,8 +1704,12 @@ fn retail_shield_guard_and_bash() {
             "Tower Shield" | "Twin Dragon Greatshield" | "Havel's Greatshield"
         );
         for slot in [0, 3] {
-            a.change_slot(&vfs, slot, a.kit.loadout.preview(slot, Some(gear)))
-                .unwrap();
+            a.change_slot(
+                &vfs,
+                slot,
+                a.kit.character.loadout.preview(slot, Some(gear)),
+            )
+            .unwrap();
         }
         assert_eq!(
             a.dispatch[1].as_ref().unwrap().kind == ActionKind::Attack,
@@ -1758,10 +1786,10 @@ fn retail_shield_guard_and_bash() {
         }
         for (both, left) in [(false, false), (false, true), (true, false), (true, true)] {
             if both {
-                a.kit.loadout.toggle(left);
+                a.kit.character.loadout.toggle(left);
                 a.bind_gear();
             }
-            let l = &a.kit.loadout;
+            let l = &a.kit.character.loadout;
             assert_eq!(l.two_handed(), both);
             let main = if left { 2 } else { 0 };
             let sub = 2 - main;
@@ -1867,7 +1895,7 @@ fn retail_shield_guard_and_bash() {
                 }
             }
         }
-        a.kit.loadout.toggle(false);
+        a.kit.character.loadout.toggle(false);
     }
 }
 
@@ -1927,7 +1955,7 @@ fn retail_graph_routes() {
     let mut variants = 0;
     for item in a.kit.catalog.items(0) {
         let Gear::Hand(w) = item.gear else { continue };
-        let mut l = a.kit.loadout.clone();
+        let mut l = a.kit.character.loadout.clone();
         l.left[0] = Some(w);
         ds2_core::morpheme_runtime::WeaponGraphControlBridge::apply_left_variant(
             &mut l,
@@ -1963,7 +1991,7 @@ fn retail_graph_routes() {
         assert!(!items.is_empty(), "{name}");
         for item in items {
             let Gear::Hand(w) = item else { panic!() };
-            a.kit.loadout.right[0] = Some(w);
+            a.kit.character.loadout.right[0] = Some(w);
             for bank in 0..2 {
                 a.bind_gear();
                 if bank == 1 {
@@ -1980,7 +2008,7 @@ fn retail_graph_routes() {
                     .is_some_and(|d| d.kind == ActionKind::Guard)
                 {
                     assert!(a.guard_route.is_some());
-                    a.kit.loadout.toggle(false);
+                    a.kit.character.loadout.toggle(false);
                     continue;
                 }
                 let mut chain = vec![];
@@ -2024,7 +2052,7 @@ fn retail_graph_routes() {
                     assert!(!a.timelines[&id].hits.is_empty());
                 }
 
-                a.kit.loadout.toggle(false);
+                a.kit.character.loadout.toggle(false);
             }
         }
     }
@@ -2037,19 +2065,22 @@ fn retail_graph_routes() {
     });
     let base = paired.next().unwrap();
     let alt = paired.next().unwrap();
-    a.kit.loadout.left[0] = Some(base);
+    a.kit.character.loadout.left[0] = Some(base);
     a.bind_gear();
     let heavy = AttackKind::Heavy(0);
     let id = a.left_moveset().unwrap().step(heavy).unwrap().clip.unwrap();
     assert_eq!(a.graph_routes[&id].motion, alt.motions[0][2]);
     assert_eq!(a.timelines[&id].id, alt.motions[0][2]);
-    assert_eq!(a.kit.loadout.left[0].unwrap().id, base.id);
+    assert_eq!(a.kit.character.loadout.left[0].unwrap().id, base.id);
 
-    a.kit.loadout.toggle(true);
+    a.kit.character.loadout.toggle(true);
     a.bind_gear();
-    assert_eq!(a.kit.loadout.stance(), WeaponStance::TwoHandedLeft);
+    assert_eq!(
+        a.kit.character.loadout.stance(),
+        WeaponStance::TwoHandedLeft
+    );
     let special = a
-        .moveset(a.kit.loadout.stance())
+        .moveset(a.kit.character.loadout.stance())
         .step(AttackKind::ShieldBash)
         .unwrap()
         .clip
@@ -2060,9 +2091,9 @@ fn retail_graph_routes() {
         a.timelines[&id].id, a.timelines[&special].id
     );
     assert!(a.graph_parry.is_none());
-    a.kit.loadout.toggle(false);
-    let w = a.kit.loadout.right[0].take().unwrap();
-    a.kit.loadout.left[0] = Some(w);
+    a.kit.character.loadout.toggle(false);
+    let w = a.kit.character.loadout.right[0].take().unwrap();
+    a.kit.character.loadout.left[0] = Some(w);
     a.bind_gear();
     let id = a.clips[&a.resolved_clips.left[&AttackKind::Light(0)]]
         .clip_id
@@ -2071,17 +2102,20 @@ fn retail_graph_routes() {
     let r = &mut a.graph;
     assert!(r.play_attack(route, true, 0, 0., 1.).is_some());
     assert!(r.attack_entry.is_some());
-    a.kit.loadout.toggle(true);
+    a.kit.character.loadout.toggle(true);
     a.bind_gear();
-    assert_eq!(a.kit.loadout.stance(), WeaponStance::TwoHandedLeft);
+    assert_eq!(
+        a.kit.character.loadout.stance(),
+        WeaponStance::TwoHandedLeft
+    );
     assert!(a.graph_pose.is_some());
-    a.kit.loadout.toggle(false);
-    a.kit.loadout.right[0] = Some(w);
-    a.kit.loadout.attrs.strength = 99;
-    a.kit.loadout.attrs.dexterity = 99;
-    a.kit.loadout.toggle(true);
+    a.kit.character.loadout.toggle(false);
+    a.kit.character.loadout.right[0] = Some(w);
+    a.kit.character.loadout.attrs.strength = 99;
+    a.kit.character.loadout.attrs.dexterity = 99;
+    a.kit.character.loadout.toggle(true);
     a.bind_gear();
-    assert_eq!(a.kit.loadout.stance(), WeaponStance::Powerstance);
+    assert_eq!(a.kit.character.loadout.stance(), WeaponStance::Powerstance);
     for kind in [
         AttackKind::Light(0),
         AttackKind::Light(1),
@@ -2110,23 +2144,23 @@ fn retail_unarmed() {
             .iter()
             .all(|i| !a.kit.consumables.items[&i.gear.id()].internal_weapon())
     );
-    a.kit.loadout.right[0] = None;
-    a.kit.loadout.left[0] = None;
+    a.kit.character.loadout.right[0] = None;
+    a.kit.character.loadout.left[0] = None;
     for stance in [OneHanded, TwoHandedRight, Powerstance, TwoHandedLeft] {
         if stance == TwoHandedLeft {
-            a.kit.loadout.right[0] = a.kit.loadout.right[1];
+            a.kit.character.loadout.right[0] = a.kit.character.loadout.right[1];
         }
         if stance != OneHanded {
-            a.kit.loadout.toggle(stance != TwoHandedRight);
+            a.kit.character.loadout.toggle(stance != TwoHandedRight);
         }
-        assert_eq!(a.kit.loadout.stance(), stance);
+        assert_eq!(a.kit.character.loadout.stance(), stance);
         a.bind_gear();
         assert!(a.right_weapon.is_none() && a.shield.is_none());
         if stance != Powerstance {
             assert!(a.graph_parry.is_some());
             assert!(!a.timelines[&a.graph_parry.unwrap()].parries.is_empty());
         }
-        if a.kit.loadout.two_handed() {
+        if a.kit.character.loadout.two_handed() {
             assert!(a.guard_route.as_ref().is_some_and(|g| g.recoil.is_some()));
         }
         for (left, moves) in [(false, Some(a.moveset(stance))), (true, a.left_moveset())] {
@@ -2164,7 +2198,7 @@ fn retail_unarmed() {
                     }
                     let (bones, _, _) = a.skin_pose(&pose);
                     let (channel, _) = h.hand_slot(left, stance == Powerstance);
-                    let dummy = a.kit.loadout.fist_sockets()[channel].unwrap();
+                    let dummy = a.kit.character.loadout.fist_sockets()[channel].unwrap();
                     let palm = a.skeleton.socket_world_matrix(dummy, &bones).unwrap();
                     assert!(palm.is_finite());
                     if matches!(kind, Light(_)) {
@@ -2203,7 +2237,7 @@ fn retail_pose_trees() {
                 .unwrap()
         };
         let (r, l) = (weapon(right), weapon(left));
-        let load = &mut a.kit.loadout;
+        let load = &mut a.kit.character.loadout;
         if load.stance() != WeaponStance::OneHanded {
             load.toggle(false)
         }
@@ -2274,11 +2308,11 @@ fn retail_pose_trees() {
 
     // Reproduce the old full-strength arm overlay and compare it with
     // the graph on the same two running samples, including empty hands.
-    a.kit.loadout.toggle(false);
+    a.kit.character.loadout.toggle(false);
     for bare in [false, true] {
         if bare {
-            a.kit.loadout.right[0] = None;
-            a.kit.loadout.left[0] = None;
+            a.kit.character.loadout.right[0] = None;
+            a.kit.character.loadout.left[0] = None;
         }
         a.bind_gear();
         let r = &a.graph;
@@ -2390,7 +2424,7 @@ fn retail_belt_playback() {
         let Gear::Belt(slot) = gear else {
             panic!("missing good")
         };
-        let mut loadout = assets.kit.loadout.clone();
+        let mut loadout = assets.kit.character.loadout.clone();
         loadout.belt[0] = Some(slot);
         let mut effects = SpEffectRuntime::default();
         let mut ctx = ItemContext {

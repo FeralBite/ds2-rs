@@ -404,6 +404,7 @@ mod tests {
             ParamFile::parse(&encode_param_table(name, 1, true, false, rows)).unwrap()
         };
         let mut item = [0; 84];
+        item[20..44].fill(255);
         item[4..8].copy_from_slice(&91i32.to_le_bytes());
         item[56..60].copy_from_slice(&1f32.to_le_bytes());
         item[64] = 2;
