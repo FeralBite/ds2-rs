@@ -2,11 +2,33 @@ use super::*;
 use crate::stats::{LevelUpCostTable, LevelUpSession, SoulWallet};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevTools {
+    #[default]
+    Disabled,
+    Enabled,
+}
+impl DevTools {
+    pub fn from_value(value: Option<&str>) -> Self {
+        if value == Some("1") {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+struct DeveloperSession {
+    // Each loan is exactly one previously missing copy. Loss consumes the loan
+    // first, so a later purchase cannot be mistaken for a returned loan.
+    loans: std::collections::BTreeSet<u32>,
+    vitality: Option<(u32, usize)>,
+}
 /// Persistent player data. Scripts borrow this only for the duration of a step.
 #[derive(Clone, Debug)]
 pub struct CharacterState {
     loadout: PlayerLoadout,
-    temporary: std::collections::BTreeSet<u32>,
+    developer: Option<DeveloperSession>,
     equipment_removed: bool,
     pub(crate) bag: ItemBag,
     pub(crate) wallet: SoulWallet,
@@ -16,10 +38,25 @@ impl CharacterState {
         loadout.sync_belt_with_bag(&bag);
         Self {
             loadout,
-            temporary: Default::default(),
+            developer: None,
             equipment_removed: false,
             bag,
             wallet: Default::default(),
+        }
+    }
+    /// Configure a new session. A developer session cannot be converted back
+    /// into a normal one because grants may have already been spent.
+    pub fn with_dev_tools(mut self, tools: DevTools) -> Self {
+        if tools == DevTools::Enabled {
+            self.developer.get_or_insert_default();
+        }
+        self
+    }
+    pub fn dev_tools(&self) -> DevTools {
+        if self.developer.is_some() {
+            DevTools::Enabled
+        } else {
+            DevTools::Disabled
         }
     }
     pub fn bag(&self) -> &ItemBag {
@@ -36,8 +73,10 @@ impl CharacterState {
     }
     pub fn remove(&mut self, id: u32, n: u32) -> u32 {
         let removed = self.bag.remove(id, n);
-        if removed > 0 {
-            self.temporary.remove(&id);
+        if removed > 0
+            && let Some(dev) = &mut self.developer
+        {
+            dev.loans.remove(&id);
         }
         for slot in self
             .equipped_slots(id)
@@ -80,6 +119,7 @@ impl CharacterState {
         self.bag.count(id).saturating_sub(self.equipped_count(id))
     }
     pub fn level_up(&mut self, session: &LevelUpSession, costs: &LevelUpCostTable) -> bool {
+        self.end_test_vitality();
         if session.base_attrs != self.loadout.attrs {
             return false;
         }
@@ -105,12 +145,17 @@ impl CharacterState {
     }
 
     pub fn lend(&mut self, id: u32, items: &BTreeMap<u32, ItemParamRecord>) {
-        if self.bag.count(id) == 0 && self.acquire(id, 1, items) == 1 {
-            self.temporary.insert(id);
+        if let Some(dev) = &mut self.developer
+            && self.bag.count(id) == 0
+            && self.bag.add(id, 1, items) == 1
+        {
+            dev.loans.insert(id);
         }
     }
     pub fn return_loan(&mut self, id: u32) {
-        if self.temporary.remove(&id) {
+        if let Some(dev) = &mut self.developer
+            && dev.loans.remove(&id)
+        {
             self.remove(id, 1);
         }
     }
@@ -133,10 +178,21 @@ impl CharacterState {
         std::mem::take(&mut self.equipment_removed)
     }
     pub fn cycle_test_vitality(&mut self) {
-        self.loadout.cycle_test_vitality()
+        if let Some(dev) = &mut self.developer {
+            self.loadout.cycle_test_vitality(&mut dev.vitality)
+        }
+    }
+    pub fn end_test_vitality(&mut self) -> bool {
+        if let Some((original, _)) = self.developer.as_mut().and_then(|d| d.vitality.take()) {
+            self.loadout.attrs.vitality = original;
+            return true;
+        }
+        false
     }
     pub fn refill_for_test_kit(&mut self, n: u32) {
-        self.bag.refill_for_test_kit(n)
+        if self.developer.is_some() {
+            self.bag.refill_for_test_kit(n)
+        }
     }
     pub fn from_owned(
         loadout: PlayerLoadout,
@@ -147,7 +203,7 @@ impl CharacterState {
             loadout,
             bag,
             wallet,
-            temporary: Default::default(),
+            developer: None,
             equipment_removed: false,
         };
         c.validate_equipment()?;

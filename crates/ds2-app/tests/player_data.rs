@@ -208,6 +208,7 @@ fn vfs_override_replaces_starting_attributes_and_gear() {
         8.5
     );
     assert!(!b.catalog.1.contains_key(&72));
+    assert_eq!([72, 79].map(|id| b.character.bag().count(id)), [0, 1]);
     let mut bad = MemorySource::new("bad");
     bad.insert("param/ItemParam.param", vec![1, 2, 3]).unwrap();
     v.mount(2, bad);
@@ -227,6 +228,7 @@ fn vfs_override_relocates_unarmed_references() {
             assert_eq!(hand.graph.category, 77123);
         }
         assert!(!k.consumables.items.contains_key(&67));
+        assert_eq!(k.character.bag().count(i), 0);
     }
 }
 #[test]
@@ -267,6 +269,10 @@ fn armor_item_id_is_independent_of_armor_row_id() {
     let k = load(&base()).unwrap();
     let a = k.character.loadout().armor[0].unwrap().0;
     assert_eq!((a.item_id, a.id), (72, 813));
+    assert_eq!(
+        [a.item_id, a.id].map(|id| k.character.bag().count(id)),
+        [1, 0]
+    );
     assert_eq!(
         k.catalog
             .get(k.character.loadout().equipped(6).unwrap())
@@ -383,7 +389,7 @@ fn retail_authenticated_starting_loadouts() {
         }
         for slot in 0..14 {
             if let Some(g) = l.equipped(slot) {
-                assert!(bag.count(g.id()) >= 1);
+                assert!(bag.count(g.id()) >= k.character.equipped_count(g.id()));
             }
         }
         match key {
@@ -469,6 +475,8 @@ fn retail_vfs_override_relocates_player_data() {
     let k = PlayerKit::from_regulation(&v, &a, None).unwrap();
     let w = k.character.loadout().combat_left();
     assert_eq!((w.item_id, w.id), (new_item, new_weapon));
+    assert_eq!(k.character.bag().count(new_item), 0);
+    k.character.validate_equipment().unwrap();
     assert_eq!(w.motions, bare.motions);
     assert_eq!(k.character.loadout().attrs.vigor, 17);
     assert!(k.character.loadout().armor[0].is_none());
@@ -486,6 +494,7 @@ fn retail_vfs_override_relocates_player_data() {
 #[test]
 fn developer_armor_is_discovered_and_reversible() {
     let mut k = load(&base()).unwrap();
+    k.character = k.character.with_dev_tools(DevTools::Enabled);
     let initial = k.character.loadout().armor;
     let template = k.catalog.0[1][0].clone();
     for (model, weight, n) in [(43, 12., 4), (47, 17., 4), (61, 19., 4), (67, 32., 3)] {
@@ -519,6 +528,7 @@ fn developer_armor_is_discovered_and_reversible() {
 fn developer_ring_is_discovered_from_effects() {
     use ds2_formats::sp_effect::{SpEffectInstruction, SpEffectScript, TimedStatModifier};
     let mut k = load(&base()).unwrap();
+    k.character = k.character.with_dev_tools(DevTools::Enabled);
     k.character.equip(&k.catalog, 12, None).unwrap();
     k.character.equip(&k.catalog, 10, Some(73)).unwrap();
     let original = k.character.loadout().rings;
@@ -559,28 +569,35 @@ fn developer_ring_is_discovered_from_effects() {
 fn developer_vitality_uses_current_load_bands() {
     use ds2_core::RollTier;
     let k = load(&base()).unwrap();
-    let l = &mut k.character.loadout().clone();
+    let mut l = k.character.loadout().clone();
     let before = l.attrs;
     l.armor[0].as_mut().unwrap().0.weight = 65.;
     l.rings[2].as_mut().unwrap().1.equip_load_bonus_ratio = 0.1;
-    l.cycle_test_vitality();
-    assert!(l.defense_and_load().1.roll_tier.overloaded());
-    l.cycle_test_vitality();
-    assert_eq!(l.defense_and_load().1.roll_tier, RollTier::Fat);
-    l.cycle_test_vitality();
-    assert_eq!(l.defense_and_load().1.roll_tier, RollTier::Fast);
-    l.cycle_test_vitality();
-    assert_eq!(l.attrs, before);
-    l.armor.fill(None);
-    l.cycle_test_vitality();
-    assert_eq!(l.defense_and_load().1.roll_tier, RollTier::Fast);
-    l.cycle_test_vitality();
-    assert_eq!(l.attrs, before);
+    let mut c = CharacterState::from_owned(l, k.character.bag().clone(), Default::default())
+        .unwrap()
+        .with_dev_tools(DevTools::Enabled);
+    c.cycle_test_vitality();
+    assert!(c.loadout().defense_and_load().1.roll_tier.overloaded());
+    c.cycle_test_vitality();
+    assert_eq!(c.loadout().defense_and_load().1.roll_tier, RollTier::Fat);
+    c.cycle_test_vitality();
+    assert_eq!(c.loadout().defense_and_load().1.roll_tier, RollTier::Fast);
+    c.cycle_test_vitality();
+    assert_eq!(c.loadout().attrs, before);
+    c.equip(&k.catalog, 6, None).unwrap();
+    c.cycle_test_vitality();
+    assert_eq!(c.loadout().defense_and_load().1.roll_tier, RollTier::Fast);
+    c.cycle_test_vitality();
+    assert_eq!(c.loadout().attrs, before);
 }
 #[test]
 fn missing_developer_equipment_is_safe() {
     let mut k = load(&base()).unwrap();
     let before = k.character.loadout().rings;
+    assert!(!k.toggle_ring());
+    assert_eq!(k.character.loadout().rings, before);
+    assert!(k.catalog.discover_armor(|_, _| Some(())).is_none());
+    k.character = k.character.with_dev_tools(DevTools::Enabled);
     assert!(!k.toggle_ring());
     assert_eq!(k.character.loadout().rings, before);
     assert!(k.catalog.discover_armor(|_, _| Some(())).is_none());
@@ -594,7 +611,12 @@ fn equipment_selectors_stay_data_driven() {
     let map = include_str!("../src/map_loader.rs");
     assert!(!map.contains("IMPORTED_SET_PARTS"));
     let start = include_str!("../../ds2-core/src/equipment/player_start.rs");
-    for line in gear.lines().chain(start.lines()).map(str::trim) {
+    for line in gear
+        .lines()
+        .chain(start.lines())
+        .chain(include_str!("../../ds2-core/src/equipment/character.rs").lines())
+        .map(str::trim)
+    {
         assert!(!line.contains("const UNARMED") && !line.contains("WeaponClass::from_motion"));
         for call in ["weapon(", "set_unarmed(", ".decode_row("] {
             if let Some((_, arg)) = line.split_once(call) {

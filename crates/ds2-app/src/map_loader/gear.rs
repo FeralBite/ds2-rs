@@ -9,6 +9,12 @@ pub(super) const ARMOR_PATHS: [(&str, &str); 4] =
 
 type Mesh = (String, Flver2);
 #[derive(Clone, Debug)]
+struct ArmorOverride {
+    original: [Option<u32>; 4],
+    temporary: [u32; 4],
+}
+
+#[derive(Clone, Debug)]
 pub struct Kit {
     pub character: CharacterState,
     pub level_up_costs: ds2_core::stats::LevelUpCostTable,
@@ -16,7 +22,8 @@ pub struct Kit {
     pub start: PlayerStartRecord,
     armor: Option<ArmorSwap>,
     ring: Option<(Option<u32>, u32)>,
-    armor_original: Option<[Option<u32>; 4]>,
+    armor_override: Option<ArmorOverride>,
+    developer_parts: Vec<(u32, Mesh)>,
     hidden_body: Vec<(u32, Mesh)>,
     spare_parts: Vec<(u32, Mesh)>,
     pub catalog: InventoryCatalog,
@@ -326,7 +333,8 @@ impl Kit {
             armor: None,
             face_masks,
             ring: None,
-            armor_original: None,
+            armor_override: None,
+            developer_parts: vec![],
             catalog,
             hidden_body: vec![],
             spare_parts: vec![],
@@ -363,22 +371,24 @@ impl Kit {
                 read(&[&path]).with_context(|| path.clone())?,
             );
         }
-        if let Some((armor, parts)) = self.catalog.discover_armor(|i, item| {
-            let (dir, prefix) = ARMOR_PATHS[i];
-            let path = part_path_for_gender(vfs, dir, prefix, item.model, 'm')?;
-            let mesh = read(&[&path])?;
-            if !mesh
-                .1
-                .meshes
-                .iter()
-                .any(|m| !m.vertices.is_empty() && !m.face_sets.is_empty())
-            {
-                return None;
-            }
-            Some((item.gear.id(), mesh))
-        }) {
+        if self.character.dev_tools() == DevTools::Enabled
+            && let Some((armor, parts)) = self.catalog.discover_armor(|i, item| {
+                let (dir, prefix) = ARMOR_PATHS[i];
+                let path = part_path_for_gender(vfs, dir, prefix, item.model, 'm')?;
+                let mesh = read(&[&path])?;
+                if !mesh
+                    .1
+                    .meshes
+                    .iter()
+                    .any(|m| !m.vertices.is_empty() && !m.face_sets.is_empty())
+                {
+                    return None;
+                }
+                Some((item.gear.id(), mesh))
+            })
+        {
             self.armor = Some(armor);
-            self.spare_parts = parts;
+            self.developer_parts = parts;
         }
         Ok(())
     }
@@ -390,11 +400,14 @@ impl Kit {
         Some(part_path(vfs, dir, prefix, item.model, true))
     }
     pub fn toggle_ring(&mut self) -> bool {
+        if self.character.dev_tools() != DevTools::Enabled {
+            return false;
+        }
         if let Some((previous, id)) = self.ring.take() {
-            self.character.return_loan(id);
             if self.character.equip(&self.catalog, 10, previous).is_err() {
                 let _ = self.character.equip(&self.catalog, 10, None);
             }
+            self.character.return_loan(id);
             return true;
         }
         let Some((ring, _)) = self.catalog.load_ring(self.character.loadout()) else {
@@ -411,31 +424,38 @@ impl Kit {
         true
     }
     pub fn toggle_armor(&mut self, armor: &ArmorSwap) -> bool {
-        let mut next = self.character.clone();
-        if let Some(previous) = self.armor_original.take() {
-            for (i, id) in previous.into_iter().enumerate() {
-                if let Some((a, _)) = armor.0[i] {
-                    next.return_loan(a.item_id)
-                }
-                if next.equip(&self.catalog, 6 + i, id).is_err() {
-                    let _ = next.equip(&self.catalog, 6 + i, None);
-                }
-            }
-        } else {
-            for (i, piece) in armor.0.iter().enumerate() {
-                let Some((a, _)) = piece else { return false };
-                next.lend(a.item_id, &self.consumables.items);
-                if next.equip(&self.catalog, 6 + i, Some(a.item_id)).is_err() {
-                    return false;
-                }
-            }
-            self.armor_original = Some(
-                self.character
-                    .loadout()
-                    .armor
-                    .map(|p| p.map(|(a, _)| a.item_id)),
-            );
+        if self.character.dev_tools() != DevTools::Enabled {
+            return false;
         }
+        if let Some(active) = self.armor_override.take() {
+            for (i, id) in active.original.into_iter().enumerate() {
+                if self.character.equip(&self.catalog, 6 + i, id).is_err() {
+                    let _ = self.character.equip(&self.catalog, 6 + i, None);
+                }
+                self.character.return_loan(active.temporary[i]);
+            }
+            return true;
+        }
+        // Stage only the initial grant. Restoration works on the live character,
+        // so intervening purchases, levels and consumable use survive.
+        let mut next = self.character.clone();
+        let mut temporary = [0; 4];
+        for (i, piece) in armor.0.iter().enumerate() {
+            let Some((a, _)) = piece else { return false };
+            next.lend(a.item_id, &self.consumables.items);
+            if next.equip(&self.catalog, 6 + i, Some(a.item_id)).is_err() {
+                return false;
+            }
+            temporary[i] = a.item_id;
+        }
+        self.armor_override = Some(ArmorOverride {
+            original: self
+                .character
+                .loadout()
+                .armor
+                .map(|p| p.map(|(a, _)| a.item_id)),
+            temporary,
+        });
         self.character = next;
         true
     }
@@ -573,25 +593,43 @@ impl LoadedPlayerAssets {
             }
         }
     }
-    pub(crate) fn swap_armor(&mut self) {
+    pub(crate) fn swap_armor(&mut self) -> bool {
+        if self.kit.character.dev_tools() != DevTools::Enabled {
+            return false;
+        }
         let kit = &mut self.kit;
         let Some(armor) = kit.armor.clone() else {
             println!("F6 armor unavailable");
-            return;
+            return false;
         };
         if !kit.toggle_armor(&armor) {
-            return;
+            return false;
         }
-        let spare = std::mem::take(&mut kit.spare_parts);
+        // Restoring a displaced piece whose last copy was taken by a script
+        // must also leave its old mesh hidden.
+        // Keep the verified set available even if a menu change replaces a
+        // temporary piece or a script removes one before the next toggle.
+        let enabling = kit.armor_override.is_some();
+        let spare = if enabling {
+            kit.developer_parts.clone()
+        } else {
+            std::mem::take(&mut kit.spare_parts)
+        };
         for i in (0..self.parts.len()).rev() {
             if let PartOwner::Armor(id) = self.loaded_part_ids[i].1 {
                 self.loaded_part_ids.remove(i);
-                kit.spare_parts.push((id, self.parts.remove(i)));
+                let mesh = self.parts.remove(i);
+                if enabling {
+                    kit.spare_parts.push((id, mesh));
+                }
                 self.part_skins.remove(i);
             }
         }
         kit.spare_parts.reverse();
         for (id, mesh) in spare {
+            if kit.character.equipped_count(id) == 0 {
+                continue;
+            }
             self.loaded_part_ids
                 .push((mesh.0.clone(), PartOwner::Armor(id)));
             self.part_skins.push(
@@ -603,6 +641,7 @@ impl LoadedPlayerAssets {
             self.parts.push(mesh);
         }
         self.sync_body();
+        true
     }
     // Forced removals never need new assets. Drop orphaned meshes even when a
     // subsequent GPU upload fails, then expose the existing bare-body parts.
@@ -765,11 +804,6 @@ impl LoadedPlayerAssets {
         self.sync_body();
         self.bind_gear();
         Ok(())
-    }
-    pub(crate) fn toggle_ring(&mut self) {
-        if !self.kit.toggle_ring() {
-            println!("F9 load ring unavailable");
-        }
     }
     pub(crate) fn sample_gait(
         &self,
@@ -1185,8 +1219,9 @@ impl LoadedPlayerAssets {
         let c = &self.kit.character;
         let mut l = c.loadout().clone();
         edit(&mut l.attrs);
-        self.kit.character =
-            CharacterState::from_owned(l, c.bag().clone(), c.wallet().clone()).unwrap();
+        self.kit.character = CharacterState::from_owned(l, c.bag().clone(), c.wallet().clone())
+            .unwrap()
+            .with_dev_tools(c.dev_tools());
     }
     pub(crate) fn equip_retail_combat_fixture(&mut self, vfs: &VirtualFileSystem, keys: [u32; 6]) {
         self.fixture_attrs(|a| {
@@ -1240,7 +1275,7 @@ fn retail_kit() {
     let mut vfs = VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env().unwrap())
         .unwrap();
-    let mut a = load_player_assets(&vfs).unwrap();
+    let mut a = load_player_assets_with_tools(&vfs, DevTools::Enabled).unwrap();
     a.equip_retail_combat_fixture(
         &vfs,
         [1000000, 1220000, 1820000, 11230000, 1000000, 11010000],
@@ -1465,7 +1500,7 @@ fn retail_kit() {
         .character
         .apply_change(ds2_core::equipment::GearChange::Cycle { left: true });
     a.bind_gear();
-    a.swap_armor();
+    assert!(a.swap_armor());
     // Retain the measured heavy-set regression independently of F6 discovery.
     for (slot, id) in (6..10).zip([21160100, 21160101, 21160102, 21160103]) {
         let gear = a
@@ -1489,10 +1524,10 @@ fn retail_kit() {
     a.kit.character.cycle_test_vitality();
     assert!(a.kit.character.loadout().defense_and_load().1.load_percent >= 70.);
     a.fixture_attrs(|a| a.vitality = 40);
-    a.toggle_ring();
+    assert!(a.kit.toggle_ring());
     println!("ring {:?}", a.kit.character.loadout().defense_and_load().1);
     assert!(a.kit.character.loadout().defense_and_load().1.load_percent < 70.);
-    a.toggle_ring();
+    assert!(a.kit.toggle_ring());
     a.kit.character.cycle_test_vitality();
     a.kit.character.cycle_test_vitality();
 
@@ -1509,7 +1544,7 @@ fn retail_kit() {
     );
     let (_, palettes, _) = a.evaluate_t_pose();
     assert_eq!(palettes.len(), a.parts.len());
-    a.swap_armor();
+    assert!(a.swap_armor());
     use AttackKind::*;
     let roles = [
         Light(0),
@@ -1625,7 +1660,7 @@ fn retail_inventory_swaps() {
     let mut vfs = VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env().unwrap())
         .unwrap();
-    let mut a = load_player_assets(&vfs).unwrap();
+    let mut a = load_player_assets_with_tools(&vfs, DevTools::Enabled).unwrap();
     a.equip_retail_combat_fixture(
         &vfs,
         [1000000, 1220000, 1820000, 11230000, 1000000, 11010000],
@@ -1775,9 +1810,9 @@ fn retail_inventory_swaps() {
     assert_eq!(a.parts.len(), a.evaluate_t_pose().1.len());
     let before = a.kit.character.loadout().armor;
     let owners = a.loaded_part_ids.clone();
-    a.swap_armor();
+    assert!(a.swap_armor());
     assert_eq!(a.kit.character.loadout().armor[1].unwrap().0.id, 12510101);
-    a.swap_armor();
+    assert!(a.swap_armor());
     assert_eq!(a.kit.character.loadout().armor, before);
     assert_eq!(a.loaded_part_ids.len(), owners.len());
     assert!(owners.iter().all(|owner| a.loaded_part_ids.contains(owner)));

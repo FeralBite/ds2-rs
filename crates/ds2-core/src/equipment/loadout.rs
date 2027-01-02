@@ -90,7 +90,6 @@ pub type EquippedRing = (RingParamRecord, RingEffectModifiers);
 pub struct PlayerLoadout {
     pub attrs: Attributes,
     strike_motions: Option<std::sync::Arc<std::collections::HashSet<u32>>>,
-    vitality_cycle: Option<(u32, usize)>,
     pub palm_sockets: [Option<i16>; 2],
     pub right: [Option<EquippedWeapon>; 3],
     pub left: [Option<EquippedWeapon>; 3],
@@ -157,7 +156,6 @@ impl PlayerLoadout {
         Self {
             attrs,
             strike_motions: None,
-            vitality_cycle: None,
             palm_sockets: [None; 2],
             unarmed,
             right: [None; 3],
@@ -216,12 +214,9 @@ impl PlayerLoadout {
     }
 
     /// Re-evaluate remaining bands each time so equipment changes are reflected.
-    pub fn cycle_test_vitality(&mut self) {
+    pub(super) fn cycle_test_vitality(&mut self, cycle: &mut Option<(u32, usize)>) {
         use crate::RollTier;
-        let (original, next) = self
-            .vitality_cycle
-            .take()
-            .unwrap_or((self.attrs.vitality, 0));
+        let (original, next) = cycle.take().unwrap_or((self.attrs.vitality, 0));
         let mut probe = self.clone();
         for band in next..3 {
             if let Some(v) = (1..=99).find(|&v| {
@@ -234,7 +229,7 @@ impl PlayerLoadout {
                 }
             }) && v != self.attrs.vitality
             {
-                self.vitality_cycle = Some((original, band + 1));
+                *cycle = Some((original, band + 1));
                 self.attrs.vitality = v;
                 return;
             }
@@ -1050,14 +1045,25 @@ mod tests {
         assert_eq!(l.stance(), Powerstance);
         l.right[0].as_mut().unwrap().spec.weight = 65.5;
         assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fat);
-        l.cycle_test_vitality();
-        assert!(l.defense_and_load().1.roll_tier.overloaded());
-        l.cycle_test_vitality();
-        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fat);
-        l.cycle_test_vitality();
-        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fast);
-        l.cycle_test_vitality();
-        assert_eq!(l.attrs.vitality, 22);
+        let mut bag = ItemBag::default();
+        bag.add(dagger.item_id, 2, &Default::default());
+        let mut c = CharacterState::from_owned(l, bag, Default::default())
+            .unwrap()
+            .with_dev_tools(DevTools::Enabled);
+        c.cycle_test_vitality();
+        assert!(c.loadout().defense_and_load().1.roll_tier.overloaded());
+        c.cycle_test_vitality();
+        assert_eq!(
+            c.loadout().defense_and_load().1.roll_tier,
+            crate::RollTier::Fat
+        );
+        c.cycle_test_vitality();
+        assert_eq!(
+            c.loadout().defense_and_load().1.roll_tier,
+            crate::RollTier::Fast
+        );
+        c.cycle_test_vitality();
+        assert_eq!(c.loadout().attrs.vitality, 22);
     }
 
     #[test]

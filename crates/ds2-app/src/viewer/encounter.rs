@@ -1111,7 +1111,11 @@ impl Encounter {
 fn retail_majula_melee() -> anyhow::Result<()> {
     let mut vfs = ds2_vfs::VirtualFileSystem::new();
     vfs.mount_game_dir(ds2_vfs::resolve_game_dir_from_env()?)?;
-    let mut scene = crate::load_map_scene(&vfs, crate::DEFAULT_MAP_ID)?;
+    let mut scene = crate::map_loader::load_map_scene_with_tools(
+        &vfs,
+        crate::DEFAULT_MAP_ID,
+        ds2_core::equipment::DevTools::Enabled,
+    )?;
     scene
         .player_assets
         .as_mut()

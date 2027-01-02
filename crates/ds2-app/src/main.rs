@@ -1,8 +1,10 @@
 //! Entry point for `ds2-rs` — mounts `DS2_GAME_DIR` + mods and runs the map viewer.
 
 use ds2_app::{
-    DS2_GAME_DIR_ENV, load_map_scene, mount_vfs_with_mods, parse_cli_args,
-    render_headless_validation, resolve_game_dir, viewer::run_with_vfs,
+    DS2_GAME_DIR_ENV,
+    map_loader::{DevTools, load_map_scene_with_tools},
+    mount_vfs_with_mods, parse_cli_args, render_headless_validation, resolve_game_dir,
+    viewer::run_with_vfs,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -44,7 +46,8 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let (vfs, _mods) = mount_vfs_with_mods(&game_root)?;
-    let scene = load_map_scene(&vfs, &cli.map_id)?;
+    let tools = DevTools::from_value(std::env::var("DS2_DEV_TOOLS").ok().as_deref());
+    let scene = load_map_scene_with_tools(&vfs, &cli.map_id, tools)?;
 
     if cli.headless {
         let gpu_models = render_headless_validation(&scene, 1280, 720)?;

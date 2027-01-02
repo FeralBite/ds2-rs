@@ -1,6 +1,8 @@
 //! Windowed 60 FPS `winit` + `gilrs` free-cam map viewer.
 
 mod consumables;
+pub use consumables::grant as grant_developer_kit;
+use ds2_core::equipment::DevTools;
 mod encounter;
 mod inventory;
 use ds2_core::equipment::{EquipmentMenuState, MenuInput, MenuMode, PAGE};
@@ -260,7 +262,20 @@ impl ShopMenuState {
     }
 }
 
-struct ViewerApp<'a> {
+fn developer_key(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::F5 | KeyCode::F6 | KeyCode::F7 | KeyCode::F8 | KeyCode::F9
+    )
+}
+/// Authorization precedes all input handling, including recovery cancellation.
+pub fn dispatch_developer(tools: DevTools, key: KeyCode, action: impl FnOnce(KeyCode)) {
+    if tools == DevTools::Enabled && developer_key(key) {
+        action(key)
+    }
+}
+
+pub struct ViewerApp<'a> {
     npcs: Vec<NpcActorInstance>,
     ez: Option<EzStateRuntime<'a>>,
     shop_ui: Option<ShopMenuState>,
@@ -352,8 +367,13 @@ impl ViewerApp<'_> {
         if let Some(assets) = &scene.player_assets {
             player.clip_frames = assets.action_clip_frames();
             encounter.equip(assets, &mut player);
+            if assets.kit.character.dev_tools() == DevTools::Enabled {
+                println!(
+                    "Developer tools enabled — temporary session\nF5 Manual respawn | F6 Toggle heavy armor | F7 Grant test consumables and 50,000 souls | F8 Cycle attainable load bands | F9 Toggle equip-load ring"
+                );
+            }
             println!(
-                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, F6 heavy/previous armor, F7 consumables and souls, F9 ring, F8 cycle attainable load bands. X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
+                "Equipment Tab/Esc/Start | WASD/arrows/D-pad move, Enter/A confirm, Backspace/Esc/B back, X/Delete/pad X remove, Q/E or PgUp/PgDn or LB/RB page. Third person: 1/D-pad Right cycle R, 2/D-pad Left cycle L, 3 cycle belt, R use belt item. X or tap Y/Triangle two-hand right or exit any stance. Shift+X or hold Y/Triangle 350ms toggles Powerstance or two-hand left. G/L1 guard or dual light, V/L2 parry or strong, Space/B/Circle tap moving to roll, hold to sprint, F4 HUD"
             );
         }
 
@@ -433,7 +453,59 @@ impl ViewerApp<'_> {
         }
     }
 
+    /// Exercise the same input and equipment pipeline without a window or gamepad.
+    pub fn headless(assets: LoadedPlayerAssets) -> Self {
+        let mut app = Self::with_gamepad(
+            LoadedMapScene {
+                player_assets: Some(assets),
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+        app.camera_mode = CameraMode::ThirdPerson;
+        app
+    }
+    pub fn player_kit(&self) -> Option<&crate::map_loader::PlayerKit> {
+        self.scene
+            .player_assets
+            .as_ref()
+            .map(LoadedPlayerAssets::player_kit)
+    }
+    fn dev_tools(&self) -> DevTools {
+        self.player_kit()
+            .map_or(DevTools::Disabled, |k| k.character.dev_tools())
+    }
+    pub fn developer_shortcut(&mut self, key: KeyCode) {
+        dispatch_developer(self.dev_tools(), key, |key| {
+            if self.menu.captures() || self.ez_captures_menu() {
+                return;
+            }
+            match key {
+                KeyCode::F5 => self.respawn(),
+                KeyCode::F7 => {
+                    if let Some(a) = &mut self.scene.player_assets
+                        && let Some(status) = grant_developer_kit(
+                            &a.kit.catalog,
+                            &a.kit.consumables,
+                            &mut a.kit.character,
+                        )
+                    {
+                        println!("{status}");
+                        self.kit_status = Some((Instant::now(), status));
+                    }
+                }
+                _ => self.gear(key, false),
+            }
+        })
+    }
     fn gear(&mut self, key: KeyCode, hold: bool) {
+        if developer_key(key)
+            && (self.dev_tools() != DevTools::Enabled || matches!(key, KeyCode::F5 | KeyCode::F7))
+        {
+            return;
+        }
+
         if !self.cancel_item_recovery() {
             return;
         }
@@ -453,8 +525,16 @@ impl ViewerApp<'_> {
             return;
         }
         match key {
-            KeyCode::F6 => a.swap_armor(),
-            KeyCode::F9 => a.toggle_ring(),
+            KeyCode::F6 => {
+                if !a.swap_armor() {
+                    return;
+                }
+            }
+            KeyCode::F9 => {
+                if !a.kit.toggle_ring() {
+                    return;
+                }
+            }
             KeyCode::F8 => a.kit.character.cycle_test_vitality(),
             _ => {
                 let change = match key {
@@ -1579,6 +1659,10 @@ impl ViewerApp<'_> {
                     }
                 } else {
                     self.service_stick = None;
+                    if a.kit.character.end_test_vitality() {
+                        self.encounter
+                            .refresh_stats(a.kit.character.loadout(), &mut self.player);
+                    }
                     self.level_up_ui = Some(LevelUpSession::new(a.kit.character.loadout().attrs));
                 }
             } else {
@@ -2179,7 +2263,7 @@ impl ApplicationHandler for ViewerApp<'_> {
             map_id = %self.scene.map_id,
             gpu_models = gpu_scene.model_count(),
             t_pose = self.t_pose_enabled,
-            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F5=respawn, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (off), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
+            "viewer initialized (C=camera/cycle, Q/MMB/R3=lock, F/L3=jump, G/L1=block, V/L2=parry, LMB/R1=light or critical, RMB/R2=heavy, T=t-pose, F4=debug HUD (off), F2=colliders+navmesh, WASD+Shift+Space/Ctrl, F10=release/exit)"
         );
 
         self.window = Some(window);
@@ -2252,32 +2336,19 @@ impl ApplicationHandler for ViewerApp<'_> {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    if developer_key(code) {
+                        if pressed && !event.repeat {
+                            self.developer_shortcut(code);
+                        }
+                        return;
+                    }
                     if self.menu_key(code, pressed, event.repeat) {
                         return;
                     }
                     match code {
-                        KeyCode::F7 if pressed && !event.repeat && !self.ez_captures_menu() => {
-                            if let Some(a) = &mut self.scene.player_assets {
-                                let status = consumables::grant(
-                                    &a.kit.catalog,
-                                    &a.kit.consumables,
-                                    &mut a.kit.character,
-                                );
-                                a.kit.character.grant_souls(50_000);
-                                let status =
-                                    format!("Souls {} | {status}", a.kit.character.wallet().souls);
-                                println!("{status}");
-                                self.kit_status = Some((Instant::now(), status));
-                            }
-                        }
                         KeyCode::KeyR if pressed && !event.repeat => self.request_use_belt_item(),
                         KeyCode::Digit3 if pressed && !event.repeat => self.cycle_belt(),
-                        KeyCode::KeyX
-                        | KeyCode::Digit1
-                        | KeyCode::Digit2
-                        | KeyCode::F6
-                        | KeyCode::F9
-                        | KeyCode::F8
+                        KeyCode::KeyX | KeyCode::Digit1 | KeyCode::Digit2
                             if pressed && !event.repeat =>
                         {
                             self.gear(code, self.input.sprint)
@@ -2340,9 +2411,6 @@ impl ApplicationHandler for ViewerApp<'_> {
                             self.queued.jump_pressed = true;
                         }
                         KeyCode::KeyE => self.input.up = pressed,
-                        KeyCode::F5 if pressed && !event.repeat => {
-                            self.respawn();
-                        }
                         KeyCode::KeyQ if self.camera_mode == CameraMode::ThirdPerson => {
                             if pressed && !event.repeat {
                                 self.select(0);

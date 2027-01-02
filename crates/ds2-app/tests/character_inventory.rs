@@ -376,6 +376,20 @@ fn distinct_ring_items_are_not_grouped_by_icon_or_name() {
     assert_ne!(a.item_id, b.item_id);
 }
 #[test]
+fn unverified_variant_families_do_not_override_distinct_item_keys() {
+    let mut k = equipped(73, 1, 10);
+    let mut variant = k.catalog.0[5][0].clone();
+    let Gear::Ring((r, _)) = &mut variant.gear else {
+        unreachable!()
+    };
+    r.item_id = 83;
+    k.catalog.0[5][1] = variant;
+    give(&mut k, 83, 1);
+    equip(&mut k, 11, Some(83)).unwrap();
+    assert_eq!(k.character.equipped_slots(73), [10]);
+    assert_eq!(k.character.equipped_slots(83), [11]);
+}
+#[test]
 fn ring_replacement_preserves_unrelated_effects() {
     let mut k = equipped(83, 1, 11);
     give(&mut k, 73, 1);
@@ -883,4 +897,355 @@ fn retail_shalquoir_purchase_unlocks_owned_ring() {
     equip(&mut k, 10, None).unwrap();
     assert_eq!(k.character.bag().count(id), 1);
     assert_eq!(k.character.loadout().effects(), before);
+}
+
+use ds2_app::viewer::{ViewerApp, dispatch_developer, grant_developer_kit};
+use winit::keyboard::KeyCode::{F5, F6, F7, F8, F9};
+
+fn developer_fixture(tools: DevTools) -> PlayerKit {
+    let mut k = empty();
+    k.character = k.character.with_dev_tools(tools);
+    for item in k.catalog.0[1..5].iter_mut().flatten() {
+        if let Gear::Armor((a, _)) = &mut item.gear {
+            a.weight = 16.25;
+        }
+    }
+    if let Gear::Ring((_, effect)) = &mut k.catalog.0[5][1].gear {
+        effect.equip_load_bonus_ratio = 0.25;
+    }
+    let d = k.consumables.items.get_mut(&74).unwrap();
+    d.max_num = 4;
+    d.special_effect_id = 17;
+    d.item_usage = Some(ItemUsageRecord {
+        permit_offline: true,
+        condition: 1,
+        ..Default::default()
+    });
+    use ds2_formats::sp_effect::{HealKind, SpEffectHeal, SpEffectScript};
+    k.consumables.active_item_effects.insert(
+        17,
+        SpEffectScript {
+            heals: vec![SpEffectHeal {
+                kind: HealKind::FlatHp(30.),
+                time_sec: 2.,
+                ends_when_max_hp: true,
+            }],
+            ..Default::default()
+        },
+    );
+    k
+}
+fn armor(k: &PlayerKit) -> ArmorSwap {
+    k.catalog.discover_armor(|_, _| Some(())).unwrap().0
+}
+
+#[test]
+fn normal_mode_ignores_all_developer_gear_shortcuts() {
+    for value in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+        assert_eq!(DevTools::from_value(value), DevTools::Disabled);
+    }
+    assert_eq!(DevTools::from_value(Some("1")), DevTools::Enabled);
+    let mut k = developer_fixture(DevTools::default());
+    give(&mut k, 84, 1);
+    equip(&mut k, 23, Some(84)).unwrap();
+    k.character.consume_one(84);
+    k.character.grant_souls(20);
+    assert!(open(&shop(&k)).try_purchase_shop_item(&mut k.character, 1, 1));
+    let before = format!("{:?}", k.character);
+    for key in [F5, F6, F7, F8, F9] {
+        dispatch_developer(k.character.dev_tools(), key, |_| {
+            panic!("disabled shortcut dispatched")
+        });
+    }
+    assert!(!k.toggle_armor(&armor(&k)));
+    assert!(!k.toggle_ring());
+    k.character.cycle_test_vitality();
+    k.character.lend(83, &k.consumables.items);
+    k.character.refill_for_test_kit(3);
+    assert!(grant_developer_kit(&k.catalog, &k.consumables, &mut k.character).is_none());
+    assert_eq!(format!("{:?}", k.character), before);
+}
+#[path = "../../ds2-core/tests/support/item_graph.rs"]
+mod item_graph;
+#[test]
+fn disabled_shortcuts_preserve_item_recovery_and_input() {
+    let mut input = ds2_core::LocomotionInput {
+        attack_pressed: true,
+        dodge_pressed: true,
+        ..Default::default()
+    };
+    let mut recovery = ds2_core::item_use::ItemUseController::default();
+    use ds2_core::{
+        item_use::{ItemContext, StartItemOutcome},
+        timeact::ClipTimeline,
+    };
+    use ds2_formats::timeact::{ClipTracks, TimeActArg, TimeActEvent, TimeActTimeline};
+    let mut k = developer_fixture(DevTools::Disabled);
+    give(&mut k, 74, 2);
+    equip(&mut k, 14, Some(74)).unwrap();
+    let item = k.consumables.items.get_mut(&74).unwrap();
+    item.motion_speed_rate = 1.;
+    k.consumables.agility_speeds = Default::default();
+    item.item_type.as_mut().unwrap().item_motion_type = 811;
+    let timeline = ClipTimeline::compile(
+        &TimeActTimeline {
+            id: 17,
+            frames: 45,
+            tracks: vec![],
+            events: vec![TimeActEvent {
+                kind: 220000,
+                start: 0.5,
+                end: 1.1,
+                args: TimeActArg(&[]),
+            }],
+        },
+        &ClipTracks {
+            seconds: 1.5,
+            ..Default::default()
+        },
+    );
+    let mut ctx = ItemContext {
+        character: &mut k.character,
+        data: &k.consumables,
+        effects: &mut Default::default(),
+        max_hp: 500,
+        timelines: &std::sync::Arc::new([(13, timeline)].into()),
+    };
+    assert_eq!(
+        recovery.try_start(&ctx, &item_graph::graph(), false, None),
+        StartItemOutcome::Started
+    );
+    for _ in 0..40 {
+        recovery.tick_60hz(&mut ctx, ds2_core::ActionState::Idle, 0., 6.);
+    }
+    assert!(recovery.active() && recovery.cancellable(ctx.timelines));
+    assert_eq!(ctx.character.bag().count(74), 1);
+    let before = format!("{input:?} {recovery:?}");
+    let mut calls = 0;
+    for key in [F5, F6, F7, F8, F9] {
+        dispatch_developer(DevTools::Disabled, key, |_| {
+            calls += 1;
+            recovery.cancel();
+            input = Default::default();
+        });
+        assert_eq!(format!("{input:?} {recovery:?}"), before);
+    }
+    assert_eq!(calls, 0);
+    for key in [F5, F6, F7, F8, F9] {
+        dispatch_developer(DevTools::Enabled, key, |_| calls += 1);
+    }
+    assert_eq!(calls, 5);
+}
+#[test]
+fn developer_armor_toggle_tracks_temporary_copies() {
+    let mut k = developer_fixture(DevTools::Enabled);
+    let a = armor(&k);
+    give(&mut k, 85, 2);
+    assert!(k.toggle_armor(&a));
+    k.character.validate_equipment().unwrap();
+    assert_eq!(
+        [72, 85, 86, 87].map(|id| k.character.bag().count(id)),
+        [1, 2, 1, 1]
+    );
+    assert!(k.toggle_armor(&a));
+    assert_eq!(
+        [72, 85, 86, 87].map(|id| k.character.bag().count(id)),
+        [0, 2, 0, 0]
+    );
+    assert_eq!(k.character.loadout().armor, [None; 4]);
+}
+#[test]
+fn developer_ring_toggle_preserves_preowned_copies() {
+    let mut k = developer_fixture(DevTools::Enabled);
+    give(&mut k, 73, 1);
+    give(&mut k, 83, 2);
+    equip(&mut k, 10, Some(73)).unwrap();
+    assert!(k.toggle_ring());
+    assert_eq!(k.character.equipped_slots(83), [10]);
+    assert!(k.toggle_ring());
+    assert_eq!(k.character.bag().count(83), 2);
+    assert_eq!(k.character.equipped_slots(73), [10]);
+    assert!(k.toggle_ring());
+    k.character.remove(73, 1);
+    assert!(k.toggle_ring());
+    assert!(k.character.loadout().rings[0].is_none());
+}
+#[test]
+fn developer_toggles_preserve_intervening_purchases() {
+    let mut k = developer_fixture(DevTools::Enabled);
+    let a = armor(&k);
+    let mut data = shop(&k);
+    data.shop_lineup.get_mut(&1).unwrap().item_id = 85;
+    data.shop_lineup.get_mut(&2).unwrap().item_id = 83;
+    let mut rt = open(&data);
+    k.character.grant_souls(30);
+    assert!(k.toggle_armor(&a));
+    assert!(k.toggle_ring());
+    k.character.remove(85, 1);
+    for line in [1, 2] {
+        assert!(rt.try_purchase_shop_item(&mut k.character, line, 1));
+    }
+    assert!(k.toggle_armor(&a));
+    assert!(k.toggle_ring());
+    assert_eq!([85, 83].map(|id| k.character.bag().count(id)), [1, 1]);
+    assert_eq!(
+        (
+            k.character.wallet().souls,
+            k.character.wallet().spent_souls[&8]
+        ),
+        (16, 14)
+    );
+}
+#[test]
+fn developer_vitality_cycle_restores_legitimate_attributes() {
+    let mut k = developer_fixture(DevTools::Enabled);
+    assert!(k.toggle_armor(&armor(&k)));
+    let original = k.character.loadout().attrs;
+    for tier in [ds2_core::RollTier::Fat, ds2_core::RollTier::Fast] {
+        k.character.cycle_test_vitality();
+        if tier == ds2_core::RollTier::Fat
+            && k.character
+                .loadout()
+                .defense_and_load()
+                .1
+                .roll_tier
+                .overloaded()
+        {
+            k.character.cycle_test_vitality();
+        }
+        assert_eq!(k.character.loadout().defense_and_load().1.roll_tier, tier);
+    }
+    k.character.cycle_test_vitality();
+    assert_eq!(k.character.loadout().attrs, original);
+    k.character.grant_souls(40);
+    let (mut s, costs) = staged(&k);
+    s.staged_attrs = original;
+    s.staged_attrs.vitality += 1;
+    k.character.cycle_test_vitality();
+    assert_ne!(k.character.loadout().attrs, original);
+    assert!(k.character.level_up(&s, &costs));
+    assert!(!k.character.end_test_vitality());
+    assert_eq!(k.character.loadout().attrs, s.staged_attrs);
+}
+#[test]
+fn developer_consumables_use_normal_bag_capacity() {
+    let mut k = developer_fixture(DevTools::Enabled);
+    give(&mut k, 84, 1);
+    equip(&mut k, 14, Some(84)).unwrap();
+    for _ in 0..2 {
+        grant_developer_kit(&k.catalog, &k.consumables, &mut k.character).unwrap();
+    }
+    assert_eq!(k.character.bag().count(74), 3);
+    assert_eq!(k.character.equipped_slots(74), [15]);
+    assert_eq!(k.character.equipped_slots(84), [14]);
+    assert_eq!(
+        (k.character.wallet().souls, k.character.wallet().soul_memory),
+        (100_000, 100_000)
+    );
+}
+#[test]
+fn developer_session_does_not_contaminate_normal_start() {
+    let initial = kit();
+    let mut dev = kit();
+    dev.character = dev.character.with_dev_tools(DevTools::Enabled);
+    grant_developer_kit(&dev.catalog, &dev.consumables, &mut dev.character).unwrap();
+    assert_eq!(dev.character.wallet().souls, 50_000);
+    let fresh = kit();
+    assert_eq!(
+        format!("{:?}", fresh.character),
+        format!("{:?}", initial.character)
+    );
+}
+#[test]
+fn developer_discovery_failure_is_atomic() {
+    let mut k = developer_fixture(DevTools::Enabled);
+    let before = format!("{:?}", k.character);
+    assert!(
+        k.catalog
+            .discover_armor(|i, _| (i != 3).then_some(()))
+            .is_none()
+    );
+    let mut incomplete = armor(&k);
+    incomplete.0[3] = None;
+    assert!(!k.toggle_armor(&incomplete));
+    k.catalog.0[5].clear();
+    assert!(!k.toggle_ring());
+    assert_eq!(format!("{:?}", k.character), before);
+}
+
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation configuration"]
+fn retail_developer_tools_are_opt_in_and_isolated() {
+    let (v, a) = retail();
+    let viewer = |tools| {
+        ViewerApp::headless(ds2_app::map_loader::load_player_assets_with_tools(&v, tools).unwrap())
+    };
+    let mut normal = viewer(DevTools::Disabled);
+    let initial = format!("{:?}", normal.player_kit().unwrap().character);
+    for key in [F5, F6, F7, F8, F9] {
+        normal.developer_shortcut(key);
+        assert_eq!(
+            format!("{:?}", normal.player_kit().unwrap().character),
+            initial
+        );
+    }
+    drop(normal);
+    let mut dev = viewer(DevTools::Enabled);
+    let original = dev.player_kit().unwrap().character.clone();
+    let equipment = |c: &CharacterState| {
+        (0..14)
+            .map(|s| c.loadout().equipped(s).map(Gear::id))
+            .collect::<Vec<_>>()
+    };
+    dev.developer_shortcut(F6);
+    let c = &dev.player_kit().unwrap().character;
+    c.validate_equipment().unwrap();
+    assert_ne!(c.loadout().armor, original.loadout().armor);
+    let mut tiers = Vec::new();
+    for _ in 0..4 {
+        dev.developer_shortcut(F8);
+        let c = &dev.player_kit().unwrap().character;
+        if c.loadout().attrs == original.loadout().attrs {
+            break;
+        }
+        tiers.push(c.loadout().defense_and_load().1.roll_tier);
+    }
+    assert!(!tiers.is_empty());
+    assert_eq!(
+        dev.player_kit().unwrap().character.loadout().attrs,
+        original.loadout().attrs
+    );
+    let load = dev
+        .player_kit()
+        .unwrap()
+        .character
+        .loadout()
+        .defense_and_load()
+        .1
+        .max_equip_load;
+    dev.developer_shortcut(F9);
+    let c = &dev.player_kit().unwrap().character;
+    c.validate_equipment().unwrap();
+    assert!(c.loadout().defense_and_load().1.max_equip_load > load);
+    dev.developer_shortcut(F9);
+    dev.developer_shortcut(F6);
+    let c = &dev.player_kit().unwrap().character;
+    assert_eq!(equipment(c), equipment(&original));
+    assert_eq!(*c.bag().entries, *original.bag().entries);
+    dev.developer_shortcut(F7);
+    let c = &dev.player_kit().unwrap().character;
+    assert_eq!((c.wallet().souls, c.wallet().soul_memory), (50_000, 50_000));
+    assert!(
+        c.loadout()
+            .belt
+            .iter()
+            .flatten()
+            .filter(|b| c.bag().count(b.id) >= 3)
+            .count()
+            >= 3
+    );
+    c.validate_equipment().unwrap();
+    let fresh = PlayerKit::from_regulation(&v, &a, None).unwrap();
+    assert_eq!(fresh.character.wallet().souls, 0);
+    assert_eq!(*fresh.character.bag().entries, *original.bag().entries);
 }

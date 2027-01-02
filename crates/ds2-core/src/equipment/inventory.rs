@@ -647,12 +647,6 @@ fn goods_browser_excludes_equipment_even_with_item_metadata() {
 
 #[derive(Debug, Clone)]
 pub struct ArmorSwap(pub [Option<ArmorPiece>; 4]);
-impl ArmorSwap {
-    pub fn toggle(&mut self, loadout: &mut PlayerLoadout) {
-        std::mem::swap(&mut loadout.armor, &mut self.0);
-    }
-}
-
 impl InventoryCatalog {
     /// Keep asset loading in the caller. A failed piece discards the whole candidate.
     pub fn discover_armor<T>(

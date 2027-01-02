@@ -43,6 +43,7 @@ use glam::Mat4;
 use tracing::{debug, info, warn};
 
 use ds2_core::RollTier;
+pub use ds2_core::equipment::DevTools;
 use ds2_core::morpheme_runtime::{DodgeRequest, MorphemeRuntime};
 pub use gear::Kit as PlayerKit;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,6 +629,12 @@ fn load_timelines(
 /// Loads the player character skeleton (`c0001.bnd`), optional armor/weapon parts, and Morpheme
 /// animation clips (`morpheme4/chr/c0001.anibnd.dcx`) from `vfs`.
 pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlayerAssets> {
+    load_player_assets_with_tools(vfs, DevTools::Disabled)
+}
+pub fn load_player_assets_with_tools(
+    vfs: &VirtualFileSystem,
+    tools: DevTools,
+) -> anyhow::Result<LoadedPlayerAssets> {
     let chr_path = VfsPath::parse("model/chr/c0001.bnd")?;
     let chr_bytes = vfs
         .read_decompressed(&chr_path)
@@ -659,6 +666,7 @@ pub fn load_player_assets(vfs: &VirtualFileSystem) -> anyhow::Result<LoadedPlaye
     }
 
     let mut kit = gear::Kit::load(vfs)?;
+    kit.character = kit.character.with_dev_tools(tools);
     // The palm dummy sits closest to the hand joint. Other dummies on the
     // same bone can be offset along a weapon or an effect attachment.
     kit.character.bind_palms(["R_Hand", "L_Hand"].map(|name| {
@@ -1039,6 +1047,13 @@ pub fn map_texture_archive_stem(map_id: &str) -> String {
 /// Loads a map's `.msb` placements, `.tpfbhd`/`.tpfbdt` textures, and `.mapbhd`/`.mapbdt`
 /// `FLVER2` models from `vfs`.
 pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<LoadedMapScene> {
+    load_map_scene_with_tools(vfs, map_id, DevTools::Disabled)
+}
+pub fn load_map_scene_with_tools(
+    vfs: &VirtualFileSystem,
+    map_id: &str,
+    tools: DevTools,
+) -> anyhow::Result<LoadedMapScene> {
     let msb_vpath = VfsPath::parse(&format!("map/{map_id}/{map_id}.msb"))?;
     let msb_bytes = vfs
         .read_decompressed(&msb_vpath)
@@ -1280,7 +1295,7 @@ pub fn load_map_scene(vfs: &VirtualFileSystem, map_id: &str) -> anyhow::Result<L
         }
     }
 
-    let player_assets = Some(load_player_assets(vfs)?);
+    let player_assets = Some(load_player_assets_with_tools(vfs, tools)?);
 
     info!(
         map_id,
