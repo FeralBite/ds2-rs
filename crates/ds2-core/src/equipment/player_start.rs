@@ -264,6 +264,7 @@ impl PlayerStartRecord {
         levels: Vec<u32>,
     ) -> Result<CharacterState> {
         let mut l = PlayerLoadout::new(self.status.to_attributes(), unarmed);
+        l.level = self.status.soul_level.into();
         let mut bag = ItemBag::new(levels);
         let equipment = self
             .right

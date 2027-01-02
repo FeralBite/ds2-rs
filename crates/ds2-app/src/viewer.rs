@@ -38,6 +38,74 @@ use crate::map_loader::{LoadedMapScene, LoadedPlayerAssets};
 use crate::pose::PoseKind;
 use ds2_formats::NsaAnimationClip;
 
+use crate::map_loader::PlayerKit;
+
+/// Map a button press while a menu owns input.
+pub fn menu_button(button: Button) -> Option<KeyCode> {
+    match button {
+        Button::South => Some(KeyCode::Enter),
+        Button::East => Some(KeyCode::Backspace),
+        Button::West => Some(KeyCode::Delete),
+        Button::LeftTrigger => Some(KeyCode::PageUp),
+        Button::RightTrigger => Some(KeyCode::PageDown),
+        Button::DPadUp => Some(KeyCode::ArrowUp),
+        Button::DPadDown => Some(KeyCode::ArrowDown),
+        Button::DPadLeft => Some(KeyCode::ArrowLeft),
+        Button::DPadRight => Some(KeyCode::ArrowRight),
+        _ => None,
+    }
+}
+pub fn level_key(ui: &mut LevelUpSession, kit: &PlayerKit, key: KeyCode, input: &mut EzInput) {
+    use KeyCode::*;
+    match key {
+        ArrowUp | KeyW | ArrowDown | KeyS => {
+            let n = ui.base_attrs.as_array().len();
+            let current = if ui.focus_confirm {
+                n
+            } else {
+                ui.selected_attr
+            };
+            let next = (current + if matches!(key, ArrowUp | KeyW) { n } else { 1 }) % (n + 1);
+            ui.focus_confirm = next == n;
+            if !ui.focus_confirm {
+                ui.selected_attr = next;
+            }
+        }
+        ArrowLeft | KeyA | ArrowRight | KeyD => {
+            let delta = if matches!(key, ArrowLeft | KeyA) {
+                -1
+            } else {
+                1
+            };
+            ui.step_attr(delta, &kit.level_up_costs, kit.character.wallet().souls);
+        }
+        Enter | NumpadEnter => input.confirm = true,
+        Escape | Backspace => input.cancel = true,
+        _ => {}
+    }
+}
+
+/// After ESD distance checks, return the service result or keep editing.
+pub fn resolve_level_up(
+    ui: &LevelUpSession,
+    kit: &mut PlayerKit,
+    input: EzInput,
+    ez: &mut EzStateRuntime<'_>,
+) -> Option<bool> {
+    if !matches!(ez.world.service?.kind, ServiceMenuKind::LevelUp) {
+        return None;
+    }
+    if input.cancel {
+        ez.complete_service(false);
+        return Some(false);
+    }
+    if !input.confirm || !kit.character.level_up(ui, &kit.level_up_costs) {
+        return None;
+    }
+    ez.complete_service(true);
+    Some(true)
+}
+
 fn apply_stance(
     assets: &LoadedPlayerAssets,
     poses: [Option<crate::map_loader::GraphPose>; 3],
@@ -754,40 +822,10 @@ impl ViewerApp<'_> {
             ui.notice = "";
             return;
         }
-        self.level_key(key);
-    }
-    fn level_key(&mut self, key: KeyCode) {
-        use KeyCode::*;
-        let (Some(ui), Some(a), Some(_)) =
+        if let (Some(ui), Some(a), Some(_)) =
             (&mut self.level_up_ui, &self.scene.player_assets, &self.ez)
-        else {
-            return;
-        };
-        match key {
-            ArrowUp | KeyW | ArrowDown | KeyS => {
-                let n = ui.base_attrs.as_array().len();
-                let current = if ui.focus_confirm {
-                    n
-                } else {
-                    ui.selected_attr
-                };
-                let next = (current + if matches!(key, ArrowUp | KeyW) { n } else { 1 }) % (n + 1);
-                ui.focus_confirm = next == n;
-                if !ui.focus_confirm {
-                    ui.selected_attr = next;
-                }
-            }
-            ArrowLeft | KeyA | ArrowRight | KeyD => {
-                let delta = if matches!(key, ArrowLeft | KeyA) {
-                    -1
-                } else {
-                    1
-                };
-                ui.step_attr(delta, &a.kit.level_up_costs, a.kit.character.wallet().souls);
-            }
-            Enter | NumpadEnter => self.ez_input.confirm = true,
-            Escape | Backspace => self.ez_input.cancel = true,
-            _ => {}
+        {
+            level_key(ui, &a.kit, key, &mut self.ez_input);
         }
     }
 
@@ -891,22 +929,13 @@ impl ViewerApp<'_> {
                 let menu = self.menu.captures() || self.ez_captures_menu();
                 let key = match button {
                     Button::Start => Some(KeyCode::Tab),
+                    _ if menu => menu_button(button),
                     Button::South
-                        if menu
-                            || self.ez_has_dialogue()
+                        if self.ez_has_dialogue()
                             || self.ez.as_ref().is_some_and(|ez| ez.world.prompt.is_some()) =>
                     {
                         Some(KeyCode::Enter)
                     }
-                    _ if !menu => None,
-                    Button::East => Some(KeyCode::Backspace),
-                    Button::West => Some(KeyCode::Delete),
-                    Button::LeftTrigger => Some(KeyCode::PageUp),
-                    Button::RightTrigger => Some(KeyCode::PageDown),
-                    Button::DPadUp => Some(KeyCode::ArrowUp),
-                    Button::DPadDown => Some(KeyCode::ArrowDown),
-                    Button::DPadLeft => Some(KeyCode::ArrowLeft),
-                    Button::DPadRight => Some(KeyCode::ArrowRight),
                     _ => None,
                 };
                 if let Some(key) = key
@@ -1648,13 +1677,11 @@ impl ViewerApp<'_> {
                 self.level_up_ui = None;
             } else if let Some(a) = &mut self.scene.player_assets {
                 if let Some(ui) = &self.level_up_ui {
-                    if input.cancel {
-                        ez.complete_service(false);
-                        self.level_up_ui = None;
-                    } else if input.confirm && a.kit.character.level_up(ui, &a.kit.level_up_costs) {
-                        self.encounter
-                            .refresh_stats(a.kit.character.loadout(), &mut self.player);
-                        ez.complete_service(true);
+                    if let Some(committed) = resolve_level_up(ui, &mut a.kit, input, ez) {
+                        if committed {
+                            self.encounter
+                                .refresh_stats(a.kit.character.loadout(), &mut self.player);
+                        }
                         self.level_up_ui = None;
                     }
                 } else {
@@ -1663,7 +1690,7 @@ impl ViewerApp<'_> {
                         self.encounter
                             .refresh_stats(a.kit.character.loadout(), &mut self.player);
                     }
-                    self.level_up_ui = Some(LevelUpSession::new(a.kit.character.loadout().attrs));
+                    self.level_up_ui = Some(a.kit.character.level_up_session());
                 }
             } else {
                 ez.complete_service(false);

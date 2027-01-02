@@ -118,14 +118,24 @@ impl CharacterState {
     pub fn available_count(&self, id: u32) -> u32 {
         self.bag.count(id).saturating_sub(self.equipped_count(id))
     }
+    pub fn level_up_session(&self) -> LevelUpSession {
+        let mut attrs = self.loadout.attrs;
+        if let Some((original, _)) = self.developer.as_ref().and_then(|dev| dev.vitality) {
+            attrs.vitality = original;
+        }
+        LevelUpSession::at_level(attrs, self.loadout.level)
+    }
     pub fn level_up(&mut self, session: &LevelUpSession, costs: &LevelUpCostTable) -> bool {
-        self.end_test_vitality();
-        if session.base_attrs != self.loadout.attrs {
+        if session.base_level != self.loadout.level
+            || session.base_attrs != self.level_up_session().base_attrs
+        {
             return false;
         }
         let Some(attrs) = session.commit(costs, &mut self.wallet) else {
             return false;
         };
+        self.end_test_vitality();
+        self.loadout.level = session.target_level();
         self.loadout.attrs = attrs;
         true
     }
@@ -320,4 +330,50 @@ pub enum EquipError {
     DuplicateBeltItem,
     #[error("Internal equipment")]
     InternalEquipment,
+}
+
+#[test]
+fn authored_levels_price_each_point_and_reject_stale_sessions() {
+    use crate::stats::{Attributes, PlayerLevelUpSoulsRecord};
+    let mut costs = LevelUpCostTable::default();
+    for (level, price) in [(1, 11), (2, 17), (3, 23), (4, 29)] {
+        costs.rows.insert(
+            level,
+            PlayerLevelUpSoulsRecord {
+                soul_level_threshold: 0,
+                increased_souls_from_threshold: 0,
+                necessary_souls: price,
+            },
+        );
+    }
+    for stat in [1, 6] {
+        let mut loadout = PlayerLoadout::default();
+        loadout.attrs = Attributes::from_array([stat; 9]);
+        loadout.level = 1;
+        let mut c = CharacterState::from_start(loadout, ItemBag::default());
+        c.grant_souls(80);
+        let mut ui = c.level_up_session();
+        assert!(!ui.step_attr(1, &costs, 10));
+        for (index, price) in [11, 28, 51].into_iter().enumerate() {
+            ui.selected_attr = index;
+            assert!(ui.step_attr(1, &costs, c.wallet().souls));
+            assert_eq!(ui.target_level(), index as u32 + 2);
+            assert_eq!(ui.total_cost(&costs), Some(price));
+            if stat == 6 {
+                assert_eq!(ui.target_level(), ui.staged_attrs.soul_level());
+            }
+        }
+        assert!(c.level_up(&ui, &costs));
+        assert_eq!(c.wallet().souls, 29);
+        let mut next = c.level_up_session();
+        assert_eq!((next.base_level, next.base_attrs), (4, ui.staged_attrs));
+        assert!(next.step_attr(1, &costs, 29));
+        assert_eq!(next.target_level(), 5);
+        next.base_level = 1;
+        assert!(!c.level_up(&next, &costs));
+        assert_eq!(c.wallet().souls, 29);
+        next.base_level = 4;
+        assert!(c.level_up(&next, &costs));
+        assert_eq!((c.loadout().level, c.wallet().souls), (5, 0));
+    }
 }

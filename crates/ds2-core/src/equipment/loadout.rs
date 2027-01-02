@@ -89,6 +89,8 @@ pub type EquippedRing = (RingParamRecord, RingEffectModifiers);
 #[derive(Clone, Debug)]
 pub struct PlayerLoadout {
     pub attrs: Attributes,
+    /// Authored starting level plus purchased points, independent of stat bonuses.
+    pub level: u32,
     strike_motions: Option<std::sync::Arc<std::collections::HashSet<u32>>>,
     pub palm_sockets: [Option<i16>; 2],
     pub right: [Option<EquippedWeapon>; 3],
@@ -155,6 +157,7 @@ impl PlayerLoadout {
     pub fn new(attrs: Attributes, unarmed: EquippedWeapon) -> Self {
         Self {
             attrs,
+            level: attrs.soul_level(),
             strike_motions: None,
             palm_sockets: [None; 2],
             unarmed,
