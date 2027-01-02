@@ -1,5 +1,5 @@
 use super::*;
-use ds2_core::equipment::ItemBag;
+
 use ds2_core::equipment::{Gear, HudLayout, InventoryCatalog, PlayerLoadout};
 use ds2_formats::{Bnd4Archive, DdsImage, TpfPackage};
 use ds2_render::pipeline::Hud;
@@ -21,7 +21,7 @@ const LABELS: [&str; 24] = [
 ];
 struct Canvas<'a> {
     catalog: &'a InventoryCatalog,
-    bag: &'a ItemBag,
+    character: &'a CharacterState,
     layout: HudLayout,
     hud: &'a mut Hud,
     gpu: &'a mut GpuScene,
@@ -87,7 +87,7 @@ impl Canvas<'_> {
     fn gear_cell(&mut self, x: f32, y: f32, size: f32, gear: Option<Gear>, selected: bool) {
         self.cell(x, y, size, gear.map(|g| (g.icon_id(), g.id())), selected);
         if let Some(Gear::Belt(b)) = gear {
-            let count = self.bag.display_count(b.id).to_string();
+            let count = self.character.bag().display_count(b.id).to_string();
             let width = count.len() as f32 * 9. + 5.;
             self.rect(x + size - width, y + size - 15., width, 15., INK);
             self.text(x + size - width + 3., y + size - 13., 1.5, &count, PAPER);
@@ -150,7 +150,7 @@ impl Canvas<'_> {
             || "Empty".to_owned(),
             |b| {
                 let name = c.1.get(&b.id).map_or("?", |i| i.name.as_str());
-                format!("{name:.24} x{}", self.bag.display_count(b.id))
+                format!("{name:.24} x{}", self.character.bag().display_count(b.id))
             },
         );
         self.text(x, y, 1.5, &format!("Belt {belt}"), GOLD);
@@ -242,7 +242,7 @@ impl Canvas<'_> {
                 x + 820.,
                 top,
                 2.,
-                &self.bag.count(e.item_id).to_string(),
+                &self.character.bag().count(e.item_id).to_string(),
                 PAPER,
             );
         }
@@ -413,6 +413,33 @@ impl Canvas<'_> {
             if tier == new_tier { PAPER } else { BLUE },
         );
     }
+    fn ownership(&mut self, x: f32, y: f32, id: u32) {
+        let c = self.character;
+        let slots = c
+            .equipped_slots(id)
+            .iter()
+            .map(|&s| LABELS[s])
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.text(
+            x,
+            y,
+            1.7,
+            &format!(
+                "Owned {}   Equipped {}   Available {}",
+                c.bag().count(id),
+                c.equipped_count(id),
+                c.available_count(id)
+            ),
+            PAPER,
+        );
+        if !slots.is_empty() {
+            self.text(x, y + 21., 1.6, &format!("Equipped in {slots}"), GOLD);
+        }
+        if let Some(n) = c.bag().entries.get(&id).and_then(|e| e.charges) {
+            self.text(x + 260., y + 21., 1.6, &format!("Charges {n}"), BLUE);
+        }
+    }
     fn menu(
         &mut self,
         m: &EquipmentMenuState,
@@ -478,7 +505,7 @@ impl Canvas<'_> {
             );
         }
         if m.mode == MenuMode::Inventory {
-            let items = m.browser_with_bag(c, Some(self.bag));
+            let items = m.browser(c, self.character);
             self.text(
                 x + 285.,
                 y + 29.,
@@ -491,6 +518,15 @@ impl Canvas<'_> {
                 ),
                 PAPER,
             );
+            if items.is_empty() {
+                self.text(
+                    x + 35.,
+                    y + 110.,
+                    2.,
+                    "No owned items in this category.",
+                    PAPER,
+                );
+            }
             let start = m.cursor / PAGE * PAGE;
             for (i, item) in items.iter().skip(start).take(PAGE).enumerate() {
                 self.gear_cell(
@@ -509,7 +545,9 @@ impl Canvas<'_> {
                     &item.name.chars().take(38).collect::<String>(),
                     GOLD,
                 );
-                self.description(x + 700., y + 150., y + 560., &item.description);
+                let id = item.gear.id();
+                self.ownership(x + 700., y + 143., id);
+                self.description(x + 700., y + 220., y + 560., &item.description);
             }
             self.text(
                 x + 34.,
@@ -640,10 +678,27 @@ impl Canvas<'_> {
                 if active { GOLD } else { PAPER },
             );
         }
-        let items = c.picker(m.slot, Some(self.bag));
+        let items = c.picker(m.slot, self.character);
         let picking = m.mode == MenuMode::ItemPicker;
         let current = l.equipped(m.slot);
         let candidate = if picking {
+            if items.is_empty() {
+                let category = match m.slot {
+                    0..6 => "weapons or shields",
+                    6..10 => "compatible armor",
+                    10..14 => "rings",
+                    _ => "belt items",
+                };
+                self.text(
+                    x + 30.,
+                    y + 317.,
+                    2.,
+                    &format!("No owned {category}."),
+                    PAPER,
+                );
+                self.text(x + 30., y + 360., 2., "Esc / B  Back", GOLD);
+                return;
+            }
             let start = m.cursor / PAGE * PAGE;
             self.text(
                 x + 260.,
@@ -657,11 +712,21 @@ impl Canvas<'_> {
                     x + 26. + (i % 6) as f32 * 110.,
                     y + 278. + (i / 6) as f32 * 82.,
                     76.,
-                    Some(item.gear),
+                    Some(item.item.gear),
                     start + i == m.cursor,
                 );
+                if item.eligibility.is_err() || item.equipped_slots.contains(&m.slot) {
+                    let color = if item.eligibility.is_err() { RED } else { BLUE };
+                    self.rect(
+                        x + 26. + (i % 6) as f32 * 110.,
+                        y + 349. + (i / 6) as f32 * 82.,
+                        76.,
+                        4.,
+                        color,
+                    );
+                }
             }
-            items.get(m.cursor).copied()
+            items.get(m.cursor).map(|i| i.item)
         } else {
             self.text(
                 x + 26.,
@@ -686,7 +751,22 @@ impl Canvas<'_> {
             return;
         };
         let gear = item.gear;
-        let after = l.preview(m.slot, Some(gear));
+        self.ownership(u, y + 465., gear.id());
+        let after = match self.character.preview_equip(c, m.slot, Some(gear.id())) {
+            Ok(l) => l,
+            Err(reason) => {
+                self.text(
+                    u,
+                    y + 24.,
+                    2.,
+                    &item.name.chars().take(38).collect::<String>(),
+                    GOLD,
+                );
+                self.text(u, y + 72., 1.9, &reason.to_string(), RED);
+                self.description(u, y + 120., y + 448., &item.description);
+                return;
+            }
+        };
         let (d, a) = l.defense_and_load();
         let (e, b) = after.defense_and_load();
         let (str_req, dex) = gear.requirements();
@@ -801,7 +881,7 @@ impl Canvas<'_> {
                 pos += 72.;
             }
         }
-        self.description(u, y + 465., y + 590., &item.description);
+        self.description(u, y + 514., y + 590., &item.description);
     }
     fn description(&mut self, u: f32, mut top: f32, bottom: f32, description: &str) {
         let mut line = String::new();
@@ -829,8 +909,7 @@ pub(super) fn draw(
     vfs: &VirtualFileSystem,
     assets: &LoadedPlayerAssets,
     m: &EquipmentMenuState,
-    bag: &ItemBag,
-    souls: u64,
+
     level: Option<&LevelUpSession>,
     shop: Option<&ShopMenuState>,
     p: &PlayerCharacterController,
@@ -842,13 +921,14 @@ pub(super) fn draw(
     let layout = HudLayout::new(w, h);
     let mut ui = Canvas {
         catalog: &assets.kit.catalog,
-        bag,
+        character: &assets.kit.character,
         layout,
         hud,
         gpu,
         renderer,
         vfs,
     };
+    let souls = assets.kit.character.wallet().souls;
     let l = assets.kit.character.loadout();
     let catalog = &assets.kit.catalog;
     if let Some(shop) = shop {
@@ -1133,7 +1213,7 @@ fn retail_hud_and_picker_render_offscreen() {
         .equip(&assets.kit.catalog, 23, Some(id))
         .unwrap();
     while assets.kit.character.consume_one(id) {}
-    let bag = assets.kit.character.bag();
+
     assert_eq!(assets.kit.character.loadout().active_belt_slot(), Some(9));
     let renderer = Renderer::new_headless(true).unwrap();
     let mut gpu = GpuScene::upload(
@@ -1153,7 +1233,7 @@ fn retail_hud_and_picker_render_offscreen() {
         assert!(gpu.cache_hud_image(&renderer, id, || texture(&vfs, id)));
         assert!(gpu.cache_hud_image(&renderer, id, || panic!("cached icon decoded twice")));
     }
-    for mode in [
+    for (mode, slot) in [
         MenuMode::Closed,
         MenuMode::TopBar,
         MenuMode::Inventory,
@@ -1163,7 +1243,26 @@ fn retail_hud_and_picker_render_offscreen() {
         MenuMode::System,
         MenuMode::SlotSelect,
         MenuMode::ItemPicker,
-    ] {
+    ]
+    .into_iter()
+    .map(|m| (m, 23))
+    .chain([
+        (MenuMode::ItemPicker, 0),
+        (MenuMode::ItemPicker, 10),
+        (MenuMode::ItemPicker, 6),
+        (MenuMode::ItemPicker, 3),
+        (MenuMode::ItemPicker, 11),
+    ]) {
+        if matches!(slot, 3 | 11) {
+            let id = assets.kit.catalog.items(slot)[0].gear.id();
+            assert_eq!(
+                assets
+                    .kit
+                    .character
+                    .acquire(id, 1, &assets.kit.consumables.items),
+                1
+            );
+        }
         let mut hud = Hud::default();
         draw(
             &renderer,
@@ -1173,12 +1272,10 @@ fn retail_hud_and_picker_render_offscreen() {
             &assets,
             &EquipmentMenuState {
                 mode,
-                slot: 23,
+                slot,
                 category: 4,
                 ..Default::default()
             },
-            bag,
-            0,
             None,
             None,
             &p,

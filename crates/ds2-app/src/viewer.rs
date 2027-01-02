@@ -552,22 +552,13 @@ impl ViewerApp<'_> {
         let Some(a) = &mut self.scene.player_assets else {
             return;
         };
-        let next = self.menu.input_with_bag(
-            input,
-            &a.kit.catalog,
-            Some(a.kit.character.bag()),
-            a.kit.character.loadout(),
-        );
+        let next = self.menu.input(input, &a.kit.catalog, &a.kit.character);
         if let Some(next) = next {
             if !ds2_core::defense::free(self.player.state_machine.state()) {
                 println!("Gear locked during action");
                 return;
             }
-            if let Err(e) = a.change_slot(
-                &self.vfs,
-                self.menu.slot,
-                next.equipped(self.menu.slot).map(|g| g.id()),
-            ) {
+            if let Err(e) = a.change_slot(&self.vfs, next.slot, next.item_id) {
                 println!("[warn] failed to load model {e:#}");
                 return;
             }
@@ -2070,6 +2061,7 @@ impl ViewerApp<'_> {
         };
         let mut hud = ds2_render::pipeline::Hud::default();
         if let Some(a) = &self.scene.player_assets {
+            self.menu.reconcile(&a.kit.catalog, &a.kit.character);
             inventory::draw(
                 renderer,
                 gpu_scene,
@@ -2077,8 +2069,6 @@ impl ViewerApp<'_> {
                 &self.vfs,
                 a,
                 &self.menu,
-                a.kit.character.bag(),
-                a.kit.character.wallet().souls,
                 self.level_up_ui.as_ref(),
                 self.shop_ui.as_ref(),
                 &self.player,

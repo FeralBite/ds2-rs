@@ -162,7 +162,7 @@ impl CharacterState {
         }
         Ok(())
     }
-    fn check_slot(&self, slot: usize, gear: Gear) -> Result<(), EquipError> {
+    pub(super) fn check_slot(&self, slot: usize, gear: Gear) -> Result<(), EquipError> {
         let id = gear.id();
         if id == self.loadout.unarmed().item_id {
             return Err(EquipError::InternalEquipment);

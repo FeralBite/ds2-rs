@@ -436,3 +436,451 @@ fn belt_cursor_recovers_after_stack_depletion() {
     k.character.consume_one(74);
     assert_eq!(k.character.loadout().active_belt_slot(), Some(1));
 }
+
+#[test]
+fn catalog_is_independent_of_owned_possessions() {
+    let mut k = empty();
+    let all = k.catalog.items(0).len();
+    assert!(all >= 3);
+    assert!(k.catalog.picker(0, &k.character).is_empty());
+    give(&mut k, 71, 1);
+    assert_eq!(k.catalog.items(0).len(), all);
+    assert_eq!(k.catalog.picker(0, &k.character).len(), 1);
+}
+#[test]
+fn all_equipment_categories_filter_by_ownership() {
+    let mut k = empty();
+    for s in 0..24 {
+        assert!(k.catalog.picker(s, &k.character).is_empty());
+    }
+    for id in [71, 72, 85, 86, 87, 73, 74] {
+        give(&mut k, id, 1);
+    }
+    for s in 0..24 {
+        let items = k.catalog.picker(s, &k.character);
+        assert_eq!(items.len(), 1);
+        let i = &items[0];
+        assert_eq!((i.owned, i.equipped, i.available), (1, 0, 1));
+        assert!(i.eligibility.is_ok());
+    }
+    let k = depleted();
+    assert_eq!(
+        k.catalog.picker(14, &k.character)[0].eligibility,
+        Err(EquipError::DuplicateBeltItem)
+    );
+}
+#[test]
+fn inventory_browser_excludes_unowned_equipment() {
+    let mut k = empty();
+    for (category, id) in [71, 82, 72, 73, 74].into_iter().enumerate() {
+        let menu = PauseMenuState {
+            category,
+            ..Default::default()
+        };
+        assert!(menu.browser(&k.catalog, &k.character).is_empty());
+        give(&mut k, id, 1);
+        let items = menu.browser(&k.catalog, &k.character);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].gear.id(), id);
+    }
+}
+#[test]
+fn empty_pickers_are_safe_for_all_navigation() {
+    use MenuInput::*;
+    let k = empty();
+    for slot in 0..24 {
+        let mut m = PauseMenuState {
+            slot,
+            mode: MenuMode::SlotSelect,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            for key in [Confirm, Move(1), Move(-1), Move(24), Move(-24), Confirm] {
+                assert!(m.input(key, &k.catalog, &k.character).is_none());
+                assert_eq!((m.mode, m.cursor), (MenuMode::ItemPicker, 0));
+            }
+            m.input(Back, &k.catalog, &k.character);
+            assert_eq!(m.mode, MenuMode::SlotSelect);
+        }
+    }
+    let mut m = PauseMenuState {
+        mode: MenuMode::Inventory,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        for key in [Move(1), Move(6), Move(-24), Confirm] {
+            assert!(m.input(key, &k.catalog, &k.character).is_none());
+            assert_eq!(m.cursor, 0);
+        }
+    }
+}
+#[test]
+fn picker_preserves_identity_and_rechecks_before_confirmation() {
+    let mut k = empty();
+    give(&mut k, 81, 1);
+    give(&mut k, 82, 1);
+    let mut m = PauseMenuState {
+        mode: MenuMode::SlotSelect,
+        ..Default::default()
+    };
+    m.input(MenuInput::Confirm, &k.catalog, &k.character);
+    give(&mut k, 71, 1);
+    m.reconcile(&k.catalog, &k.character);
+    assert_eq!((m.cursor, m.selected_item), (1, Some(81)));
+    k.character.remove(81, 1);
+    assert!(
+        m.input(MenuInput::Confirm, &k.catalog, &k.character)
+            .is_none()
+    );
+    assert_eq!(m.selected_item, Some(82));
+    equip(&mut k, 3, Some(82)).unwrap();
+    assert!(
+        m.input(MenuInput::Confirm, &k.catalog, &k.character)
+            .is_none()
+    );
+    let choices = k.catalog.picker(0, &k.character);
+    assert_eq!(choices[1].equipped_slots, [3]);
+    assert_eq!(choices[1].eligibility, Err(EquipError::NoAvailableCopy));
+}
+#[test]
+fn purchase_immediately_unlocks_picker_entry() {
+    let mut k = empty();
+    let data = shop(&k);
+    let mut rt = open(&data);
+    k.character.grant_souls(20);
+    for (line, slot) in [(1, 0), (2, 10)] {
+        assert!(k.catalog.picker(slot, &k.character).is_empty());
+        assert!(rt.try_purchase_shop_item(&mut k.character, line, 1));
+        assert_eq!(k.catalog.picker(slot, &k.character).len(), 1);
+    }
+}
+#[test]
+fn script_removal_is_visible_to_the_next_equipped_query() {
+    use ds2_core::esd_vm::{EsdHost, EsdValue};
+    let mut k = equipped(71, 1, 0);
+    let mut data = shop(&k);
+    data.event
+        .as_mut()
+        .unwrap()
+        .state_groups
+        .get_mut(&0)
+        .unwrap()
+        .states
+        .get_mut(&0)
+        .unwrap()
+        .entry_commands
+        .push(ds2_formats::esd::EsdCommand {
+            bank: 99,
+            id: 11,
+            args: vec![],
+        });
+    let mut rt = EzStateRuntime::new(&data);
+    rt.registry.command(99, 11, |host, _| {
+        let id = EsdValue::Int(71);
+        assert_eq!(
+            host.eval_function(0, 131403, std::slice::from_ref(&id))
+                .unwrap(),
+            EsdValue::Int(1)
+        );
+        host.exec_command(1, 131401, &[id.clone(), EsdValue::Int(1)])
+            .unwrap();
+        assert_eq!(
+            host.eval_function(0, 131403, std::slice::from_ref(&id))
+                .unwrap(),
+            EsdValue::Int(0)
+        );
+    });
+    rt.step_with_character(
+        1. / 60.,
+        Default::default(),
+        Default::default(),
+        Some(&mut k.character),
+    );
+    assert_eq!(k.character.bag().count(71), 0);
+}
+
+fn retail_table(a: &ds2_formats::Bnd4Archive<'_>, name: &str) -> ds2_formats::ParamFile {
+    ds2_formats::ParamFile::parse(
+        &a.entry_bytes_by_path(&format!("{name}Param.param"))
+            .unwrap(),
+    )
+    .unwrap()
+}
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation configuration"]
+fn retail_all_starting_characters_satisfy_ownership() {
+    let (v, a) = retail();
+    let t = |name| retail_table(&a, name);
+    let defs = ItemParamRecord::parse_with_usage(&t("Item"), &t("ItemType"), &t("ItemUsage"));
+    let starts = PlayerStartData::decode(
+        &t("PlayerStatus"),
+        &t("PlayerStatusItem"),
+        &defs,
+        &t("Weapon"),
+        &t("WeaponType"),
+    )
+    .unwrap();
+    assert_eq!(starts.records.len(), 9);
+    for (&key, r) in &starts.records {
+        let k = PlayerKit::from_regulation(&v, &a, Some(key)).unwrap();
+        let c = &k.character;
+        assert_eq!(c.loadout().attrs, r.status.to_attributes());
+        c.validate_equipment().unwrap();
+        for (slot, id) in r
+            .right
+            .iter()
+            .chain(&r.left)
+            .chain(&r.armor)
+            .chain(&r.rings)
+            .enumerate()
+        {
+            let expected =
+                id.filter(|id| !defs[id].internal_weapon() && !defs[id].internal_armor());
+            assert_eq!(c.loadout().equipped(slot).map(Gear::id), expected);
+            if let Some(id) = expected {
+                assert!(c.bag().count(id) >= c.equipped_count(id));
+                assert!(c.eligible(&k.catalog, slot, id).is_ok());
+            }
+        }
+        for (i, s) in r.belt.iter().enumerate() {
+            assert_eq!(
+                c.loadout().belt[i].map(|b| b.id),
+                s.as_ref().map(|s| s.item_id)
+            );
+        }
+        for s in r.grants.iter().chain(r.belt.iter().flatten()) {
+            assert_eq!(c.bag().count(s.item_id), s.quantity);
+        }
+        for d in defs
+            .values()
+            .filter(|d| d.internal_weapon() || d.internal_armor())
+        {
+            assert_eq!(c.bag().count(d.id), 0);
+            assert!(!k.catalog.0.iter().flatten().any(|i| i.gear.id() == d.id));
+        }
+        if key == starts.select(None).unwrap().status.id {
+            assert!(k.catalog.picker(0, c).is_empty() && k.catalog.picker(10, c).is_empty());
+            assert!(c.loadout().armor.iter().all(Option::is_some));
+        }
+    }
+}
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation configuration"]
+fn retail_ring_layout_and_duplicate_exclusion() {
+    let (v, a) = retail();
+    let mut k = PlayerKit::from_regulation(&v, &a, None).unwrap();
+    let rings = retail_table(&a, "Ring");
+    let rows = &rings.table().rows;
+    assert!(
+        rows.windows(2)
+            .all(|w| w[1].data_offset - w[0].data_offset == 16)
+    );
+    let mut duplication = std::collections::BTreeSet::new();
+    for i in &k.catalog.0[5] {
+        let Gear::Ring((r, _)) = i.gear else { panic!() };
+        let d = &k.consumables.items[&r.item_id];
+        assert_eq!(d.ring_param_id as u32, r.id);
+        duplication.insert(d.sp_effect_duplication());
+        let raw = rings.table().row_bytes(rings.as_bytes(), r.id, 16).unwrap();
+        let field = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            [
+                r.weight.to_bits(),
+                r.durability.to_bits(),
+                r.repair_cost as u32,
+                r.item_discovery as u32
+            ],
+            [field(0), field(4), field(8), field(12)]
+        );
+    }
+    println!(
+        "RingParam {} rows of 16 bytes, {} ItemParam references, duplication values {duplication:?}",
+        rows.len(),
+        k.catalog.0[5].len()
+    );
+    assert_eq!(duplication.len(), 1);
+    let ids: Vec<_> = k.catalog.0[5].iter().map(|i| i.gear.id()).take(2).collect();
+    give(&mut k, ids[0], 2);
+    give(&mut k, ids[1], 1);
+    equip(&mut k, 10, Some(ids[0])).unwrap();
+    assert_eq!(
+        equip(&mut k, 11, Some(ids[0])),
+        Err(EquipError::DuplicateRing)
+    );
+    equip(&mut k, 11, Some(ids[1])).unwrap();
+    equip(&mut k, 10, None).unwrap();
+    equip(&mut k, 12, Some(ids[0])).unwrap();
+}
+
+fn merchant<'a>(
+    map: &'a MapScripts,
+    k: &mut PlayerKit,
+    owner: u32,
+    buy: i32,
+) -> EzStateRuntime<'a> {
+    let c = &mut k.character;
+    let before = format!("{c:?}");
+    let mut rt = EzStateRuntime::new(map);
+    assert_eq!(format!("{c:?}"), before);
+    let pos = map.generators[&owner];
+    c.grant_souls(500_000);
+    for _ in 0..900 {
+        if matches!(
+            rt.world.service.map(|s| s.kind),
+            Some(ServiceMenuKind::Shop { .. })
+        ) {
+            return rt;
+        }
+        let mut input = Input::default();
+        if let Some(d) = &rt.world.dialogue {
+            input.confirm = true;
+            if let Some(i) = d.choices.iter().position(|x| x.result == buy) {
+                input.movement = i as i32 - d.selected as i32;
+            }
+        } else {
+            input.confirm = rt.world.prompt.as_ref().is_some_and(|p| p.entity == owner)
+        }
+        rt.step_with_character(1. / 60., pos, input, Some(c));
+    }
+    panic!("shop not reached")
+}
+fn scripts(v: &ds2_vfs::VirtualFileSystem, map: &str) -> MapScripts {
+    MapScripts::load(map, "english", |p| {
+        v.read_decompressed(&ds2_vfs::VfsPath::parse(p).ok()?).ok()
+    })
+    .unwrap()
+}
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation configuration"]
+fn retail_majula_purchase_unlocks_equipment_copies() {
+    let (v, a) = retail();
+    let mut k = PlayerKit::from_regulation(&v, &a, None).unwrap();
+    let map = scripts(&v, "m10_04_00_00");
+    let weapon = k
+        .catalog
+        .items(0)
+        .iter()
+        .find(|i| matches!(i.gear,Gear::Hand(w) if !w.class.is_shield()))
+        .unwrap()
+        .gear
+        .id();
+    assert_eq!(equip(&mut k, 0, Some(weapon)), Err(EquipError::NotOwned));
+    assert!(k.catalog.picker(0, &k.character).is_empty());
+    let mut rt = merchant(&map, &mut k, 105, 2);
+    let ServiceMenuKind::Shop { npc_event_id } = rt.world.service.unwrap().kind else {
+        panic!()
+    };
+    let entries = rt.visible_shop_entries(&k.character);
+    let shield = entries
+        .iter()
+        .find(|e| {
+            e.remaining.is_none()
+                && k.catalog.items(0).iter().any(
+                    |i| matches!(i.gear,Gear::Hand(w) if w.class.is_shield()&&w.item_id==e.item_id),
+                )
+        })
+        .unwrap();
+    let id = shield.item_id;
+    let balance = k.character.wallet().souls;
+    for n in 1..=2 {
+        assert!(rt.try_purchase_shop_item(&mut k.character, shield.lineup_id, 1));
+        assert_eq!(k.character.wallet().souls, balance - shield.price * n);
+        assert_eq!(
+            k.character.wallet().spent_souls[&npc_event_id],
+            shield.price * n
+        );
+        assert_eq!(k.character.bag().count(id), n as u32);
+        for s in [0, 3] {
+            assert!(
+                k.catalog
+                    .picker(s, &k.character)
+                    .iter()
+                    .any(|i| i.item.gear.id() == id)
+            );
+        }
+        if n == 1 {
+            equip(&mut k, 0, Some(id)).unwrap();
+            let before = format!("{:?}", k.character);
+            assert_eq!(equip(&mut k, 3, Some(id)), Err(EquipError::NoAvailableCopy));
+            assert_eq!(before, format!("{:?}", k.character));
+        }
+    }
+    equip(&mut k, 3, Some(id)).unwrap();
+    assert_eq!(k.character.equipped_slots(id), [0, 3]);
+    assert_eq!(k.character.available_count(id), 0);
+    equip(&mut k, 0, None).unwrap();
+    assert_eq!(k.character.available_count(id), 1);
+    k.character.rest();
+    k.character.respawn();
+    assert_eq!(k.character.bag().count(id), 2);
+    assert_eq!(k.character.equipped_slots(id), [3]);
+    let (armor, s) = entries
+        .iter()
+        .find_map(|e| {
+            (6..10)
+                .find(|&s| {
+                    k.character.bag().count(e.item_id) == 0
+                        && k.catalog.items(s).iter().any(|i| i.gear.id() == e.item_id)
+                })
+                .map(|s| (e, s))
+        })
+        .unwrap();
+    assert!(rt.try_purchase_shop_item(&mut k.character, armor.lineup_id, 1));
+    assert!(
+        k.catalog
+            .picker(s, &k.character)
+            .iter()
+            .any(|i| i.item.gear.id() == armor.item_id)
+    );
+    equip(&mut k, s, Some(armor.item_id)).unwrap();
+}
+#[test]
+#[ignore = "requires DS2_GAME_DIR and retail regulation configuration"]
+fn retail_shalquoir_purchase_unlocks_owned_ring() {
+    let (v, a) = retail();
+    let mut k = PlayerKit::from_regulation(&v, &a, None).unwrap();
+    let map = scripts(&v, "m10_04_00_00");
+    let mut rt = merchant(&map, &mut k, 415, 2);
+    let (entry, effect) = rt
+        .visible_shop_entries(&k.character)
+        .into_iter()
+        .filter_map(|e| {
+            if e.remaining != Some(1) {
+                return None;
+            }
+            k.catalog.items(10).iter().find_map(|i| match i.gear {
+                Gear::Ring((r, m)) if r.item_id == e.item_id => Some((e, (r, m))),
+                _ => None,
+            })
+        })
+        .max_by_key(|(_, (r, m))| (*m != Default::default(), r.weight > 0.))
+        .unwrap();
+    let (record, effect) = effect;
+    println!(
+        "Merchant ring weight {}, nonzero decoded passive {}",
+        record.weight,
+        effect != Default::default()
+    );
+    let weight = k.character.loadout().defense_and_load().1.equipped_weight;
+    let id = entry.item_id;
+    assert!(k.catalog.picker(10, &k.character).is_empty());
+    let before = k.character.loadout().effects();
+    assert!(rt.try_purchase_shop_item(&mut k.character, entry.lineup_id, 1));
+    assert!(!rt.try_purchase_shop_item(&mut k.character, entry.lineup_id, 1));
+    assert_eq!(k.catalog.picker(10, &k.character)[0].item.gear.id(), id);
+    equip(&mut k, 10, Some(id)).unwrap();
+    assert_eq!(k.character.loadout().rings[0], Some((record, effect)));
+    assert!(record.weight > 0.);
+    assert!(
+        (k.character.loadout().defense_and_load().1.equipped_weight - weight - record.weight).abs()
+            < 0.001
+    );
+    assert_eq!(
+        k.character.loadout().effects(),
+        SpEffectEvaluator::combine(before, effect)
+    );
+    assert_eq!(equip(&mut k, 11, Some(id)), Err(EquipError::DuplicateRing));
+    equip(&mut k, 10, None).unwrap();
+    assert_eq!(k.character.bag().count(id), 1);
+    assert_eq!(k.character.loadout().effects(), before);
+}

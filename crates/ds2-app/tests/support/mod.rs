@@ -183,3 +183,18 @@ pub fn load(v: &VirtualFileSystem) -> anyhow::Result<PlayerKit> {
     let b = ds2_formats::bnd4::encode_bnd4(true, &[]);
     PlayerKit::from_regulation(v, &Bnd4Archive::parse(&b)?, None)
 }
+
+use ds2_formats::{RegulationKeyConfig, unwrap_regulation_ctr};
+pub fn retail() -> (
+    ds2_vfs::VirtualFileSystem,
+    ds2_formats::Bnd4Archive<'static>,
+) {
+    let dir = ds2_app::resolve_game_dir(std::env::var_os("DS2_GAME_DIR")).unwrap();
+    let (v, _) = ds2_app::mount_vfs_with_mods(&dir).unwrap();
+    let a = unwrap_regulation_ctr(
+        &v.read_regulation().unwrap(),
+        &RegulationKeyConfig::from_env().unwrap(),
+    )
+    .unwrap();
+    (v, a)
+}

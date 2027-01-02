@@ -747,14 +747,12 @@ mod tests {
             slot: 23,
             ..Default::default()
         };
-        let l = PlayerLoadout::default();
-        m.input_with_bag(MenuInput::Confirm, &c, Some(&bag), &l);
-        let l = m
-            .input_with_bag(MenuInput::Confirm, &c, Some(&bag), &l)
-            .unwrap();
-        assert_eq!(l.active_belt_item().unwrap().id, 88);
-        let l = l.preview(14, Some(c.0[6][2].gear));
-        let mut owner = CharacterState::from_start(l, bag.clone());
+        let mut owner = CharacterState::from_start(Default::default(), bag);
+        m.input(MenuInput::Confirm, &c, &owner);
+        let request = m.input(MenuInput::Confirm, &c, &owner).unwrap();
+        owner.equip(&c, request.slot, request.item_id).unwrap();
+        assert_eq!(owner.loadout().active_belt_item().unwrap().id, 88);
+        owner.equip(&c, 14, Some(99)).unwrap();
         assert_eq!(
             owner.equip(&c, 14, Some(88)),
             Err(EquipError::DuplicateBeltItem)
@@ -762,16 +760,15 @@ mod tests {
         owner.equip(&c, 14, None).unwrap();
         owner.equip(&c, 23, Some(99)).unwrap();
         owner.equip(&c, 14, Some(88)).unwrap();
-        let mut l = owner.loadout().clone();
-        assert_eq!(l.equipped(23).unwrap().id(), 99);
-        assert!(l.cycle_belt());
-        assert_eq!(l.active_belt_slot(), Some(0));
-        bag.remove(88, 2);
-        l.sync_belt_with_bag(&bag);
-        assert_eq!(l.active_belt_slot(), Some(9));
-        assert!(!l.cycle_belt());
+
+        assert_eq!(owner.loadout().equipped(23).unwrap().id(), 99);
+        assert!(owner.cycle_belt());
+        assert_eq!(owner.loadout().active_belt_slot(), Some(0));
+        owner.remove(88, 2);
+        assert_eq!(owner.loadout().active_belt_slot(), Some(9));
+        assert!(!owner.cycle_belt());
         m.category = 4;
-        assert_eq!(m.browser_with_bag(&c, Some(&bag)).len(), 1);
+        assert_eq!(m.browser(&c, &owner).len(), 1);
     }
     #[test]
     fn menu_captures_and_previews_before_confirmation() {
@@ -786,9 +783,12 @@ mod tests {
             description: String::new(),
             model: 1,
         });
+        let mut owner = CharacterState::from_start(l, Default::default());
+        owner.acquire(w.item_id, 1, &Default::default());
+        let l = owner.loadout();
         assert!(!menu.captures());
-        menu.input(MenuInput::Toggle, &c, &l);
-        menu.input(MenuInput::Confirm, &c, &l);
+        menu.input(MenuInput::Toggle, &c, &owner);
+        menu.input(MenuInput::Confirm, &c, &owner);
         assert!(menu.captures());
         let mut input = crate::LocomotionInput {
             attack_pressed: true,
@@ -798,9 +798,9 @@ mod tests {
         };
         menu.capture_gameplay(&mut input);
         assert!(!input.attack_pressed && !input.dodge_pressed && !input.block);
-        menu.input(MenuInput::Confirm, &c, &l);
+        menu.input(MenuInput::Confirm, &c, &owner);
         assert_eq!(menu.mode, MenuMode::ItemPicker);
-        let preview = l.preview(menu.slot, Some(c.items(0)[0].gear));
+        let preview = owner.preview_equip(&c, menu.slot, Some(w.item_id)).unwrap();
         assert!(
             stat_delta(
                 l.hand_ar(false) as f32,
@@ -820,11 +820,12 @@ mod tests {
             l.defense_and_load().1.roll_tier
         );
         assert!(l.primary().is_none());
-        let changed = menu.input(MenuInput::Confirm, &c, &l).unwrap();
+        let changed = menu.input(MenuInput::Confirm, &c, &owner).unwrap();
         assert_eq!(menu.mode, MenuMode::SlotSelect);
-        assert!(changed.primary().is_some());
-        menu.input(MenuInput::Back, &c, &changed);
-        menu.input(MenuInput::Back, &c, &changed);
+        owner.equip(&c, changed.slot, changed.item_id).unwrap();
+        assert!(owner.loadout().primary().is_some());
+        menu.input(MenuInput::Back, &c, &owner);
+        menu.input(MenuInput::Back, &c, &owner);
         assert!(!menu.captures());
     }
     #[test]
@@ -1309,7 +1310,7 @@ mod tests {
     #[test]
     fn pause_hierarchy() {
         let c = InventoryCatalog::default();
-        let l = PlayerLoadout::default();
+        let l = CharacterState::from_start(Default::default(), Default::default());
         for (i, mode) in [
             MenuMode::SlotSelect,
             MenuMode::Inventory,

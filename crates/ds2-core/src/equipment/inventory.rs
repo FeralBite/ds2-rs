@@ -69,14 +69,47 @@ fn group(slot: usize) -> usize {
         _ => 5,
     }
 }
+#[derive(Debug)]
+pub struct EquipmentChoice<'a> {
+    pub item: &'a InventoryItem,
+    pub owned: u32,
+    pub equipped: u32,
+    pub available: u32,
+    pub equipped_slots: Vec<usize>,
+    pub eligibility: Result<(), EquipError>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EquipRequest {
+    pub slot: usize,
+    pub item_id: Option<u32>,
+}
 impl InventoryCatalog {
     pub fn items(&self, slot: usize) -> &[InventoryItem] {
         &self.0[group(slot)]
     }
-    pub fn picker(&self, slot: usize, bag: Option<&ItemBag>) -> Vec<&InventoryItem> {
+    pub fn picker(&self, slot: usize, character: &CharacterState) -> Vec<EquipmentChoice<'_>> {
+        if slot >= 24 {
+            return Vec::new();
+        }
         self.items(slot)
             .iter()
-            .filter(|i| slot < 14 || bag.is_none_or(|b| b.count(i.gear.id()) > 0))
+            .filter_map(|item| {
+                let id = item.gear.id();
+                let owned = character.bag().count(id);
+                if owned == 0 {
+                    return None;
+                }
+                let equipped_slots = character.equipped_slots(id);
+                let equipped = equipped_slots.len() as u32;
+                Some(EquipmentChoice {
+                    item,
+                    owned,
+                    equipped,
+                    available: owned.saturating_sub(equipped),
+                    equipped_slots,
+                    eligibility: character.check_slot(slot, item.gear),
+                })
+            })
             .collect()
     }
     pub fn get(&self, gear: Gear) -> Option<&InventoryItem> {
@@ -363,6 +396,7 @@ pub struct PauseMenuState {
     pub mode: MenuMode,
     pub slot: usize,
     pub cursor: usize,
+    pub selected_item: Option<u32>,
 }
 pub const PAGE: usize = 24;
 /// Positive values indicate an upgrade, including decreases in load and weight.
@@ -384,21 +418,20 @@ impl PauseMenuState {
         "System",
     ];
     pub const GROUPS: [&'static str; 5] = ["Weapons", "Shields", "Armor", "Rings", "Items"];
-    pub fn browser<'a>(&self, c: &'a InventoryCatalog) -> Vec<&'a InventoryItem> {
-        self.browser_with_bag(c, None)
-    }
-    pub fn browser_with_bag<'a>(
+    pub fn browser<'a>(
         &self,
         c: &'a InventoryCatalog,
-        bag: Option<&ItemBag>,
+        character: &CharacterState,
     ) -> Vec<&'a InventoryItem> {
-        if self.category == 4
-            && let Some(b) = bag
-        {
+        let b = character.bag();
+        if self.category == 4 {
             return b
                 .entries
                 .keys()
-                .filter(|id| !c.0[..6].iter().flatten().any(|item| item.gear.id() == **id))
+                .filter(|id| {
+                    b.count(**id) > 0
+                        && !c.0[..6].iter().flatten().any(|item| item.gear.id() == **id)
+                })
                 .filter_map(|id| {
                     c.1.get(id)
                         .or_else(|| c.0[6].iter().find(|i| i.gear.id() == *id))
@@ -407,6 +440,7 @@ impl PauseMenuState {
         }
         c.0.iter()
             .flatten()
+            .filter(|i| b.count(i.gear.id()) > 0)
             .filter(|i| match i.gear {
                 Gear::Hand(w) => self.category == usize::from(w.class.is_shield()),
                 Gear::Armor(_) => self.category == 2,
@@ -427,24 +461,42 @@ impl PauseMenuState {
     pub fn captures(&self) -> bool {
         self.mode != MenuMode::Closed
     }
+    /// Follow identity across insertions. If a highlighted item vanished, clamp
+    /// the cursor but never let that same confirmation select its successor.
+    pub fn reconcile(&mut self, c: &InventoryCatalog, character: &CharacterState) -> bool {
+        let ids: Vec<u32> = match self.mode {
+            MenuMode::ItemPicker => c
+                .picker(self.slot, character)
+                .iter()
+                .map(|i| i.item.gear.id())
+                .collect(),
+            MenuMode::Inventory => self
+                .browser(c, character)
+                .iter()
+                .map(|i| i.gear.id())
+                .collect(),
+            _ => {
+                self.selected_item = None;
+                return false;
+            }
+        };
+        let old = self.selected_item;
+        self.cursor = old
+            .and_then(|id| ids.iter().position(|&key| key == id))
+            .unwrap_or_else(|| self.cursor.min(ids.len().saturating_sub(1)));
+        self.selected_item = ids.get(self.cursor).copied();
+        old.is_some() && self.selected_item != old
+    }
     pub fn input(
         &mut self,
         key: MenuInput,
         c: &InventoryCatalog,
-        l: &PlayerLoadout,
-    ) -> Option<PlayerLoadout> {
-        self.input_with_bag(key, c, None, l)
-    }
-    pub fn input_with_bag(
-        &mut self,
-        key: MenuInput,
-        c: &InventoryCatalog,
-        bag: Option<&ItemBag>,
-        l: &PlayerLoadout,
-    ) -> Option<PlayerLoadout> {
+        character: &CharacterState,
+    ) -> Option<EquipRequest> {
         use MenuInput::*;
         use MenuMode::*;
-        let items = c.picker(self.slot, bag);
+        let changed = self.reconcile(c, character);
+        let l = character.loadout();
         match (self.mode, key) {
             (Closed, Toggle) => self.mode = TopBar,
             (Closed, _) => {}
@@ -469,7 +521,7 @@ impl PauseMenuState {
                         (self.category as i32 + d).rem_euclid(Self::GROUPS.len() as i32) as usize;
                     self.cursor = 0;
                 } else {
-                    let len = self.browser_with_bag(c, bag).len();
+                    let len = self.browser(c, character).len();
                     let step = if d.unsigned_abs() == PAGE as u32 {
                         d
                     } else {
@@ -486,32 +538,42 @@ impl PauseMenuState {
             }
             (TopBar | Inventory | PlayerStatus | Messages | Options | System, _) => {}
             (ItemPicker, Back) => self.mode = SlotSelect,
-            (SlotSelect, Confirm) if !items.is_empty() => {
+            (SlotSelect, Confirm) => {
+                let items = c.picker(self.slot, character);
                 self.cursor = items
                     .iter()
-                    .position(|i| Some(i.gear.id()) == l.equipped(self.slot).map(Gear::id))
+                    .position(|i| Some(i.item.gear.id()) == l.equipped(self.slot).map(Gear::id))
                     .unwrap_or(0);
                 self.mode = ItemPicker;
             }
             (_, Remove) | (ItemPicker, Confirm) => {
-                self.mode = SlotSelect;
-                let gear = if matches!(key, Remove) {
+                let item_id = if matches!(key, Remove) {
                     None
                 } else {
-                    Some(items.get(self.cursor)?.gear)
+                    if changed {
+                        return None;
+                    }
+                    Some(self.selected_item?)
                 };
-                return Some(l.preview(self.slot, gear));
+                character.preview_equip(c, self.slot, item_id).ok()?;
+                self.mode = SlotSelect;
+                self.selected_item = None;
+                return Some(EquipRequest {
+                    slot: self.slot,
+                    item_id,
+                });
             }
             (_, Move(d)) => {
                 let (i, n) = if self.mode == SlotSelect {
                     (&mut self.slot, 24)
                 } else {
-                    (&mut self.cursor, items.len())
+                    (&mut self.cursor, c.picker(self.slot, character).len())
                 };
                 *i = i.saturating_add_signed(d as isize).min(n.saturating_sub(1));
             }
-            _ => {}
         }
+        self.selected_item = None;
+        self.reconcile(c, character);
         None
     }
 }
@@ -543,7 +605,7 @@ impl HudLayout {
 fn goods_browser_excludes_equipment_even_with_item_metadata() {
     let mut c = InventoryCatalog::default();
     let mut bag = ItemBag::default();
-    for id in [71, 72] {
+    for id in [71, 72, 73] {
         let item = InventoryItem {
             gear: Gear::Belt(BeltItem {
                 id,
@@ -556,7 +618,9 @@ fn goods_browser_excludes_equipment_even_with_item_metadata() {
             model: 0,
         };
         c.1.insert(id, item);
-        bag.add(id, 1, &Default::default());
+        if id != 73 {
+            bag.add(id, 1, &Default::default());
+        }
     }
     c.0[5].push(InventoryItem {
         gear: Gear::Ring((
@@ -576,7 +640,7 @@ fn goods_browser_excludes_equipment_even_with_item_metadata() {
         category: 4,
         ..Default::default()
     };
-    let goods = menu.browser_with_bag(&c, Some(&bag));
+    let goods = menu.browser(&c, &CharacterState::from_start(Default::default(), bag));
     assert_eq!(goods.len(), 1);
     assert_eq!(goods[0].gear.id(), 72);
 }

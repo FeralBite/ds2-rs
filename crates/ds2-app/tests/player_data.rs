@@ -1,20 +1,7 @@
 mod support;
-use ds2_formats::{ParamFile, RegulationKeyConfig, unwrap_regulation_ctr};
-use support::*;
-fn retail() -> (
-    ds2_vfs::VirtualFileSystem,
-    ds2_formats::Bnd4Archive<'static>,
-) {
-    let dir = ds2_app::resolve_game_dir(std::env::var_os("DS2_GAME_DIR")).unwrap();
-    let (v, _) = ds2_app::mount_vfs_with_mods(&dir).unwrap();
-    let a = unwrap_regulation_ctr(
-        &v.read_regulation().unwrap(),
-        &RegulationKeyConfig::from_env().unwrap(),
-    )
-    .unwrap();
-    (v, a)
-}
 use ds2_core::equipment::*;
+use ds2_formats::ParamFile;
+use support::*;
 fn decode(b: &[u8], item: u32, w: i32) -> Result<PlayerStartData, CoreParamError> {
     let defs = [
         (
