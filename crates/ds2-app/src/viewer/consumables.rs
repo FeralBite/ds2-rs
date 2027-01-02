@@ -1,15 +1,17 @@
 use ds2_core::{
-    equipment::{BeltItem, Gear, InventoryCatalog, ItemBag, PlayerLoadout},
+    equipment::{BeltItem, CharacterState, Gear, InventoryCatalog},
     item_use::Consumables,
     sp_effect_runtime::{ApplyOutcome, SpEffectRuntime},
 };
 
-pub(super) fn grant(
+pub fn grant(
     catalog: &InventoryCatalog,
     data: &Consumables,
-    bag: &mut ItemBag,
-    loadout: &mut PlayerLoadout,
-) -> String {
+    character: &mut CharacterState,
+) -> Option<String> {
+    if character.dev_tools() != ds2_core::equipment::DevTools::Enabled {
+        return None;
+    }
     let mut heal = None;
     let mut defense = Vec::new();
     let mut stamina = Vec::new();
@@ -21,7 +23,10 @@ pub(super) fn grant(
         let Some(item) = data.items.get(&slot.id) else {
             continue;
         };
-        if item.special_reset || item.item_type.is_none() || !bag.can_add(slot.id, 1, &data.items) {
+        if item.special_reset
+            || item.item_type.is_none()
+            || !character.bag().can_add(slot.id, 1, &data.items)
+        {
             continue;
         }
         if item.enchant_type() != 0 {
@@ -43,7 +48,7 @@ pub(super) fn grant(
         let Some(effect) = effects.active.first() else {
             continue;
         };
-        if !bag.can_add(slot.id, 3, &data.items)
+        if !character.bag().can_add(slot.id, 3, &data.items)
             || !item.item_usage.is_some_and(|u| {
                 u.permit_offline && matches!(u.condition, 1 | 7) && u.event_flag <= 0
             })
@@ -82,11 +87,12 @@ pub(super) fn grant(
             summary.push(format!("{label} unavailable"));
             return;
         };
-        let added = bag.add(slot.id, count, &data.items);
-        if !loadout.belt.iter().flatten().any(|b| b.id == slot.id)
-            && let Some(free) = loadout.belt.iter_mut().find(|b| b.is_none())
+        let added = character.acquire(slot.id, count, &data.items);
+        if added > 0
+            && character.equipped_count(slot.id) == 0
+            && let Some(index) = character.loadout().belt.iter().position(Option::is_none)
         {
-            *free = Some(slot);
+            let _ = character.equip(catalog, 14 + index, Some(slot.id));
         }
         let name = catalog
             .1
@@ -99,34 +105,44 @@ pub(super) fn grant(
     add("Resist", def, 3);
     add("Stamina", regen, 3);
     add("Unsupported", unsupported, 1);
-    if bag
+    if character
+        .bag()
         .entries
         .iter()
         .any(|(id, e)| e.count > 0 && data.items.get(id).is_some_and(|d| d.special_reset))
     {
-        bag.refill_for_test_kit(3);
-        summary.push(format!("Flask x{}", bag.flask_max_charges()));
+        character.refill_for_test_kit(3);
+        summary.push(format!("Flask x{}", character.bag().flask_max_charges()));
     }
-    format!("F7  {}", summary.join("  "))
+    character.grant_souls(50_000);
+    Some(format!(
+        "Souls {} | F7  {}",
+        character.wallet().souls,
+        summary.join("  ")
+    ))
 }
 
 #[test]
 #[ignore = "requires DS2_GAME_DIR and regulation key"]
 fn retail_consumables_kit() {
     let vfs = ds2_vfs::VirtualFileSystem::from_env(None).unwrap();
-    let assets = crate::load_player_assets(&vfs).unwrap();
+    let assets = crate::map_loader::load_player_assets_with_tools(
+        &vfs,
+        ds2_core::equipment::DevTools::Enabled,
+    )
+    .unwrap();
     let mut kit = assets.kit;
-    let mut bag = ItemBag::default();
-    let status = grant(&kit.catalog, &kit.consumables, &mut bag, &mut kit.loadout);
+    let status = grant(&kit.catalog, &kit.consumables, &mut kit.character).unwrap();
     assert!(!status.contains("unavailable"), "{status}");
     use ds2_core::item_use::{ItemContext, ItemUseController, StartItemOutcome};
-    for slot in kit.loadout.belt.iter().flatten() {
-        let mut loadout = crate::test_loadout::loadout();
-        loadout.belt[0] = Some(*slot);
+    for slot in kit.character.loadout().belt.iter().flatten() {
+        let mut character = kit.character.clone();
+        while character.loadout().active_belt_item().unwrap().id != slot.id {
+            assert!(character.cycle_belt());
+        }
         let ctx = ItemContext {
             data: &kit.consumables,
-            bag: &mut bag,
-            loadout: &mut loadout,
+            character: &mut character,
             effects: &mut SpEffectRuntime::default(),
             max_hp: 1000,
             timelines: &assets.timelines,
@@ -134,7 +150,7 @@ fn retail_consumables_kit() {
         let outcome = ItemUseController::default().try_start(&ctx, &assets.graph, false, None);
         assert_eq!(
             outcome,
-            if ctx.bag.count(slot.id) == 1 {
+            if ctx.character.bag().count(slot.id) == 1 {
                 StartItemOutcome::Unsupported
             } else {
                 StartItemOutcome::Started
@@ -176,6 +192,7 @@ fn kit_matches_decoded_effects_and_preserves_occupied_slots() {
     };
     let rows = [(31, 0), (31, 0), (32, 7), (33, 7), (33, 9), (34, 0)].map(|(effect, region)| {
         let mut row = [0u8; 84];
+        row[20..44].fill(255);
         row[4] = effect;
         row[56..60].copy_from_slice(&1f32.to_le_bytes());
         row[64] = 8;
@@ -237,16 +254,22 @@ fn kit_matches_decoded_effects_and_preserves_occupied_slots() {
         .into(),
         ..Default::default()
     };
-    let mut bag = ItemBag::new(levels);
-    let mut loadout = crate::test_loadout::loadout();
-    grant(&catalog, &data, &mut bag, &mut loadout);
-    assert_eq!(bag.flask_max_charges(), 1);
+    let mut character = CharacterState::from_owned(
+        crate::test_loadout::loadout(),
+        ds2_core::equipment::ItemBag::new(levels),
+        Default::default(),
+    )
+    .unwrap()
+    .with_dev_tools(ds2_core::equipment::DevTools::Enabled);
+    grant(&catalog, &data, &mut character).unwrap();
+    assert_eq!(character.bag().flask_max_charges(), 1);
     assert_eq!(
-        [71, 72, 73, 74, 75, 76].map(|id| bag.count(id)),
+        [71, 72, 73, 74, 75, 76].map(|id| character.bag().count(id)),
         [0, 3, 3, 3, 0, 1]
     );
     assert_eq!(
-        loadout
+        character
+            .loadout()
             .belt
             .iter()
             .flatten()
@@ -254,11 +277,11 @@ fn kit_matches_decoded_effects_and_preserves_occupied_slots() {
             .collect::<Vec<_>>(),
         [72, 73, 74, 76]
     );
-    bag.add(71, 1, &data.items);
-    assert!(bag.consume_one(71));
-    let before = loadout.belt;
-    grant(&catalog, &data, &mut bag, &mut loadout);
-    assert_eq!(loadout.belt, before);
-    assert_eq!(bag.flask_max_charges(), 4);
-    assert_eq!(bag.display_count(71), 4);
+    character.acquire(71, 1, &data.items);
+    assert!(character.consume_one(71));
+    let before = character.loadout().belt;
+    grant(&catalog, &data, &mut character).unwrap();
+    assert_eq!(character.loadout().belt, before);
+    assert_eq!(character.bag().flask_max_charges(), 4);
+    assert_eq!(character.bag().display_count(71), 4);
 }

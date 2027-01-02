@@ -9,6 +9,7 @@ pub struct EsdBindingRegistry {
     commands: Map<Syscall, Handler<()>>,
 }
 pub struct Host<'a> {
+    pub character: Option<&'a mut CharacterState>,
     pub world: &'a mut EzStateWorld,
     pub(super) registry: &'a EsdBindingRegistry,
     pub(super) local: &'a mut Local,
@@ -81,7 +82,7 @@ impl Host<'_> {
         let w = &self.world;
         match *c {
             Condition::ItemCount(id, n, op) => {
-                let count = w.bag.count(id) as i32;
+                let count = self.character.as_ref().map_or(0, |c| c.bag.count(id)) as i32;
                 match op {
                     0 => count == n,
                     1 => count != n,
@@ -93,10 +94,13 @@ impl Host<'_> {
                 }
             }
             Condition::Souls(memory, rhs, op) => {
+                let Some(c) = self.character.as_ref() else {
+                    return false;
+                };
                 let lhs = if memory {
-                    w.wallet.soul_memory
+                    c.wallet.soul_memory
                 } else {
-                    w.wallet.souls
+                    c.wallet.souls
                 } as i128;
                 let rhs = i128::from(rhs);
                 compare(lhs, rhs, op)
@@ -543,19 +547,29 @@ impl EsdBindingRegistry {
                 .unwrap_or_default())
         });
         r.query(0, 132211, |h, _| {
-            Int(h.world.wallet.souls.min(i32::MAX as u64) as i32)
+            Int(h
+                .character
+                .as_ref()
+                .map_or(0, |c| c.wallet.souls)
+                .min(i32::MAX as u64) as i32)
         });
         r.query(0, 132212, |h, _| {
-            Int(h.world.wallet.soul_memory.min(i32::MAX as u64) as i32)
+            Int(h
+                .character
+                .as_ref()
+                .map_or(0, |c| c.wallet.soul_memory)
+                .min(i32::MAX as u64) as i32)
         });
         r.command(1, 132211, |h, a| {
+            let Some(c) = h.character.as_mut() else {
+                return;
+            };
             let delta = arg(a, 0);
             if delta < 0 {
-                h.world
-                    .wallet
+                c.wallet
                     .deduct_souls_saturating(delta.unsigned_abs().into())
             } else {
-                h.world.wallet.grant_souls(delta as u64)
+                c.grant_souls(delta as u64)
             }
         });
         for (id, memory) in [(140701, false), (140702, true)] {
@@ -696,7 +710,10 @@ impl Host<'_> {
         };
         let mut labels = vec![];
         for (item, n) in grants {
-            let added = self.world.bag.add(item, n, &self.data.items);
+            let added = self
+                .character
+                .as_mut()
+                .map_or(0, |c| c.acquire(item, n, &self.data.items));
             if added > 0 {
                 let mut line = self.item_label(item);
                 if added > 1 {
@@ -799,22 +816,22 @@ impl EsdBindingRegistry {
         }
         self.command(1, 130431, |_, _| {});
         self.query(0, 131401, |h, a| {
-            Int(h.world.bag.count(arg(a, 0) as u32) as i32)
+            Int(h
+                .character
+                .as_ref()
+                .map_or(0, |c| c.bag.count(arg(a, 0) as u32)) as i32)
         });
         self.query(0, 131402, |h, a| {
-            Int(h
-                .world
-                .bag
-                .can_add(arg(a, 0) as u32, arg(a, 1).max(0) as u32, &h.data.items)
-                as i32)
+            Int(h.character.as_ref().is_some_and(|c| {
+                c.bag
+                    .can_add(arg(a, 0) as u32, arg(a, 1).max(0) as u32, &h.data.items)
+            }) as i32)
         });
         self.query(0, 131403, |h, a| {
             Int(h
-                .world
-                .equipped_items
-                .get(&(arg(a, 0) as u32))
-                .copied()
-                .unwrap_or_default() as i32)
+                .character
+                .as_ref()
+                .map_or(0, |c| c.equipped_count(arg(a, 0) as u32)) as i32)
         });
         self.query(0, 131431, |h, a| {
             let times = arg(a, 1).max(1) as u32;
@@ -826,16 +843,16 @@ impl EsdBindingRegistry {
                     let mut entries = lot.entries().peekable();
                     entries.peek().is_some()
                         && entries.all(|(id, n, _)| {
-                            h.world
-                                .bag
-                                .can_add(id, n.saturating_mul(times), &h.data.items)
+                            h.character.as_ref().is_some_and(|c| {
+                                c.bag.can_add(id, n.saturating_mul(times), &h.data.items)
+                            })
                         })
                 }) as i32)
         });
         self.command(1, 131401, |h, a| {
-            h.world
-                .bag
-                .remove(arg(a, 0) as u32, arg(a, 1).max(0) as u32);
+            if let Some(c) = h.character.as_mut() {
+                c.remove(arg(a, 0) as u32, arg(a, 1).max(0) as u32);
+            }
         });
         self.command(1, 140801, |h, a| {
             h.add(
@@ -844,10 +861,15 @@ impl EsdBindingRegistry {
             )
         });
         self.command(1, 131421, |h, _| {
-            h.world.bag.strengthen_flask();
+            if let Some(c) = h.character.as_mut() {
+                c.bag.strengthen_flask();
+            }
         });
         self.query(0, 131421, |h, _| {
-            Int(h.world.bag.flask_at_max_strength() as i32)
+            Int(h
+                .character
+                .as_ref()
+                .is_some_and(|c| c.bag.flask_at_max_strength()) as i32)
         });
         self.command(1, 131402, |h, a| h.award(a));
         self.command(1, 130494, |h, a| {

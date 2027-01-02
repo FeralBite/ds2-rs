@@ -90,7 +90,6 @@ pub type EquippedRing = (RingParamRecord, RingEffectModifiers);
 pub struct PlayerLoadout {
     pub attrs: Attributes,
     strike_motions: Option<std::sync::Arc<std::collections::HashSet<u32>>>,
-    vitality_cycle: Option<(u32, usize)>,
     pub palm_sockets: [Option<i16>; 2],
     pub right: [Option<EquippedWeapon>; 3],
     pub left: [Option<EquippedWeapon>; 3],
@@ -157,7 +156,6 @@ impl PlayerLoadout {
         Self {
             attrs,
             strike_motions: None,
-            vitality_cycle: None,
             palm_sockets: [None; 2],
             unarmed,
             right: [None; 3],
@@ -216,12 +214,9 @@ impl PlayerLoadout {
     }
 
     /// Re-evaluate remaining bands each time so equipment changes are reflected.
-    pub fn cycle_test_vitality(&mut self) {
+    pub(super) fn cycle_test_vitality(&mut self, cycle: &mut Option<(u32, usize)>) {
         use crate::RollTier;
-        let (original, next) = self
-            .vitality_cycle
-            .take()
-            .unwrap_or((self.attrs.vitality, 0));
+        let (original, next) = cycle.take().unwrap_or((self.attrs.vitality, 0));
         let mut probe = self.clone();
         for band in next..3 {
             if let Some(v) = (1..=99).find(|&v| {
@@ -234,7 +229,7 @@ impl PlayerLoadout {
                 }
             }) && v != self.attrs.vitality
             {
-                self.vitality_cycle = Some((original, band + 1));
+                *cycle = Some((original, band + 1));
                 self.attrs.vitality = v;
                 return;
             }
@@ -640,7 +635,8 @@ mod tests {
 
     #[test]
     fn all_slots_have_stable_indices_and_empty_hands_are_safe() {
-        let mut l = PlayerLoadout::default();
+        let mut c = CharacterState::from_start(Default::default(), Default::default());
+        let mut catalog = InventoryCatalog::default();
         for slot in 0..24 {
             let id = slot as u32 + 1;
             let g = match slot {
@@ -690,31 +686,38 @@ mod tests {
                     Default::default(),
                 )),
             };
-            l = l.preview(slot, Some(g));
-            assert_eq!(l.equipped(slot).unwrap().id(), g.id());
+            catalog.0[g.group()].push(InventoryItem {
+                gear: g,
+                name: String::new(),
+                description: String::new(),
+                model: 0,
+            });
+            c.acquire(id, 1, &Default::default());
+            c.equip(&catalog, slot, Some(id)).unwrap();
+            assert_eq!(c.loadout().equipped(slot).unwrap().id(), g.id());
         }
         for left in [false, true] {
             let i = if left { 3 } else { 0 };
-            l = l.preview(i + 1, None);
-            l.cycle(left);
-            assert_eq!(l.active_slot(left), 1);
-            l.cycle(left);
-            assert_eq!(l.active_slot(left), 2);
-            assert_eq!(l.equipped(i).unwrap().id(), i as u32 + 1);
-            l.cycle(left);
-            assert_eq!(l.active_slot(left), 0);
+            c.equip(&catalog, i + 1, None).unwrap();
+            c.apply_change(GearChange::Cycle { left });
+            assert_eq!(c.loadout().active_slot(left), 1);
+            c.apply_change(GearChange::Cycle { left });
+            assert_eq!(c.loadout().active_slot(left), 2);
+            assert_eq!(c.loadout().equipped(i).unwrap().id(), i as u32 + 1);
+            c.apply_change(GearChange::Cycle { left });
+            assert_eq!(c.loadout().active_slot(left), 0);
         }
         for i in 0..24 {
-            l = l.preview(i, None);
-            assert!(l.equipped(i).is_none());
+            c.equip(&catalog, i, None).unwrap();
+            assert!(c.loadout().equipped(i).is_none());
         }
-        l.cycle(false);
-        l.cycle(true);
-        assert!(l.primary().is_none() && l.left[0].is_none());
-        assert_eq!(l.defense_and_load().1.equipped_weight, 0.);
+        c.apply_change(GearChange::Cycle { left: false });
+        c.apply_change(GearChange::Cycle { left: true });
+        assert!(c.loadout().primary().is_none() && c.loadout().left[0].is_none());
+        assert_eq!(c.loadout().defense_and_load().1.equipped_weight, 0.);
     }
     #[test]
-    fn belt_picker_swap_cycle_and_remove() {
+    fn belt_picker_rejects_duplicate_cycle_and_remove() {
         let mut c = InventoryCatalog::default();
         let mut bag = ItemBag::default();
         for id in [77, 88, 99] {
@@ -739,23 +742,28 @@ mod tests {
             slot: 23,
             ..Default::default()
         };
-        let l = PlayerLoadout::default();
-        m.input_with_bag(MenuInput::Confirm, &c, Some(&bag), &l);
-        let l = m
-            .input_with_bag(MenuInput::Confirm, &c, Some(&bag), &l)
-            .unwrap();
-        assert_eq!(l.active_belt_item().unwrap().id, 88);
-        let l = l.preview(14, Some(c.0[6][2].gear));
-        let mut l = l.preview(14, l.equipped(23));
-        assert_eq!(l.equipped(23).unwrap().id(), 99);
-        assert!(l.cycle_belt());
-        assert_eq!(l.active_belt_slot(), Some(0));
-        bag.remove(88, 2);
-        l.sync_belt_with_bag(&bag);
-        assert_eq!(l.active_belt_slot(), Some(9));
-        assert!(!l.cycle_belt());
+        let mut owner = CharacterState::from_start(Default::default(), bag);
+        m.input(MenuInput::Confirm, &c, &owner);
+        let request = m.input(MenuInput::Confirm, &c, &owner).unwrap();
+        owner.equip(&c, request.slot, request.item_id).unwrap();
+        assert_eq!(owner.loadout().active_belt_item().unwrap().id, 88);
+        owner.equip(&c, 14, Some(99)).unwrap();
+        assert_eq!(
+            owner.equip(&c, 14, Some(88)),
+            Err(EquipError::DuplicateBeltItem)
+        );
+        owner.equip(&c, 14, None).unwrap();
+        owner.equip(&c, 23, Some(99)).unwrap();
+        owner.equip(&c, 14, Some(88)).unwrap();
+
+        assert_eq!(owner.loadout().equipped(23).unwrap().id(), 99);
+        assert!(owner.cycle_belt());
+        assert_eq!(owner.loadout().active_belt_slot(), Some(0));
+        owner.remove(88, 2);
+        assert_eq!(owner.loadout().active_belt_slot(), Some(9));
+        assert!(!owner.cycle_belt());
         m.category = 4;
-        assert_eq!(m.browser_with_bag(&c, Some(&bag)).len(), 1);
+        assert_eq!(m.browser(&c, &owner).len(), 1);
     }
     #[test]
     fn menu_captures_and_previews_before_confirmation() {
@@ -770,9 +778,12 @@ mod tests {
             description: String::new(),
             model: 1,
         });
+        let mut owner = CharacterState::from_start(l, Default::default());
+        owner.acquire(w.item_id, 1, &Default::default());
+        let l = owner.loadout();
         assert!(!menu.captures());
-        menu.input(MenuInput::Toggle, &c, &l);
-        menu.input(MenuInput::Confirm, &c, &l);
+        menu.input(MenuInput::Toggle, &c, &owner);
+        menu.input(MenuInput::Confirm, &c, &owner);
         assert!(menu.captures());
         let mut input = crate::LocomotionInput {
             attack_pressed: true,
@@ -782,9 +793,9 @@ mod tests {
         };
         menu.capture_gameplay(&mut input);
         assert!(!input.attack_pressed && !input.dodge_pressed && !input.block);
-        menu.input(MenuInput::Confirm, &c, &l);
+        menu.input(MenuInput::Confirm, &c, &owner);
         assert_eq!(menu.mode, MenuMode::ItemPicker);
-        let preview = l.preview(menu.slot, Some(c.items(0)[0].gear));
+        let preview = owner.preview_equip(&c, menu.slot, Some(w.item_id)).unwrap();
         assert!(
             stat_delta(
                 l.hand_ar(false) as f32,
@@ -804,11 +815,12 @@ mod tests {
             l.defense_and_load().1.roll_tier
         );
         assert!(l.primary().is_none());
-        let changed = menu.input(MenuInput::Confirm, &c, &l).unwrap();
+        let changed = menu.input(MenuInput::Confirm, &c, &owner).unwrap();
         assert_eq!(menu.mode, MenuMode::SlotSelect);
-        assert!(changed.primary().is_some());
-        menu.input(MenuInput::Back, &c, &changed);
-        menu.input(MenuInput::Back, &c, &changed);
+        owner.equip(&c, changed.slot, changed.item_id).unwrap();
+        assert!(owner.loadout().primary().is_some());
+        menu.input(MenuInput::Back, &c, &owner);
+        menu.input(MenuInput::Back, &c, &owner);
         assert!(!menu.captures());
     }
     #[test]
@@ -1033,14 +1045,25 @@ mod tests {
         assert_eq!(l.stance(), Powerstance);
         l.right[0].as_mut().unwrap().spec.weight = 65.5;
         assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fat);
-        l.cycle_test_vitality();
-        assert!(l.defense_and_load().1.roll_tier.overloaded());
-        l.cycle_test_vitality();
-        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fat);
-        l.cycle_test_vitality();
-        assert_eq!(l.defense_and_load().1.roll_tier, crate::RollTier::Fast);
-        l.cycle_test_vitality();
-        assert_eq!(l.attrs.vitality, 22);
+        let mut bag = ItemBag::default();
+        bag.add(dagger.item_id, 2, &Default::default());
+        let mut c = CharacterState::from_owned(l, bag, Default::default())
+            .unwrap()
+            .with_dev_tools(DevTools::Enabled);
+        c.cycle_test_vitality();
+        assert!(c.loadout().defense_and_load().1.roll_tier.overloaded());
+        c.cycle_test_vitality();
+        assert_eq!(
+            c.loadout().defense_and_load().1.roll_tier,
+            crate::RollTier::Fat
+        );
+        c.cycle_test_vitality();
+        assert_eq!(
+            c.loadout().defense_and_load().1.roll_tier,
+            crate::RollTier::Fast
+        );
+        c.cycle_test_vitality();
+        assert_eq!(c.loadout().attrs.vitality, 22);
     }
 
     #[test]
@@ -1293,7 +1316,7 @@ mod tests {
     #[test]
     fn pause_hierarchy() {
         let c = InventoryCatalog::default();
-        let l = PlayerLoadout::default();
+        let l = CharacterState::from_start(Default::default(), Default::default());
         for (i, mode) in [
             MenuMode::SlotSelect,
             MenuMode::Inventory,

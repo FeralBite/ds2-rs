@@ -1104,6 +1104,8 @@ fn defense_from_effects(
     (defense, equip_load)
 }
 
+mod character;
+pub use character::*;
 mod loadout;
 pub use loadout::*;
 
